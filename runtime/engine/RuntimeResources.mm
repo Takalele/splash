@@ -150,6 +150,9 @@ void reportDiskTier(const DiskSpace &space, const model::DiskBudget &budget, uin
                     std::string_view files, uint64_t kvSlotBytes, uint64_t stateBytes) {
   std::ostringstream line;
   line << "SSD cache: up to " << gibibytes(budget.limitBytes()) << " of " << files;
+  if (space.sharingModels() > 1)
+    line << " (1/" << space.sharingModels() << " of the " << gibibytes(space.rootLimitBytes())
+         << " shared root limit)";
   if (space.othersBytes())
     line << " beside " << gibibytes(space.othersBytes()) << " of other caches there";
   const std::optional<DiskVolume> &volume = space.volume();
@@ -158,7 +161,7 @@ void reportDiskTier(const DiskSpace &space, const model::DiskBudget &budget, uin
     line << "its quota, on a volume whose free space it does not follow";
   } else {
     const uint64_t floor = diskFloorBytes(volume->sizeBytes);
-    if (budget.limitBytes() < budget.capacityBytes())
+    if (space.rootLimitBytes() < budget.capacityBytes())
       line << (space.automatic() ? "a quarter of the " : "the ")
            << gibibytes(diskRoomBytes(volume->availableBytes, space.heldBytes(), floor))
            << " its volume has";
@@ -296,10 +299,17 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
   std::filesystem::path resolved = std::filesystem::canonical(directory, unresolved);
   if (unresolved)
     resolved = directory;
+  const uint64_t minimumShareBytes = 2 * stateSlotBytes + (uint64_t{1} << 30);
+  DiskSpace::SharePolicy share;
+  if (tier.persistent.directory) {
+    share.expectedModels = std::max<uint32_t>(1, config.cacheModelSlots);
+    share.minimumShareBytes = minimumShareBytes;
+  }
   tier.space = std::make_unique<DiskSpace>(
       tier.budget, config.cacheDisk.automatic, std::move(files),
       [diskVolume = config.diskVolume, resolved] { return diskVolume(resolved); },
-      tier.persistent.directory ? std::move(otherCaches) : std::vector<CacheDirectory::Idle>{});
+      tier.persistent.directory ? std::move(otherCaches) : std::vector<CacheDirectory::Idle>{},
+      std::move(share));
   reportDiskTier(*tier.space, *tier.budget, config.cacheDiskWritesPerDay,
                  tier.persistent.directory
                      ? "persistent files in " + tier.persistent.directory->path().string()

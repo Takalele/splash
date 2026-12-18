@@ -54,6 +54,9 @@ struct NativeArguments final {
   // --cache-dir: where persistent caches live; empty for the default,
   // ~/Library/Caches/Splash/prefix-cache.
   std::filesystem::path cacheRoot;
+  // --cache-model-slots COUNT: how many models share the persistent cache root
+  // from the start (install/router.py under --switch-models).
+  uint32_t cacheModelSlots = 1;
   kv::Format kvFormat = kv::Format::Int8;
   ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
   // --cached-states exact: cached states keep stateFormat, not codes.

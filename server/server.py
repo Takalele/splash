@@ -1316,11 +1316,18 @@ def parse_args(argv=None):
     # The launcher's, not a serve option: where the app follows a start and
     # reads why one failed (serve_record).
     parser.add_argument("--serve-record", type=Path, metavar="PATH")
+    # The router's, not a serve option: how many models share the persistent
+    # SSD cache root from the start (install/router.py, engine::DiskSpace).
+    parser.add_argument("--cache-model-slots", type=int, default=1, metavar="COUNT")
     serve_options.add_serve_arguments(parser)
     args = parser.parse_args(argv)
     serve_options.check_serve_arguments(parser, args)
     if not 0 <= args.port <= 65535:
         parser.error("--port must be in [0, 65535]")
+    if args.cache_model_slots < 1:
+        parser.error("--cache-model-slots must be at least 1")
+    if args.cache_model_slots > 1 and not args.persistent_cache:
+        parser.error("--cache-model-slots needs --persistent-cache")
     return args
 
 
@@ -1358,6 +1365,8 @@ def _native_command(args, model_root, relaunch_context=None, gpu_share=None):
         str(model_root),
         *serve_options.engine_argv(args),
     ]
+    if getattr(args, "cache_model_slots", 1) > 1:
+        command.extend(("--cache-model-slots", str(args.cache_model_slots)))
     if relaunch_context is not None:
         command.extend(("--relaunch-context", str(relaunch_context)))
     return command

@@ -3,6 +3,7 @@
 #include "engine/CacheDirectory.hpp"
 #include "model/SlotFile.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -90,11 +91,15 @@ automaticDiskRefusal(const std::optional<DiskVolume> &volume, uint64_t heldBytes
 // budget's active limit (diskActiveLimitBytes) and limit, the active one for
 // a size and a quarter of the room for the automatic quota (diskLimitBytes);
 // off a local volume the quota is both. In a persistent cache's root one
-// limit bounds every namespace together, and the tier may use all of it: the
-// others nobody holds count among what the tier holds, and while the root
-// holds more than its limit they go, oldest first, before the tier gives up
-// a copy of its own; one someone else removed stops counting at the next
-// measure. A write that found the volume full while the volume shows room
+// limit bounds every namespace together. Older namespaces nobody holds count
+// among what the tier holds and go, oldest first, before the tier gives up a
+// copy of its own. Namespaces used within `SharePolicy::dwell` share the
+// root's limit fairly with this tier: each active model caps its own cache to
+// `rootLimit / sharingModels` (so alternating models trim their own oldest
+// entries instead of wiping each other's namespaces), and a recent namespace
+// is only removed if it leaves the root over limit against this tier's fair
+// share or active Spill KV. One someone else removed stops counting at the
+// next measure. A write that found the volume full while the volume shows room
 // above the floor, or on a volume whose free space the tier does not follow,
 // met a limit the measure cannot see (a volume quota, a disk image whose
 // host is full) or a volume that filled and freed again before the measure.
@@ -102,8 +107,23 @@ automaticDiskRefusal(const std::optional<DiskVolume> &volume, uint64_t heldBytes
 // limits stay within what the tier holds then, its live slots, and it goes
 // on serving and replacing its copies within that; a later such write
 // lowers them again.
+// How a persistent cache shares its root's limit with other models' idle
+// caches: caches used within `dwell` share the root fairly with this tier,
+// `expectedModels` (at least 1) sets how many models are expected to share
+// the root from the start (as under --switch-models), and `minimumShareBytes`
+// keeps the root from being split into shares smaller than a usable cache
+// (zero for no floor).
+struct DiskSharePolicy final {
+  uint32_t expectedModels = 1;
+  std::chrono::hours dwell{24};
+  uint64_t minimumShareBytes = 0;
+  std::function<std::chrono::system_clock::time_point()> now = std::chrono::system_clock::now;
+};
+
 class DiskSpace final {
 public:
+  using SharePolicy = DiskSharePolicy;
+
   // The budget's quota is the automatic one (--max-cache-disk auto) or, not
   // `automatic`, a size. The files live on one volume, which `readVolume`
   // reads, empty when it cannot be measured; `others` are the root's
@@ -112,18 +132,21 @@ public:
   DiskSpace(std::shared_ptr<model::DiskBudget> budget, bool automatic,
             std::vector<std::shared_ptr<model::SlotFile>> files,
             std::function<std::optional<DiskVolume>()> readVolume,
-            std::vector<CacheDirectory::Idle> others = {});
+            std::vector<CacheDirectory::Idle> others = {},
+            SharePolicy share = {});
   DiskSpace(const DiskSpace &) = delete;
   DiskSpace &operator=(const DiskSpace &) = delete;
 
   // Reads the volume and sets the limit from it. Engine thread.
   void measure();
   // As of the last measure: the volume, empty when it could not be measured;
-  // what the tier's files and the other namespaces held then; and what the
-  // other namespaces held.
+  // what the tier's files and the other namespaces held then; what the other
+  // namespaces held; the root's combined limit; and how many models share it.
   [[nodiscard]] const std::optional<DiskVolume> &volume() const noexcept { return volume_; }
   [[nodiscard]] uint64_t heldBytes() const noexcept { return heldBytes_; }
   [[nodiscard]] uint64_t othersBytes() const noexcept { return othersBytes_; }
+  [[nodiscard]] uint64_t rootLimitBytes() const noexcept { return rootLimitBytes_; }
+  [[nodiscard]] uint64_t sharingModels() const noexcept { return sharingModels_; }
   // The volume's free space sets the limit: it is measured and local.
   [[nodiscard]] bool followed() const noexcept { return volume_ && volume_->local; }
   // The quota is the automatic one, not a size.
@@ -135,7 +158,11 @@ private:
   std::vector<std::shared_ptr<model::SlotFile>> files_;
   std::function<std::optional<DiskVolume>()> readVolume_;
   std::deque<CacheDirectory::Idle> others_;
+  SharePolicy share_;
   uint64_t othersBytes_ = 0;
+  uint64_t rootLimitBytes_ = 0;
+  uint64_t sharingModels_ = 1;
+  uint64_t evictedRecentPeers_ = 0;
   std::optional<DiskVolume> volume_;
   uint64_t heldBytes_ = 0;
   // A write found the volume full while the measure showed room.

@@ -406,6 +406,158 @@ void testOtherCachesGoAsTheTierGrows() {
   }
 }
 
+// A recent other cache in a fresh root, `bytes` of slots used `ageHours` ago.
+CacheDirectory::Idle makeOtherCache(const std::filesystem::path &root, char digit, uint64_t bytes,
+                                    std::chrono::system_clock::time_point usedAt) {
+  const std::string name(CacheDirectory::kNamespaceDigits, digit);
+  auto directory = CacheDirectory::open(root, name, std::chrono::milliseconds(0));
+  std::ofstream(directory->kvSlots()) << std::string(bytes, 'x');
+  const auto seconds = std::chrono::system_clock::to_time_t(usedAt);
+  const timeval used[2] = {{seconds, 0}, {seconds, 0}};
+  for (const char *file : {"lock", "kv.slots"})
+    require(::utimes((directory->path() / file).c_str(), used) == 0,
+            "a cache file could not be aged");
+  directory.reset();
+  const auto idle = CacheDirectory::idle(root);
+  const auto it = std::find_if(idle.begin(), idle.end(), [&](const CacheDirectory::Idle &item) {
+    return item.path == root / name;
+  });
+  require(it != idle.end(), "created cache directory was not listed as idle");
+  return *it;
+}
+
+// Recent caches share the root limit fairly: each active model caps its own
+// cached copies to its share so alternating models never wipe each other's
+// namespaces, even when freed slots briefly leave physical blocks slightly
+// above the share before hole-punching finishes.
+void testRecentCachesShareRootFairly() {
+  const test::TemporaryDirectory root("splash-disk-space-fair");
+  const auto now = std::chrono::system_clock::time_point(std::chrono::seconds(2'000'000'000));
+  const CacheDirectory::Idle peer = makeOtherCache(root.path(), 'a', 2 * kMiB, now - std::chrono::minutes(10));
+  const uint64_t quota = 2 * peer.bytes;
+  auto budget = std::make_shared<model::DiskBudget>(quota);
+  auto file = std::make_shared<model::SlotFile>(kMiB, budget);
+  const DiskVolume volume{"/Volumes/Test", 500 * kGiB, 1000 * kGiB, true};
+  DiskSpace::SharePolicy policy;
+  policy.now = [now] { return now; };
+  DiskSpace space(budget, kSize, {file}, reads(volume), {peer}, policy);
+  require(space.sharingModels() == 2 && space.rootLimitBytes() == quota &&
+              budget->limitBytes() == peer.bytes && budget->activeLimitBytes() == quota,
+          "a recent peer did not split the cached limit fairly while keeping activeLimit");
+  // Fill this model's entire fair share: the recent peer must survive.
+  const std::vector<std::byte> payload(kMiB, std::byte{1});
+  std::vector<std::shared_ptr<model::SlotFile::Slot>> slots;
+  for (uint64_t written = 0; written + kMiB <= budget->limitBytes(); written += kMiB) {
+    auto slot = file->acquire(payload.size());
+    require(slot && file->write(slot, {payload}, {})->wait(),
+            "the tier could not fill its fair share");
+    slots.push_back(std::move(slot));
+  }
+  require(!file->acquire(payload.size()),
+          "the tier exceeded its fair share past what leaves room for the recent peer");
+  space.measure();
+  require(std::filesystem::exists(peer.path / "kv.slots") && space.othersBytes() == peer.bytes,
+          "filling the tier's fair share evicted the recent peer's cache");
+  // Even if physical blocks slightly exceed perModelLimit (e.g. before an
+  // adopted cache is trimmed or holes are punched), a recent peer survives.
+  const auto extra = std::make_shared<model::SlotFile>(kMiB, std::make_shared<model::DiskBudget>(kQuota));
+  auto extraSlot = extra->acquire(payload.size());
+  require(extraSlot && extra->write(extraSlot, {payload}, {})->wait(),
+          "extra physical block could not be written");
+  DiskSpace oversizedOwn(budget, kSize, {file, extra}, reads(volume), {peer}, policy);
+  require(std::filesystem::exists(peer.path / "kv.slots") && oversizedOwn.othersBytes() == peer.bytes,
+          "physical blocks above perModelLimit evicted a recent peer before fitDiskLimit could trim");
+}
+
+// With expectedModels > 1 (as under --switch-models), the first model caps
+// itself to its share from the start even before any peer cache exists on disk.
+void testExpectedModelsPreventsFirstMoverStarvation() {
+  const uint64_t quota = 8 * kMiB;
+  auto budget = std::make_shared<model::DiskBudget>(quota);
+  auto file = std::make_shared<model::SlotFile>(kMiB, budget);
+  const DiskVolume volume{"/Volumes/Test", 500 * kGiB, 1000 * kGiB, true};
+  DiskSpace::SharePolicy policy;
+  policy.expectedModels = 2;
+  DiskSpace space(budget, kSize, {file}, reads(volume), {}, policy);
+  require(space.sharingModels() == 2 && budget->limitBytes() == quota / 2 &&
+              budget->activeLimitBytes() == quota,
+          "expectedModels did not cap the first model's cached share");
+}
+
+// If an oversized recent cache already occupies most of the root (e.g. from a
+// previous single-model run), it survives while the new model stays within the
+// leftover room; once the new model grows past it, the oversized peer is
+// removed once and the new model stays capped at its fair share so the next
+// switch converges without ping-ponging.
+void testOversizedRecentCacheEvictsOnceAndConverges() {
+  const test::TemporaryDirectory root("splash-disk-space-converge");
+  const auto now = std::chrono::system_clock::time_point(std::chrono::seconds(2'000'000'000));
+  const CacheDirectory::Idle oversized =
+      makeOtherCache(root.path(), 'a', 3 * kMiB, now - std::chrono::minutes(5));
+  const uint64_t quota = oversized.bytes + kMiB;
+  auto budget = std::make_shared<model::DiskBudget>(quota);
+  auto file = std::make_shared<model::SlotFile>(kMiB, budget);
+  const DiskVolume volume{"/Volumes/Test", 500 * kGiB, 1000 * kGiB, true};
+  DiskSpace::SharePolicy policy;
+  policy.now = [now] { return now; };
+  DiskSpace space(budget, kSize, {file}, reads(volume), {oversized}, policy);
+  require(std::filesystem::exists(oversized.path / "kv.slots") && space.sharingModels() == 2 &&
+              budget->limitBytes() == quota / 2,
+          "an oversized recent peer was removed before this model needed its room");
+  const std::vector<std::byte> payload(kMiB, std::byte{1});
+  std::vector<std::shared_ptr<model::SlotFile::Slot>> slots;
+  // First MiB still fits beside the oversized peer.
+  slots.push_back(file->acquire(payload.size()));
+  require(slots.back() && file->write(slots.back(), {payload}, {})->wait(),
+          "first MiB could not be written");
+  space.measure();
+  require(std::filesystem::exists(oversized.path / "kv.slots"),
+          "oversized peer went while root still held within quota");
+  // Second MiB crosses rootLimit: oversized peer is removed once, yet
+  // sharingModels stays 2 so this model remains capped at quota / 2.
+  slots.push_back(file->acquire(payload.size()));
+  require(slots.back() && file->write(slots.back(), {payload}, {})->wait(),
+          "second MiB could not be written within fair share");
+  space.measure();
+  require(!std::filesystem::exists(oversized.path / "kv.slots") && space.othersBytes() == 0 &&
+              space.sharingModels() == 2 && budget->limitBytes() == quota / 2,
+          "removing an oversized recent peer did not keep the fair-share cap to prevent ping-pong");
+}
+
+// A quota too small to split above minimumShareBytes stays unsplit, and a peer
+// that ages past the dwell window yields its space back to the active model.
+void testMinimumShareAndDwellExpiry() {
+  const test::TemporaryDirectory root("splash-disk-space-dwell");
+  auto clock = std::chrono::system_clock::time_point(std::chrono::seconds(2'000'000'000));
+  const CacheDirectory::Idle peer =
+      makeOtherCache(root.path(), 'a', 2 * kMiB, clock - std::chrono::hours(1));
+  const uint64_t quota = 4 * kMiB;
+  auto budget = std::make_shared<model::DiskBudget>(quota);
+  auto file = std::make_shared<model::SlotFile>(kMiB, budget);
+  const DiskVolume volume{"/Volumes/Test", 500 * kGiB, 1000 * kGiB, true};
+
+  // Floor prevents splitting 4 MiB into 2 MiB shares when minimumShareBytes is 3 MiB.
+  DiskSpace::SharePolicy floored;
+  floored.expectedModels = 2;
+  floored.minimumShareBytes = 3 * kMiB;
+  floored.now = [&clock] { return clock; };
+  DiskSpace tight(budget, kSize, {file}, reads(volume), {peer}, floored);
+  require(tight.sharingModels() == 1 && budget->limitBytes() == quota,
+          "minimumShareBytes did not prevent splitting a tight quota");
+
+  // Without a floor, once the peer ages past dwell (24h), sharingModels returns to 1.
+  DiskSpace::SharePolicy aging;
+  aging.dwell = std::chrono::hours(24);
+  aging.now = [&clock] { return clock; };
+  DiskSpace space(budget, kSize, {file}, reads(volume), {peer}, aging);
+  require(space.sharingModels() == 2 && budget->limitBytes() == quota / 2,
+          "recent peer did not activate fair sharing");
+  clock += std::chrono::hours(25);
+  space.measure();
+  require(space.sharingModels() == 1 && budget->limitBytes() == quota,
+          "a peer past the dwell window did not release its share");
+}
+
 } // namespace
 
 int main() {
@@ -421,6 +573,10 @@ int main() {
     testOtherCachesGoFirst();
     testRemovedCachesStopCounting();
     testOtherCachesGoAsTheTierGrows();
+    testRecentCachesShareRootFairly();
+    testExpectedModelsPreventsFirstMoverStarvation();
+    testOversizedRecentCacheEvictsOnceAndConverges();
+    testMinimumShareAndDwellExpiry();
     std::cout << "Disk space tests passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

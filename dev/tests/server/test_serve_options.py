@@ -716,6 +716,34 @@ class ServeOptionsTests(unittest.TestCase):
             ],
         )
 
+    def test_cache_model_slots_forwards_to_engine_with_persistent_cache(self):
+        model = "community/custom-splash"
+        required = [str(api.ROOT / "install/models" / model), "--model", model]
+        args = api.parse_args(
+            [*required, "--persistent-cache", "--cache-model-slots", "3"]
+        )
+        self.assertEqual(
+            api._native_command(args, args.model_root),
+            [
+                args.binary,
+                "serve-native",
+                args.model_root,
+                "auto",
+                "auto",
+                "--persistent-cache",
+                "on",
+                "--cache-model-slots",
+                "3",
+            ],
+        )
+        with mock.patch("sys.stderr"):
+            for bad in (
+                ["--cache-model-slots", "2"],
+                ["--persistent-cache", "--cache-model-slots", "0"],
+            ):
+                with self.assertRaises(SystemExit):
+                    api.parse_args([*required, *bad])
+
 
 if __name__ == "__main__":
     unittest.main()

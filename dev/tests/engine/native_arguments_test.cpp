@@ -431,6 +431,16 @@ void testRefusals() {
               std::stoul(maximum),
           "the model's whole context was refused a relaunch");
 
+  // --cache-model-slots requires a positive integer and (past 1) --persistent-cache on.
+  for (const std::string &bad : {std::string("0"), std::string("-1"), std::string("two"), std::string()})
+    refuses({"auto", "auto", "--persistent-cache", "on", "--cache-model-slots", bad},
+            "--cache-model-slots requires a positive integer");
+  refuses({"auto", "auto", "--cache-model-slots", "2"},
+          "--cache-model-slots requires --persistent-cache on");
+  require(parse(model, {"auto", "auto", "--persistent-cache", "on", "--cache-model-slots", "3"})
+                  .cacheModelSlots == 3,
+          "--cache-model-slots did not parse");
+
   const auto commandRefused = [](const std::vector<std::string> &command,
                                  std::string_view expected) {
     rejects([&] { static_cast<void>(parseCommand(command)); }, expected,

@@ -166,6 +166,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value.empty())
         throw UsageError("--cache-dir requires a directory");
       result.cacheRoot = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--cache-model-slots") {
+      if (!parsePositive(value, result.cacheModelSlots))
+        throw UsageError("--cache-model-slots requires a positive integer");
     } else if (option == "--idle-release") {
       result.idleReleaseSeconds = parseIdleRelease(value);
     } else if (option == "--idle-sleep") {
@@ -236,6 +239,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!result.cacheRoot.empty() && !result.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
+  if (result.cacheModelSlots > 1 && !result.persistentCache)
+    throw UsageError("--cache-model-slots requires --persistent-cache on");
   result.modelRoot = requireModelRoot(argv[2]);
   model::ModelDescriptor inspected = inspectModel(result.modelRoot, loopAdapter);
   result.maxContext = parseMaxContext(argv[3]);

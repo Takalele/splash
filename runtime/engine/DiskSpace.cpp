@@ -93,12 +93,17 @@ std::string gibibytes(uint64_t bytes) {
 DiskSpace::DiskSpace(std::shared_ptr<model::DiskBudget> budget, bool automatic,
                      std::vector<std::shared_ptr<model::SlotFile>> files,
                      std::function<std::optional<DiskVolume>()> readVolume,
-                     std::vector<CacheDirectory::Idle> others)
+                     std::vector<CacheDirectory::Idle> others,
+                     SharePolicy share)
     : budget_(std::move(budget)), automatic_(automatic), files_(std::move(files)),
       readVolume_(std::move(readVolume)),
-      others_(std::make_move_iterator(others.begin()), std::make_move_iterator(others.end())) {
+      others_(std::make_move_iterator(others.begin()), std::make_move_iterator(others.end())),
+      share_(std::move(share)) {
   if (!budget_ || files_.empty() || !readVolume_)
     throw std::invalid_argument("a disk tier's space needs its budget, a file and its volume's reader");
+  share_.expectedModels = std::max<uint32_t>(1, share_.expectedModels);
+  if (!share_.now)
+    share_.now = std::chrono::system_clock::now;
   measure();
 }
 
@@ -145,21 +150,58 @@ void DiskSpace::measure() {
   const uint64_t rootLimit = automatic_ && followed()
                                  ? diskLimitBytes(quota, volume_->availableBytes, heldBytes_, floor)
                                  : activeLimit;
+  rootLimitBytes_ = rootLimit;
+  const auto now = share_.now();
+  const auto isRecent = [&](const CacheDirectory::Idle &cache) {
+    return share_.dwell > std::chrono::hours::zero() &&
+           (now <= cache.lastUsed || now - cache.lastUsed < share_.dwell);
+  };
+  uint64_t recentPeers = 0;
+  for (const CacheDirectory::Idle &cache : others_)
+    if (isRecent(cache))
+      ++recentPeers;
+  uint64_t sharing =
+      std::max<uint64_t>(share_.expectedModels, 1 + recentPeers + evictedRecentPeers_);
+  if (share_.minimumShareBytes > 0 && sharing > 1) {
+    const uint64_t maxSplits = std::max<uint64_t>(1, rootLimit / share_.minimumShareBytes);
+    sharing = std::min(sharing, maxSplits);
+  }
+  sharingModels_ = sharing;
+  const uint64_t perModelLimit = sharing > 1 ? rootLimit / sharing : rootLimit;
+  // Active Spill KV can legitimately hold more than perModelLimit after
+  // fitDiskLimit() has already trimmed cached copies to it; otherwise keep
+  // recent peers safe from transient unpunched holes and from an oversized
+  // own cache that adoptPersistentCache() / fitDiskLimit() is about to trim.
+  const uint64_t spillExcess =
+      budget_->usedBytes() > perModelLimit && budget_->limitBytes() <= perModelLimit
+          ? budget_->usedBytes() - perModelLimit
+          : 0;
+  const uint64_t recentOwn = std::min(own, perModelLimit) + spillExcess;
   // The root holds more than its limit: another model's cache nobody holds
-  // goes, the oldest first, before a copy of this one's. One someone took
-  // meanwhile is that process's to count.
-  while (!others_.empty() && own + othersBytes_ > rootLimit) {
+  // goes, the oldest first, before a copy of this one's. Older caches are
+  // checked against physical bytes as before; recent caches are only removed
+  // when they still overflow the root beside this tier's fair share (or
+  // active Spill KV). One someone took meanwhile is that process's to count.
+  while (!others_.empty()) {
+    const bool recent = isRecent(others_.front());
+    const uint64_t effectiveOwn = recent ? recentOwn : own;
+    if (effectiveOwn + othersBytes_ <= rootLimit)
+      break;
     const CacheDirectory::Idle oldest = std::move(others_.front());
     others_.pop_front();
     othersBytes_ -= oldest.bytes;
+    if (recent)
+      ++evictedRecentPeers_;
     if (CacheDirectory::remove(oldest))
       logLine("Persistent cache: removed ", oldest.path.string(), " (", gibibytes(oldest.bytes),
               "), the oldest cache nobody holds, to keep the cache root within ",
               gibibytes(rootLimit), ".");
   }
-  // The tier may use the whole root: the others go as it grows, before
-  // active KV takes the room beyond the root's limit.
-  budget_->setLimitBytes(std::min(rootLimit, heldCapBytes_));
+  // When sharing the root with other active models, cap this tier's cached
+  // copies to its fair share so each model trims its own oldest entries
+  // instead of evicting another model's entire namespace on every switch.
+  // Active KV keeps the full activeLimit so Spill requests are not starved.
+  budget_->setLimitBytes(std::min(perModelLimit, heldCapBytes_));
   budget_->setActiveLimitBytes(std::min(activeLimit, heldCapBytes_));
 }
 

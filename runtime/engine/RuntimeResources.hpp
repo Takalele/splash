@@ -132,6 +132,9 @@ struct RuntimeResourcesConfig {
   // back (--persistent-cache), instead of temporary files that go with the
   // process.
   bool persistentCache = false;
+  // How many models are expected to share the persistent cache root from the
+  // start (--cache-model-slots, set by install/router.py under --switch-models).
+  uint32_t cacheModelSlots = 1;
   // The volume a directory lives on (volumeOf), which the automatic quota
   // reads for each place the tier may keep its files before it opens them,
   // and the tier at each measure for the place they opened in (DiskSpace).

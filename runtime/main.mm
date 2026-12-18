@@ -151,6 +151,7 @@ void printUsage(std::string_view executable) {
       " [--kv-format int8|bf16|nvfp4] [--state-format fp32|bf16] [--cached-states int8|exact] [--decode-share SHARE]"
       " [--gpu-share PERCENT]"
       " [--max-image-patches PATCHES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
+      " [--cache-model-slots COUNT]"
       " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off]"
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
@@ -226,6 +227,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.cacheDiskWritesPerDay = arguments.maxCacheDiskWritesBytes;
   config.resources.cacheHistorySpacingTokens = arguments.cacheHistorySpacingTokens;
   config.resources.persistentCache = arguments.persistentCache;
+  config.resources.cacheModelSlots = arguments.cacheModelSlots;
   config.resources.cacheRoot = arguments.cacheRoot;
   if (const std::filesystem::path caches = splashCaches();
       config.resources.cacheRoot.empty() && !caches.empty())
