@@ -1172,13 +1172,17 @@ resolved sources and each linked file's path, size, times and digest
 another waits 20 s, then uses temporary files, as
 `auto` does when the root's volume is not local or leaves the cache too little
 room.
-One limit, the quota or what the volume leaves, bounds the whole root, and this
-cache may use all of it: other models' caches nobody holds count against it,
-and while the root holds more, as this cache grows or the volume fills, those
-caches are removed, the least recently used first, before this one gives up a
-copy of its own. So two namespaces of one model, such as an `auto` start's and a
-`--activations bf16` start's, share the root's one limit, and the one no running
-server holds goes, least recently used first, when the other needs its room. The
+One limit, the quota or what the volume leaves, bounds the whole root. Other
+models' caches nobody holds count against it: caches not used within the last
+24 hours are removed, the least recently used first, before this cache gives up
+a copy of its own. Caches used within the last 24 hours share the root's limit
+fairly with this model (each capping its cached copies to its share, provided
+the root is large enough to hold more than one usable share), so alternating
+models trim their own oldest entries instead of deleting each other's entire
+cache; a recent cache is removed only if it still overflows the root beside
+this model's fair share or active spilled KV. So two namespaces of one model,
+such as an `auto` start's and a `--activations bf16` start's, share the root's
+one limit. The
 caches a server may remove are those nobody held when it started. A cache nobody holds when a running server removes it may be
 the one another server is starting to open; that start then begins cold.
 Every start, with `--persistent-cache` or without it, removes the namespaces
@@ -1564,7 +1568,35 @@ request whose `model` names another installed model waits for the requests in
 flight to finish; the loaded model then stops, the named one loads, and the
 request goes on to it. Requests that come meanwhile wait for the switch.
 Requests that name no model, the loaded one, or one of its
-`--served-model-name` aliases go to the loaded model as they are.
+`--served-model-name` aliases go to the loaded model as they are. Under
+`--switch-models`, a bare `--served-model-name ALIAS` applies only to the
+initial `--model`, and `--served-model-name ALIAS=OWNER/REPO[:VARIANT]` binds
+an alias to another installed model: `/v1/models` lists those aliases with
+their context lengths (`max_model_len` and `context_length`), and a request
+naming an alias switches to its model. Options that a switched-to model's
+family does not support (such as `--kv-format nvfp4` on a non-Qwen4 model, or
+family-specific memory flags) automatically fall back to that family's default
+when the router starts it, and `--max-context` is clamped to the family's limit.
+
+Per-model overrides can be configured either via a JSON file
+(`--switch-config PATH`, with a `"models"` object mapping each model ID to its
+serve options such as `"kv-format"`, `"max-context"`,
+`"max-concurrent-requests"`, `"served-model-name"`, `"announce-served-name"`,
+`"default-reasoning-effort"` or `"sampling-default"`) or directly on the command
+line with repeatable `--model-option MODEL:OPTION=VALUE` (where `MODEL` may be
+either the full model ID or a configured alias). Precedence is global CLI flags
+→ `--switch-config` → `--model-option`; global router/cache-root options
+(`--host`, `--api-key`, `--persistent-cache`, `--cache-dir`, `--max-cache-disk`)
+cannot be overridden per model. `/v1/models` immediately reports each unloaded
+model's configured `max_model_len` / `context_length` and aliases.
+
+Models can also live in additional directories beside Splash's default models
+folder: set top-level `"models-dirs": ["/Volumes/LLM_USB/models"]` or per-model
+`"models-dir": "/Volumes/LLM_USB/models"` (or `"model-dir": "/path/to/file.gguf"`
+for a local GGUF/MLX model) in `--switch-config`, or pass `--models-dir PATH`
+on the command line. When downloading into a custom `--models-dir` (or a model's
+configured `"models-dir"`), Splash keeps the Hugging Face weight blobs inside
+`<models-dir>/.hub-cache` unless `HF_HUB_CACHE` or `HF_HOME` is already set.
 
 A switch takes as long as a start of that model. While one is under way,
 `/status` answers `503` with `{"status": "switching", "model": ID}`, and the
@@ -1577,15 +1609,16 @@ says `failed` with that second failure, and the app shows it as it shows a
 start that failed. Clients that keep asking for different models make every
 request load a model, so give each client the model it keeps.
 
-A switch also costs the [SSD cache](#ssd-cache) its conversations. Without
+A switch also affects the [SSD cache](#ssd-cache). Without
 `--persistent-cache` the cache lasts one model's run, so each switch starts the
 next model's cache empty, and switching back prefills every prompt from the
-start. With it, each model keeps its own cache across switches, but the caches
-share one quota (`--max-cache-disk`), and the model that runs removes the others'
-oldest caches first when it needs room ([persistent cache](#persistent-cache)):
-two models that take turns under a quota that holds one model's history evict
-each other's. Raise `--max-cache-disk`, or keep each client on one model, to
-keep both.
+start. With `--persistent-cache`, each model keeps its own cache namespace
+across switches, and the models share `--max-cache-disk` fairly: the router
+reserves a share for the active models from the first start, and the engine
+protects namespaces used within the last 24 hours while each model trims its
+own oldest entries within its share ([persistent cache](#persistent-cache)). If
+`--max-cache-disk` is too small to split into multiple usable shares, raise it
+so alternating models can keep their conversations side by side.
 
 The models listed are those the app lists: each `OWNER/REPO[:VARIANT]`
 installation, and a model installed with `--language-only` alone, each linked

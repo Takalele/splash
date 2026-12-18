@@ -37,9 +37,9 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from server import diagnostics, serve_record
+from server import diagnostics, serve_options, serve_record
 
-from . import launcher, paths
+from . import families, launcher, paths
 from . import models as model_artifacts
 
 # How often a start's record is read while the server it started loads.
@@ -64,11 +64,13 @@ HOP_HEADERS = {
 @dataclass(frozen=True)
 class Installed:
     """A model the router can start: its ID, as requests name it, and the
-    selection link `splash serve --model` would serve it from."""
+    selection link `splash serve --model` would serve it from (or a local
+    GGUF/MLX path when `local_source` is True)."""
 
     model: str
     link: Path
     language_only: bool = False
+    local_source: bool = False
 
 
 def _present(link):
@@ -124,6 +126,476 @@ def installed_models(models_root):
     return [found[model] for model in sorted(found)]
 
 
+def installed_models_in(roots, *, preferred_roots=None, local_models=None):
+    """Every installed model across `roots` (plus any explicit local `model-dir`
+    entries in `local_models`). Missing directories are skipped quietly. Where
+    `preferred_roots` names a model's configured `models-dir`, an installation
+    there wins over copies in other roots."""
+    preferred = preferred_roots or {}
+    found: dict[str, Installed] = {}
+    scanned_roots: list[Path] = []
+    seen_roots: set[Path] = set()
+    for root in roots:
+        path = Path(root).expanduser()
+        if path in seen_roots:
+            continue
+        seen_roots.add(path)
+        scanned_roots.append(path)
+    # Scan preferred roots first for their own models, then all roots in order.
+    by_root: dict[Path, dict[str, Installed]] = {}
+    for root in scanned_roots:
+        if not root.is_dir():
+            continue
+        entries = {item.model: item for item in installed_models(root)}
+        by_root[root] = entries
+    for model_id, root in preferred.items():
+        path = Path(root).expanduser()
+        if model_id in by_root.get(path, ()):
+            found[model_id] = by_root[path][model_id]
+    for root in scanned_roots:
+        for model_id, item in by_root.get(root, {}).items():
+            found.setdefault(model_id, item)
+    for model_id, local_path in (local_models or {}).items():
+        if model_id in found:
+            continue
+        path = Path(local_path).expanduser()
+        if path.exists():
+            found[model_id] = Installed(model_id, path, local_source=True)
+    return [found[model] for model in sorted(found)]
+
+
+def _positive_int(value):
+    return value if type(value) is int and value > 0 else None
+
+
+def _config_context(link):
+    """The native context window declared in an installed model's config.json,
+    if readable; else None."""
+    try:
+        config = json.loads((Path(link) / "config.json").read_text())
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(config, dict):
+        return None
+    text = config.get("text_config")
+    sources = (text, config) if isinstance(text, dict) else (config,)
+    for source in sources:
+        for key in ("max_position_embeddings", "model_max_length"):
+            if (tokens := _positive_int(source.get(key))) is not None:
+                return tokens
+    return None
+
+
+def _model_family(link):
+    """The family name recorded in an installed model's model.json, or None."""
+    try:
+        record = json.loads((Path(link) / "model.json").read_text())
+    except (OSError, ValueError, TypeError):
+        return None
+    family = record.get("family") if isinstance(record, dict) else None
+    return family if isinstance(family, str) and family else None
+
+
+def _family_report():
+    """Family capability report from `splash families`, or empty on failure."""
+    try:
+        engine_facts = json.loads(
+            model_artifacts.run_engine(["families"], "family report")
+        )
+        return families.option_report(engine_facts)
+    except Exception:
+        return {}
+
+
+@dataclass(frozen=True)
+class ModelAliases:
+    """Per-model --served-model-name bindings under --switch-models.
+
+    A bare name (`Qwen4-35B-A3B`) belongs only to the initial `--model`, so it
+    does not leak onto other models when switching and requests naming it
+    switch back. A scoped `ALIAS=MODEL` binding attaches `ALIAS` to `MODEL`.
+    """
+
+    by_model: dict[str, tuple[str, ...]]
+    to_model: dict[str, str]
+
+    @classmethod
+    def parse(cls, entries, default_model):
+        by_model: dict[str, list[str]] = {}
+        to_model: dict[str, str] = {}
+        for raw in entries or ():
+            if "=" in raw:
+                alias, target = raw.split("=", 1)
+                if not alias or not target:
+                    raise ValueError(
+                        f"invalid --served-model-name mapping {raw!r}: use ALIAS=MODEL"
+                    )
+            else:
+                alias, target = raw, default_model
+            if not alias or not target:
+                continue
+            names = by_model.setdefault(target, [])
+            if alias not in names:
+                names.append(alias)
+            to_model.setdefault(alias, target)
+        return cls(
+            by_model={model: tuple(names) for model, names in by_model.items()},
+            to_model=to_model,
+        )
+
+    def for_model(self, model_id):
+        return self.by_model.get(model_id, ())
+
+    def resolve(self, name):
+        return self.to_model.get(name)
+
+
+_OPTION_BY_FLAG = {option.flag: option for option in serve_options.SERVE_OPTIONS}
+# Router-level network and shared SSD cache root flags stay global; every other
+# serve option can be overridden per model via --switch-config or --model-option.
+_GLOBAL_ONLY_FLAGS = frozenset(
+    {
+        "--host",
+        "--allowed-host",
+        "--allowed-origin",
+        "--api-key",
+        "--no-webui",
+        "--persistent-cache",
+        "--cache-dir",
+        "--max-cache-disk",
+        "--max-cache-disk-writes",
+    }
+)
+_PER_MODEL_OPTIONS = {
+    flag: option
+    for flag, option in _OPTION_BY_FLAG.items()
+    if flag not in _GLOBAL_ONLY_FLAGS
+}
+
+
+_SPECIAL_MODEL_KEYS = frozenset({"models-dir", "model-dir"})
+
+
+def _parse_path_value(value, key):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{key} must be a non-empty directory or file path")
+    path = Path(value.strip()).expanduser()
+    if not path.is_absolute():
+        raise ValueError(f"{key} must be an absolute path, not {value!r}")
+    return path
+
+
+def _parse_models_dirs(value, source):
+    if value is None:
+        return ()
+    raw_list = [value] if isinstance(value, str) else value
+    if not isinstance(raw_list, list):
+        raise ValueError(f"{source}: 'models-dirs' must be a path or list of paths")
+    return tuple(_parse_path_value(item, "models-dirs") for item in raw_list)
+
+
+def _resolve_model_option(raw_key):
+    """Return the ServeOption for a per-model option key (with or without `--`,
+    dashes or underscores), or raise ValueError."""
+    if not isinstance(raw_key, str) or not raw_key.strip():
+        raise ValueError("model option name must be non-empty")
+    normalized = "--" + raw_key.strip().lstrip("-").replace("_", "-")
+    if normalized in _GLOBAL_ONLY_FLAGS:
+        raise ValueError(
+            f"{normalized} is a global router option and cannot be set per model"
+        )
+    option = _PER_MODEL_OPTIONS.get(normalized)
+    if option is None:
+        raise ValueError(f"unknown per-model option {raw_key!r}")
+    return option
+
+
+def _parse_bool(value, flag):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lower = value.strip().lower()
+        if lower in ("true", "1", "yes", "on"):
+            return True
+        if lower in ("false", "0", "no", "off"):
+            return False
+    raise ValueError(f"{flag} expects a boolean (true or false), got {value!r}")
+
+
+def _parse_scalar(option, value):
+    if value is None:
+        return copy.copy(option.default())
+    if isinstance(value, bool):
+        raise ValueError(f"{option.flag} does not accept a boolean value")
+    text = str(value)
+    parser = option.options.get("type")
+    try:
+        parsed = parser(text) if parser is not None else text
+    except (ValueError, TypeError, argparse.ArgumentTypeError) as error:
+        raise ValueError(f"{option.flag}: {error}") from None
+    choices = option.options.get("choices")
+    if choices is not None and parsed not in choices:
+        allowed = ", ".join(map(str, choices))
+        raise ValueError(f"{option.flag}: invalid choice {parsed!r} (choose from {allowed})")
+    return parsed
+
+
+def _parse_option_value(option, value, *, from_cli=False):
+    action = option.options.get("action")
+    if action == "store_true":
+        if not from_cli and not isinstance(value, bool):
+            raise ValueError(f"{option.flag} expects a boolean (true/false)")
+        return _parse_bool(value, option.flag)
+    if action == "append":
+        if value is None:
+            return []
+        if option.flag == "--sampling-default" and isinstance(value, dict):
+            items = [f"{k}={v}" for k, v in value.items()]
+        elif isinstance(value, list):
+            items = value
+        else:
+            items = [value]
+        return [_parse_scalar(option, item) for item in items]
+    return _parse_scalar(option, value)
+
+
+@dataclass(frozen=True)
+class ModelOverrides:
+    """Validated per-model overrides, aliases, and custom storage paths from
+    --served-model-name, --models-dir, --switch-config (JSON), and
+    --model-option MODEL:OPTION=VALUE (CLI).
+
+    Precedence: global CLI flags < --switch-config < --model-option.
+    """
+
+    aliases: ModelAliases
+    options: dict[str, dict[str, object]]
+    models_dirs: tuple[Path, ...] = ()
+    per_model_models_dir: dict[str, Path] = None  # type: ignore[assignment]
+    per_model_local_dir: dict[str, Path] = None  # type: ignore[assignment]
+
+    def __post_init__(self):
+        if self.per_model_models_dir is None:
+            object.__setattr__(self, "per_model_models_dir", {})
+        if self.per_model_local_dir is None:
+            object.__setattr__(self, "per_model_local_dir", {})
+
+    @classmethod
+    def empty(cls):
+        return cls(ModelAliases({}, {}), {})
+
+    @classmethod
+    def load(
+        cls,
+        default_model,
+        served_model_names=(),
+        config_path=None,
+        cli_options=(),
+        extra_models_dirs=(),
+    ):
+        alias_entries = list(served_model_names or ())
+        top_models_dirs: list[Path] = [
+            _parse_path_value(str(p), "--models-dir") for p in (extra_models_dirs or ()) if p is not None
+        ]
+        raw_config: dict[str, dict[str, object]] = {}
+        raw_models_dir: dict[str, Path] = {}
+        raw_local_dir: dict[str, Path] = {}
+        if config_path is not None:
+            path = Path(config_path).expanduser()
+            try:
+                loaded = json.loads(path.read_text())
+            except (OSError, ValueError) as error:
+                raise ValueError(f"cannot read --switch-config {path}: {error}") from None
+            if not isinstance(loaded, dict):
+                raise ValueError(f"--switch-config {path}: root must be a JSON object")
+            if "models-dirs" in loaded or "models_dirs" in loaded:
+                top_models_dirs.extend(
+                    _parse_models_dirs(
+                        loaded.get("models-dirs", loaded.get("models_dirs")),
+                        f"--switch-config {path}",
+                    )
+                )
+            if "models-dir" in loaded or "models_dir" in loaded:
+                top_models_dirs.extend(
+                    _parse_models_dirs(
+                        loaded.get("models-dir", loaded.get("models_dir")),
+                        f"--switch-config {path}",
+                    )
+                )
+            if "models" in loaded:
+                models_section = loaded["models"]
+            else:
+                models_section = {
+                    k: v
+                    for k, v in loaded.items()
+                    if k not in ("models-dirs", "models_dirs", "models-dir", "models_dir")
+                }
+            if not isinstance(models_section, dict):
+                raise ValueError(f"--switch-config {path}: 'models' must be a JSON object")
+            for model_key, settings in models_section.items():
+                if not isinstance(model_key, str) or not model_key:
+                    raise ValueError(f"--switch-config {path}: model key must be a non-empty string")
+                if not isinstance(settings, dict):
+                    raise ValueError(
+                        f"--switch-config {path}: settings for {model_key!r} must be a JSON object"
+                    )
+                parsed_model = {}
+                for raw_key, raw_value in settings.items():
+                    norm = raw_key.strip().lstrip("-").replace("_", "-") if isinstance(raw_key, str) else ""
+                    if norm == "models-dir":
+                        if raw_value is not None:
+                            raw_models_dir[model_key] = _parse_path_value(raw_value, "models-dir")
+                        continue
+                    if norm == "model-dir":
+                        if raw_value is not None:
+                            raw_local_dir[model_key] = _parse_path_value(raw_value, "model-dir")
+                        continue
+                    option = _resolve_model_option(raw_key)
+                    parsed = _parse_option_value(option, raw_value, from_cli=False)
+                    if option.flag == "--served-model-name":
+                        for alias in parsed:
+                            alias_entries.append(f"{alias}={model_key}")
+                    else:
+                        parsed_model[option.dest] = parsed
+                raw_config[model_key] = parsed_model
+
+        raw_cli: list[tuple[str, serve_options.ServeOption, object]] = []
+        raw_cli_models_dir: list[tuple[str, Path]] = []
+        raw_cli_local_dir: list[tuple[str, Path]] = []
+        for entry in cli_options or ():
+            if "=" not in entry:
+                raise ValueError(
+                    f"invalid --model-option {entry!r}: use MODEL:OPTION=VALUE"
+                )
+            head, raw_value = entry.split("=", 1)
+            if ":" not in head:
+                raise ValueError(
+                    f"invalid --model-option {entry!r}: use MODEL:OPTION=VALUE"
+                )
+            model_key, raw_key = head.rsplit(":", 1)
+            if not model_key or not raw_key:
+                raise ValueError(
+                    f"invalid --model-option {entry!r}: use MODEL:OPTION=VALUE"
+                )
+            norm = raw_key.strip().lstrip("-").replace("_", "-")
+            if norm == "models-dir":
+                raw_cli_models_dir.append((model_key, _parse_path_value(raw_value, "models-dir")))
+                continue
+            if norm == "model-dir":
+                raw_cli_local_dir.append((model_key, _parse_path_value(raw_value, "model-dir")))
+                continue
+            option = _resolve_model_option(raw_key)
+            parsed = _parse_option_value(option, raw_value, from_cli=True)
+            if option.flag == "--served-model-name":
+                for alias in parsed:
+                    alias_entries.append(f"{alias}={model_key}")
+            else:
+                raw_cli.append((model_key, option, parsed))
+
+        aliases = ModelAliases.parse(alias_entries, default_model)
+        # Resolve any alias used as a model key in --switch-config or --model-option.
+        merged: dict[str, dict[str, object]] = {}
+        for model_key, parsed_model in raw_config.items():
+            canonical = aliases.resolve(model_key) or model_key
+            merged.setdefault(canonical, {}).update(parsed_model)
+        for model_key, option, parsed in raw_cli:
+            canonical = aliases.resolve(model_key) or model_key
+            target = merged.setdefault(canonical, {})
+            if option.options.get("action") == "append":
+                existing = list(target.get(option.dest, []))
+                existing.extend(parsed)
+                target[option.dest] = existing
+            else:
+                target[option.dest] = parsed
+        per_model_models_dir: dict[str, Path] = {}
+        for model_key, path in raw_models_dir.items():
+            per_model_models_dir[aliases.resolve(model_key) or model_key] = path
+        for model_key, path in raw_cli_models_dir:
+            per_model_models_dir[aliases.resolve(model_key) or model_key] = path
+        per_model_local_dir: dict[str, Path] = {}
+        for model_key, path in raw_local_dir.items():
+            per_model_local_dir[aliases.resolve(model_key) or model_key] = path
+        for model_key, path in raw_cli_local_dir:
+            per_model_local_dir[aliases.resolve(model_key) or model_key] = path
+        all_dirs = tuple(
+            dict.fromkeys((*top_models_dirs, *per_model_models_dir.values()))
+        )
+        return cls(
+            aliases=aliases,
+            options=merged,
+            models_dirs=all_dirs,
+            per_model_models_dir=per_model_models_dir,
+            per_model_local_dir=per_model_local_dir,
+        )
+
+    def for_model(self, model_id):
+        return self.options.get(model_id, {})
+
+    def models_dir_for(self, model_id):
+        return self.per_model_models_dir.get(model_id)
+
+    def local_dir_for(self, model_id):
+        return self.per_model_local_dir.get(model_id)
+
+
+def _adapt_served_args(served, installed, family_info, overrides):
+    """Tailor shared serve options for `installed` before spawning its server:
+    apply explicit per-model overrides, attach only this model's aliases, and
+    reset/clamp options its family does not support (such as --kv-format nvfp4
+    on non-Qwen4 models)."""
+    per_model = overrides.for_model(installed.model)
+    for dest, value in per_model.items():
+        setattr(served, dest, copy.copy(value))
+    # Clear mutually exclusive inherited flags when a per-model override chose the other.
+    if "reasoning_effort" in per_model and per_model["reasoning_effort"] is not None:
+        served.default_reasoning_effort = None
+    elif (
+        "default_reasoning_effort" in per_model
+        and per_model["default_reasoning_effort"] is not None
+    ):
+        served.reasoning_effort = None
+    if per_model.get("disable_ane"):
+        served.recalibrate_ane = False
+    model_aliases = overrides.aliases.for_model(installed.model)
+    served.served_model_name = list(model_aliases)
+    if not model_aliases:
+        served.announce_served_name = False
+    if not family_info:
+        return
+    supported_kv = family_info.get("kv_formats") or ()
+    if (
+        supported_kv
+        and getattr(served, "kv_format", None) is not None
+        and served.kv_format not in supported_kv
+    ):
+        fallback = "int8" if "int8" in supported_kv else supported_kv[0]
+        diagnostics.print_line(
+            f"Note · {installed.model} does not support --kv-format "
+            f"{served.kv_format}; using {fallback}"
+        )
+        served.kv_format = fallback
+    for flag in family_info.get("unusable") or ():
+        option = _OPTION_BY_FLAG.get(flag)
+        if option is None or not hasattr(served, option.dest):
+            continue
+        default = option.default()
+        if getattr(served, option.dest) != default:
+            diagnostics.print_line(
+                f"Note · {installed.model} does not use {flag}; using default"
+            )
+            setattr(served, option.dest, copy.copy(default))
+    max_tokens = _positive_int(family_info.get("max_context_tokens"))
+    if (
+        max_tokens is not None
+        and getattr(served, "max_context", None) is not None
+        and served.max_context > max_tokens
+    ):
+        diagnostics.print_line(
+            f"Note · {installed.model} caps --max-context to {max_tokens}"
+        )
+        served.max_context = max_tokens
+
+
 class SwitchFailed(Exception):
     """A model the router could not start: the failure its server recorded."""
 
@@ -140,13 +612,31 @@ class Models:
     model, listening on `socket_path` and writing its serve record at
     `record_path`, and returns its process."""
 
-    def __init__(self, spawn, catalog, socket_path, record, own_record):
+    def __init__(
+        self,
+        spawn,
+        catalog,
+        socket_path,
+        record,
+        own_record,
+        *,
+        max_context=None,
+        aliases=None,
+        overrides=None,
+        announce_served_name=False,
+        family_report=None,
+    ):
         self._spawn = spawn
         self._catalog = catalog
         self.socket_path = str(socket_path)
         self.record = Path(record)
         # The router's own, which the app follows.
         self._own_record = own_record
+        self.max_context = _positive_int(max_context)
+        self.overrides = overrides or ModelOverrides(aliases or ModelAliases({}, {}), {})
+        self.aliases = aliases or self.overrides.aliases
+        self.announce_served_name = bool(announce_served_name)
+        self._family_report = family_report or {}
         self._condition = threading.Condition()
         self._process = None
         # The model loaded, or loading; None before the first start.
@@ -159,15 +649,61 @@ class Models:
         # Why the router stops serving: a switch whose model, and the one
         # loaded before it, both failed to start. None while it serves.
         self.failure = None
+        # Models that have reached ready in this router session, used to size
+        # the persistent SSD cache's per-model share.
+        self.served = set()
+        # Last server-reported context length per model ID, so switching away
+        # keeps reporting the real planned context in /v1/models.
+        self._known_contexts = {}
+
+    def remember_context(self, model_id, context):
+        tokens = _positive_int(context)
+        if isinstance(model_id, str) and tokens is not None:
+            canonical = self.aliases.resolve(model_id) or model_id
+            with self._condition:
+                self._known_contexts[model_id] = tokens
+                self._known_contexts[canonical] = tokens
+
+    def family_info(self, installed):
+        family = _model_family(installed.link)
+        return self._family_report.get(family) if family else None
+
+    def context_for(self, installed):
+        """The context window to report in /v1/models for an unloaded model:
+        its last server-reported context if it already ran, else its per-model
+        or global --max-context (clamped to the family's limit), else the
+        native window from config.json."""
+        with self._condition:
+            known = self._known_contexts.get(installed.model)
+        if known is not None:
+            return known
+        per_model = self.overrides.for_model(installed.model)
+        configured = (
+            per_model["max_context"]
+            if "max_context" in per_model
+            else self.max_context
+        )
+        if configured is not None:
+            info = self.family_info(installed) or {}
+            cap = _positive_int(info.get("max_context_tokens"))
+            return min(configured, cap) if cap is not None else configured
+        return _config_context(installed.link)
+
+    def announces_alias(self, installed):
+        per_model = self.overrides.for_model(installed.model)
+        if "announce_served_name" in per_model:
+            return bool(per_model["announce_served_name"])
+        return self.announce_served_name
 
     def installed(self):
         return self._catalog()
 
     def find(self, name):
-        """The installed model `name` names, or None."""
+        """The installed model `name` (or a configured alias for it) names, or None."""
         if not isinstance(name, str) or name == "":
             return None
-        return next((item for item in self.installed() if item.model == name), None)
+        target = self.aliases.resolve(name) or name
+        return next((item for item in self.installed() if item.model == target), None)
 
     def start(self, installed):
         """Start `installed` as the first model: SwitchFailed where it cannot
@@ -314,6 +850,7 @@ class Models:
             time.sleep(POLL_SECONDS)
         with self._condition:
             self.ready = True
+            self.served.add(installed.model)
         serve_record.ready(self._own_record)
         diagnostics.print_line(f"Ready · {installed.model}")
 
@@ -501,19 +1038,45 @@ class RouterHandler(BaseHTTPRequestHandler):
                 loaded = []
         for item in loaded:
             item["loaded"] = True
+            self.models.remember_context(
+                item.get("id"),
+                item.get("context_length") or item.get("max_model_len"),
+            )
         names = {item.get("id") for item in loaded}
-        others = [
-            {
-                "id": installed.model,
-                "object": "model",
-                "created": 0,
-                "owned_by": "splash",
-                "loaded": False,
-                **({"input_modalities": ["text"]} if installed.language_only else {}),
-            }
-            for installed in self.models.installed()
-            if installed.model not in names
-        ]
+        others = []
+        for installed in self.models.installed():
+            model_aliases = self.models.aliases.for_model(installed.model)
+            response_model = (
+                model_aliases[0]
+                if self.models.announces_alias(installed) and model_aliases
+                else installed.model
+            )
+            listed_names = tuple(
+                dict.fromkeys((response_model, installed.model, *model_aliases))
+            )
+            context = self.models.context_for(installed)
+            for model_name in listed_names:
+                if model_name in names:
+                    continue
+                names.add(model_name)
+                entry = {
+                    "id": model_name,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "splash",
+                    "loaded": False,
+                    **(
+                        {"input_modalities": ["text"]}
+                        if installed.language_only
+                        else {}
+                    ),
+                }
+                if context is not None:
+                    entry["max_model_len"] = context
+                    entry["context_length"] = context
+                if model_name != response_model:
+                    entry["root"] = response_model
+                others.append(entry)
         data = loaded + others
         if name is not None:
             item = next((item for item in data if item.get("id") == name), None)
@@ -670,16 +1233,64 @@ def _dechunk(data):
     return b"".join(parts)
 
 
-def _spawner(args):
+def _spawner(
+    args,
+    *,
+    cache_slots=None,
+    aliases=None,
+    overrides=None,
+    family_report=None,
+):
     """Start the server of a model as `splash serve --model` runs it, its
     options `args`', listening on a UNIX socket."""
+    resolved_overrides = overrides or ModelOverrides.load(
+        args.model,
+        getattr(args, "served_model_name", ()),
+        config_path=getattr(args, "switch_config", None),
+        cli_options=getattr(args, "model_option", ()),
+        extra_models_dirs=(
+            (args.models_dir,) if getattr(args, "models_dir", None) is not None else ()
+        ),
+    )
+    if aliases is not None:
+        resolved_overrides = ModelOverrides(
+            aliases=aliases,
+            options=resolved_overrides.options,
+            models_dirs=resolved_overrides.models_dirs,
+            per_model_models_dir=resolved_overrides.per_model_models_dir,
+            per_model_local_dir=resolved_overrides.per_model_local_dir,
+        )
+    families_by_name = family_report or {}
 
     def spawn(installed, socket_path, record):
         served = copy.copy(args)
         served.model = installed.model
         served.language_only = installed.language_only
         served.host = f"unix:{socket_path}"
-        command, environment = launcher._server(served, installed.link, record)
+        link = installed.link
+        if installed.local_source:
+            import contextlib
+
+            served.model_dir = installed.link
+            target_root = resolved_overrides.models_dir_for(installed.model) or getattr(
+                args, "models_dir", None
+            ) or paths.MODELS
+            with contextlib.ExitStack() as locks:
+                link = launcher._prepare_local_model(
+                    served, locks, models_root=target_root
+                )
+        family = _model_family(link)
+        _adapt_served_args(
+            served,
+            installed,
+            families_by_name.get(family) if family else None,
+            resolved_overrides,
+        )
+        command, environment = launcher._server(served, link, record)
+        if getattr(served, "persistent_cache", False) and cache_slots is not None:
+            slots = cache_slots(installed)
+            if slots > 1:
+                command.extend(("--cache-model-slots", str(slots)))
         # The server stops once the router has ended, a crash too.
         environment["SPLASH_APP_PID"] = str(os.getpid())
         return subprocess.Popen(command, env=environment, cwd=paths.ROOT)
@@ -728,9 +1339,27 @@ def route(args, first_link, record, *, spawn=None, catalog=None):
     if app := os.environ.get("SPLASH_APP_PID"):
         _watch(int(app))
     models_root = paths.MODELS
+    overrides = ModelOverrides.load(
+        args.model,
+        getattr(args, "served_model_name", ()),
+        config_path=getattr(args, "switch_config", None),
+        cli_options=getattr(args, "model_option", ()),
+        extra_models_dirs=(
+            (args.models_dir,) if getattr(args, "models_dir", None) is not None else ()
+        ),
+    )
+    scan_roots = (models_root, *overrides.models_dirs)
 
     def every():
-        found = installed_models(models_root) if catalog is None else catalog()
+        found = (
+            installed_models_in(
+                scan_roots,
+                preferred_roots=overrides.per_model_models_dir,
+                local_models=overrides.per_model_local_dir,
+            )
+            if catalog is None
+            else catalog()
+        )
         # The first model, as `splash serve` was given it, stays one a
         # request may name: model files on this Mac have no link of their own.
         if not any(item.model == first.model for item in found):
@@ -739,12 +1368,32 @@ def route(args, first_link, record, *, spawn=None, catalog=None):
 
     first = Installed(args.model, Path(first_link), bool(args.language_only))
     runtime = paths.RUNTIME
+    family_report = {} if spawn is not None else _family_report()
+    models = None
+
+    def cache_slots(installed):
+        seen = (models.served if models is not None else set()) | {installed.model}
+        installed_count = max(len(seen), len(every()))
+        if installed_count < 2:
+            return 1
+        return min(installed_count, max(2, len(seen)))
+
     models = Models(
-        spawn or _spawner(args),
+        spawn
+        or _spawner(
+            args,
+            cache_slots=cache_slots,
+            overrides=overrides,
+            family_report=family_report,
+        ),
         every,
         runtime / f"serve-{args.port}-model.sock",
         runtime / f"serve-{args.port}-model.json",
         record,
+        max_context=getattr(args, "max_context", None),
+        overrides=overrides,
+        announce_served_name=getattr(args, "announce_served_name", False),
+        family_report=family_report,
     )
     server = None
     try:

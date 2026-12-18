@@ -118,7 +118,11 @@ tokens when memory permits. To override a setting, pass it to `splash serve`.
 | `--activations bf16` | Use BF16 activations. |
 | `--disable-ane` | Prefill on the GPU alone. |
 | `--max-cache-disk 16G` | Cap the SSD cache (auto: up to 32 GiB). Use `0` to disable. |
-| `--persistent-cache` | Keep the SSD cache across restarts. Off by default. |
+| `--persistent-cache` | Keep the SSD cache across restarts (shared fairly across active models under `--switch-models`). Off by default. |
+| `--models-dir PATH` | Store or load Splash-installed models in a custom directory (Hub weights go into `<dir>/.hub-cache`). |
+| `--switch-models` | Serve every installed model at one address, switching on demand when a request names another model. |
+| `--switch-config PATH` | JSON file with per-model options, aliases, and storage directories under `--switch-models`. |
+| `--model-option M:K=V` | Repeatable per-model override under `--switch-models` (e.g. `Ternary-Bonsai-2.5-27B:kv-format=bf16`). |
 
 Qwen4-35B-A3B and Inkling-2-Mini default to BF16 activations. Other models
 use `auto`. Eligible models use the Neural Engine for prefill when faster.
@@ -129,7 +133,77 @@ access, authentication, browser apps on other origins, and other options, see
 `splash serve --help`.
 [KV precision](docs/server.md#kv-cache-precision) ·
 [SSD cache](docs/server.md#ssd-cache) ·
-[Advanced memory settings](docs/server.md#memory-and-context)
+[Advanced memory settings](docs/server.md#memory-and-context) ·
+[Switching models](docs/server.md#switching-models)
+
+### Switching models & per-model configuration
+
+With `--switch-models`, one `splash serve` address serves every installed model
+(one loaded at a time). `/v1/models` lists the loaded model and all other
+installed models with their `max_model_len` / `context_length` and aliases; a
+request naming another model waits for in-flight requests to finish, stops the
+current model, loads the requested one, and forwards the request.
+
+- **Fair-share persistent SSD cache** · With `--persistent-cache`, active models
+  share `--max-cache-disk` fairly (protecting namespaces used within the last
+  24 hours) so alternating between models keeps each model's cached prefixes
+  instead of evicting each other's cache directories.
+- **Scoped aliases & automatic family adaptation** · A bare
+  `--served-model-name ALIAS` applies only to the initial `--model`, and
+  `--served-model-name ALIAS=OWNER/REPO[:VARIANT]` binds an alias to another
+  model. Family-specific options unsupported by the target model (such as
+  `--kv-format nvfp4` on non-Qwen4 models) automatically fall back to that
+  family's default.
+- **Per-model options (config file and CLI)** · Override options such as
+  `kv-format`, `max-context`, `max-concurrent-requests`, `served-model-name`,
+  `announce-served-name`, `weights`, `default-reasoning-effort`, or
+  `sampling-default` per model via `--switch-config PATH` (JSON) and/or
+  repeatable `--model-option MODEL:OPTION=VALUE` flags (precedence: global CLI
+  flags → `--switch-config` → `--model-option`).
+- **Multiple model directories** · Keep models across multiple drives by
+  setting top-level `"models-dirs"` or per-model `"models-dir"` / `"model-dir"`
+  in `--switch-config`, or passing `--models-dir PATH` on the command line.
+  Downloading into a custom `--models-dir` stores Hugging Face weight blobs in
+  `<models-dir>/.hub-cache` unless `HF_HUB_CACHE` or `HF_HOME` is set.
+
+```json
+{
+  "models-dirs": ["/Volumes/LLM_USB/models"],
+  "models": {
+    "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M": {
+      "served-model-name": "Qwen4-35B-A3B",
+      "announce-served-name": true,
+      "kv-format": "nvfp4",
+      "max-context": "512K",
+      "max-concurrent-requests": 8
+    },
+    "prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0": {
+      "served-model-name": "Ternary-Bonsai-2.5-27B",
+      "announce-served-name": true,
+      "kv-format": "bf16",
+      "max-context": "256K",
+      "max-concurrent-requests": 4
+    },
+    "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0": {
+      "models-dir": "/Volumes/LLM_USB/models",
+      "served-model-name": "Qwen3.8-Flash-Next",
+      "announce-served-name": true,
+      "kv-format": "int8",
+      "max-context": "256K",
+      "max-concurrent-requests": 4
+    }
+  }
+}
+```
+
+```bash
+splash serve \
+  --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M \
+  --max-cache-disk 128G \
+  --persistent-cache \
+  --switch-models \
+  --switch-config ~/.config/splash/models.json
+```
 
 ## Performance
 

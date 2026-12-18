@@ -182,6 +182,58 @@ class RouterTest(unittest.TestCase):
         status, _ = self.request("GET", "/v1/models/c/none")
         self.assertEqual(status, 404)
 
+    def test_unloaded_models_report_context_length_and_max_model_len(self):
+        # 1. Observed context from a previously loaded model is remembered after switching away.
+        status, raw = self.request("GET", "/v1/models")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.post({"model": "b/two"})[0], 200)
+        listed = json.loads(self.request("GET", "/v1/models")[1])["data"]
+        by_id = {item["id"]: item for item in listed}
+        self.assertEqual(by_id["a/one"]["loaded"], False)
+        self.assertEqual(by_id["a/one"]["context_length"], 4096)
+        self.assertEqual(by_id["a/one"]["max_model_len"], 4096)
+
+        # 2. Explicit --max-context applies to unloaded models before they have run.
+        self.models.max_context = 524288
+        listed = json.loads(self.request("GET", "/v1/models")[1])["data"]
+        by_id = {item["id"]: item for item in listed}
+        self.assertEqual(by_id["fail/three"]["context_length"], 524288)
+        self.assertEqual(by_id["fail/three"]["max_model_len"], 524288)
+        # Observed context for a/one still takes precedence over --max-context.
+        self.assertEqual(by_id["a/one"]["context_length"], 4096)
+
+        # 3. With auto (--max-context None), fall back to config.json on disk.
+        self.models.max_context = None
+        model_dir = self.directory / "cfg-model"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps({"text_config": {"max_position_embeddings": 262144}})
+        )
+        self.catalog.append(router.Installed("c/config", model_dir))
+        listed = json.loads(self.request("GET", "/v1/models")[1])["data"]
+        by_id = {item["id"]: item for item in listed}
+        self.assertEqual(by_id["c/config"]["context_length"], 262144)
+        self.assertEqual(by_id["c/config"]["max_model_len"], 262144)
+
+    def test_scoped_aliases_list_and_route_to_their_model(self):
+        self.models.aliases = router.ModelAliases.parse(
+            ["alias-one", "alias-two=b/two"], "a/one"
+        )
+        # /v1/models lists unloaded alias-two with root b/two and resolves GET /v1/models/alias-two.
+        listed = json.loads(self.request("GET", "/v1/models")[1])["data"]
+        by_id = {item["id"]: item for item in listed}
+        self.assertEqual(by_id["alias-two"]["loaded"], False)
+        self.assertEqual(by_id["alias-two"]["root"], "b/two")
+        status, raw = self.request("GET", "/v1/models/alias-two")
+        self.assertEqual((status, json.loads(raw)["id"]), (200, "alias-two"))
+
+        # Requesting alias-two switches to b/two; requesting alias-one switches back to a/one.
+        status, answer = self.post({"model": "alias-two"})
+        self.assertEqual((status, answer["served_by"]), (200, "b/two"))
+        status, answer = self.post({"model": "alias-one"})
+        self.assertEqual((status, answer["served_by"]), (200, "a/one"))
+        self.assertEqual(self.fakes.started, ["a/one", "b/two", "a/one"])
+
     def test_a_listing_the_loaded_server_refuses_is_refused(self):
         status, _ = self.request(
             "GET", "/v1/models", headers={"Authorization": "Bearer wrong"}
@@ -368,6 +420,74 @@ class InstalledModelsTest(unittest.TestCase):
             [("owner/named:Q4", False), ("owner/text", True)],
         )
 
+    def test_scans_multiple_models_dirs_and_prefers_per_model_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            default_root = base / "default-models"
+            usb_root = base / "usb-models"
+            local_gguf = base / "custom.gguf"
+            weights = base / "weights.gguf"
+            weights.write_bytes(b"x")
+            local_gguf.write_bytes(b"y")
+
+            def install(root, link_rel, model):
+                assemblies = root / ".resolved"
+                target = assemblies / f"{len(list(assemblies.glob('*')))}"
+                target.mkdir(parents=True)
+                (target / "model.json").write_text(
+                    json.dumps(
+                        {"model": model, "files": {"w.gguf": {"path": str(weights), "bytes": 1}}}
+                    )
+                )
+                link = root / link_rel
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target)
+                return link
+
+            default_a = install(default_root, "owner/shared:Q4", "owner/shared:Q4")
+            usb_a = install(usb_root, "owner/shared:Q4", "owner/shared:Q4")
+            usb_b = install(usb_root, "owner/on-usb:Q2", "owner/on-usb:Q2")
+
+            found = router.installed_models_in(
+                (default_root, usb_root, base / "missing-drive"),
+                preferred_roots={"owner/shared:Q4": usb_root},
+                local_models={"custom/local": local_gguf},
+            )
+            by_id = {item.model: item for item in found}
+            self.assertEqual(set(by_id), {"owner/shared:Q4", "owner/on-usb:Q2", "custom/local"})
+            self.assertEqual(by_id["owner/shared:Q4"].link, usb_a)
+            self.assertNotEqual(by_id["owner/shared:Q4"].link, default_a)
+            self.assertEqual(by_id["owner/on-usb:Q2"].link, usb_b)
+            self.assertEqual((by_id["custom/local"].link, by_id["custom/local"].local_source), (local_gguf, True))
+
+            # Config file models-dirs + per-model models-dir + CLI --model-option models-dir.
+            config = base / "models.json"
+            config.write_text(
+                json.dumps(
+                    {
+                        "models-dirs": [str(usb_root)],
+                        "models": {
+                            "owner/on-usb:Q2": {
+                                "served-model-name": "USB-Model",
+                                "models-dir": str(usb_root),
+                            },
+                            "custom/local": {
+                                "model-dir": str(local_gguf),
+                            },
+                        },
+                    }
+                )
+            )
+            overrides = router.ModelOverrides.load(
+                "owner/shared:Q4",
+                config_path=config,
+                cli_options=[f"owner/shared:Q4:models-dir={usb_root}"],
+            )
+            self.assertIn(usb_root, overrides.models_dirs)
+            self.assertEqual(overrides.models_dir_for("owner/on-usb:Q2"), usb_root)
+            self.assertEqual(overrides.models_dir_for("owner/shared:Q4"), usb_root)
+            self.assertEqual(overrides.local_dir_for("custom/local"), local_gguf)
+
 
 class LauncherTest(unittest.TestCase):
     def test_switch_models_runs_the_router_with_the_serve_command_line(self):
@@ -382,6 +502,288 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(environment["SPLASH_ROUTER_MODEL_DIR"], "/prepared")
         routed = launcher.parse_args(command[command.index("install.router") + 1 :])
         self.assertEqual((routed.model, routed.port), ("owner/repo", 8123))
+
+    def test_spawner_passes_cache_model_slots_for_persistent_cache(self):
+        from install import launcher
+
+        with_cache = launcher.parse_args(
+            [
+                "serve",
+                "--model",
+                "a/one",
+                "--switch-models",
+                "--persistent-cache",
+                "--max-cache-disk",
+                "16G",
+            ]
+        )
+        without_cache = launcher.parse_args(
+            ["serve", "--model", "a/one", "--switch-models"]
+        )
+        commands = []
+        with mock.patch("subprocess.Popen", side_effect=lambda cmd, **_: commands.append(cmd)):
+            spawn_two = router._spawner(with_cache, cache_slots=lambda _: 2)
+            spawn_two(router.Installed("a/one", Path("/m/a")), "/tmp/s.sock", Path("/tmp/r.json"))
+            spawn_one = router._spawner(with_cache, cache_slots=lambda _: 1)
+            spawn_one(router.Installed("a/one", Path("/m/a")), "/tmp/s.sock", Path("/tmp/r.json"))
+            spawn_off = router._spawner(without_cache, cache_slots=lambda _: 2)
+            spawn_off(router.Installed("a/one", Path("/m/a")), "/tmp/s.sock", Path("/tmp/r.json"))
+        self.assertEqual(commands[0][-2:], ["--cache-model-slots", "2"])
+        self.assertNotIn("--cache-model-slots", commands[1])
+        self.assertNotIn("--cache-model-slots", commands[2])
+
+    def test_served_models_tracks_only_models_that_reached_ready(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fakes = Fakes()
+            catalog = installed("a/one", "b/two", "fail/three")
+            models = router.Models(
+                fakes.spawn,
+                lambda: catalog,
+                root / "model.sock",
+                root / "model.json",
+                root / "serve.json",
+            )
+            self.addCleanup(models.close)
+            models.start(catalog[0])
+            self.assertEqual(models.served, {"a/one"})
+            models.acquire("b/two")
+            models.release()
+            self.assertEqual(models.served, {"a/one", "b/two"})
+            with self.assertRaises(router.SwitchFailed):
+                models.acquire("fail/three")
+            self.assertEqual(models.served, {"a/one", "b/two"})
+
+    def test_spawner_adapts_family_options_and_scopes_aliases(self):
+        from install import launcher
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            qwen4 = root / "qwen4"
+            bonsai = root / "bonsai"
+            flint = root / "flint"
+            for folder, family in (
+                (qwen4, "Qwen4-35B-A3B"),
+                (bonsai, "Qwen3.8-27B"),
+                (flint, "Flint"),
+            ):
+                folder.mkdir()
+                (folder / "model.json").write_text(json.dumps({"family": family}))
+
+            family_report = {
+                "Qwen4-35B-A3B": {
+                    "kv_formats": ["int8", "bf16", "nvfp4"],
+                    "unusable": ["--disable-ane"],
+                    "max_context_tokens": 1048576,
+                },
+                "Qwen3.8-27B": {
+                    "kv_formats": ["int8", "bf16"],
+                    "unusable": ["--ple-memory", "--expert-memory"],
+                    "max_context_tokens": 1010000,
+                },
+                "Flint": {
+                    "kv_formats": ["int8", "bf16"],
+                    "unusable": ["--state-format", "--ple-memory"],
+                    "max_context_tokens": 262144,
+                },
+            }
+            args = launcher.parse_args(
+                [
+                    "serve",
+                    "--model",
+                    "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
+                    "--served-model-name",
+                    "Qwen4-35B-A3B",
+                    "--served-model-name",
+                    "Ternary-Bonsai-2.5-27B=prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0",
+                    "--announce-served-name",
+                    "--max-context",
+                    "512K",
+                    "--kv-format",
+                    "nvfp4",
+                    "--ple-memory",
+                    "2G",
+                    "--switch-models",
+                ]
+            )
+            commands = []
+            with mock.patch(
+                "subprocess.Popen", side_effect=lambda cmd, **_: commands.append(cmd)
+            ):
+                spawn = router._spawner(args, family_report=family_report)
+                spawn(
+                    router.Installed("unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", qwen4),
+                    "/tmp/s.sock",
+                    Path("/tmp/r.json"),
+                )
+                spawn(
+                    router.Installed(
+                        "prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0", bonsai
+                    ),
+                    "/tmp/s.sock",
+                    Path("/tmp/r.json"),
+                )
+                spawn(
+                    router.Installed("owner/Flint", flint),
+                    "/tmp/s.sock",
+                    Path("/tmp/r.json"),
+                )
+            # Qwen4 keeps nvfp4, ple-memory, 512K, and only its own alias.
+            self.assertIn("--kv-format=nvfp4", commands[0])
+            self.assertIn("--ple-memory=2147483648", commands[0])
+            self.assertIn("--served-model-name=Qwen4-35B-A3B", commands[0])
+            self.assertIn("--announce-served-name", commands[0])
+            self.assertNotIn("--served-model-name=Ternary-Bonsai-2.5-27B", commands[0])
+
+            # Bonsai drops nvfp4 (falls back to default int8) and --ple-memory, and gets only its alias.
+            self.assertFalse(any(arg.startswith("--kv-format=") for arg in commands[1]))
+            self.assertFalse(any(arg.startswith("--ple-memory=") for arg in commands[1]))
+            self.assertIn("--served-model-name=Ternary-Bonsai-2.5-27B", commands[1])
+            self.assertIn("--announce-served-name", commands[1])
+            self.assertNotIn("--served-model-name=Qwen4-35B-A3B", commands[1])
+
+            # Flint has no alias (drops --announce-served-name) and clamps --max-context to 262144.
+            self.assertFalse(any(arg.startswith("--served-model-name=") for arg in commands[2]))
+            self.assertNotIn("--announce-served-name", commands[2])
+            self.assertIn("--max-context=262144", commands[2])
+
+    def test_switch_config_and_cli_model_options_override_per_model(self):
+        from install import launcher
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_file = root / "switch.json"
+            config_file.write_text(
+                json.dumps(
+                    {
+                        "models": {
+                            "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M": {
+                                "served-model-name": "Qwen4-35B-A3B",
+                                "announce-served-name": True,
+                                "kv-format": "nvfp4",
+                                "max-context": "512K",
+                                "max-concurrent-requests": 8,
+                            },
+                            "prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0": {
+                                "served-model-name": "Ternary-Bonsai-2.5-27B",
+                                "announce-served-name": True,
+                                "kv-format": "int8",
+                                "max-context": "256K",
+                                "max-concurrent-requests": 4,
+                                "sampling-default": {"temperature": 0.6},
+                            },
+                        }
+                    }
+                )
+            )
+            args = launcher.parse_args(
+                [
+                    "serve",
+                    "--model",
+                    "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
+                    "--max-context",
+                    "512K",
+                    "--switch-models",
+                    "--switch-config",
+                    str(config_file),
+                    # CLI --model-option overrides --switch-config (even using the alias!).
+                    "--model-option",
+                    "Ternary-Bonsai-2.5-27B:kv-format=bf16",
+                    "--model-option",
+                    "Ternary-Bonsai-2.5-27B:max-concurrent-requests=2",
+                    "--model-option",
+                    "prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0:default-reasoning-effort=low",
+                ]
+            )
+            commands = []
+            with mock.patch(
+                "subprocess.Popen", side_effect=lambda cmd, **_: commands.append(cmd)
+            ):
+                spawn = router._spawner(args)
+                spawn(
+                    router.Installed(
+                        "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", root / "qwen4"
+                    ),
+                    "/tmp/s.sock",
+                    Path("/tmp/r.json"),
+                )
+                spawn(
+                    router.Installed(
+                        "prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0", root / "bonsai"
+                    ),
+                    "/tmp/s.sock",
+                    Path("/tmp/r.json"),
+                )
+            # Qwen4 gets its config file settings.
+            self.assertIn("--kv-format=nvfp4", commands[0])
+            self.assertIn("--max-context=524288", commands[0])
+            self.assertIn("--max-concurrent-requests=8", commands[0])
+            self.assertIn("--served-model-name=Qwen4-35B-A3B", commands[0])
+            self.assertIn("--announce-served-name", commands[0])
+            # Bonsai gets config file values overridden by CLI --model-option.
+            self.assertIn("--kv-format=bf16", commands[1])
+            self.assertIn("--max-context=262144", commands[1])
+            self.assertIn("--max-concurrent-requests=2", commands[1])
+            self.assertIn("--default-reasoning-effort=low", commands[1])
+            self.assertIn("--sampling-default=temperature=0.6", commands[1])
+            self.assertIn("--served-model-name=Ternary-Bonsai-2.5-27B", commands[1])
+            self.assertIn("--announce-served-name", commands[1])
+
+            # Models.context_for immediately reflects each unloaded model's configured max-context.
+            overrides = router.ModelOverrides.load(
+                args.model,
+                args.served_model_name,
+                config_path=args.switch_config,
+                cli_options=args.model_option,
+            )
+            models = router.Models(
+                lambda *_: None,
+                lambda: [],
+                root / "m.sock",
+                root / "m.json",
+                root / "own.json",
+                max_context=args.max_context,
+                overrides=overrides,
+            )
+            self.assertEqual(
+                models.context_for(
+                    router.Installed("prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0", root / "bonsai")
+                ),
+                262144,
+            )
+
+    def test_switch_config_and_model_option_validation_errors(self):
+        from install import launcher
+
+        for bad in (
+            ["serve", "--model", "a/one", "--model-option", "a/one:kv-format=bf16"],
+            [
+                "serve",
+                "--model",
+                "a/one",
+                "--switch-models",
+                "--model-option",
+                "a/one:host=0.0.0.0",
+            ],
+            [
+                "serve",
+                "--model",
+                "a/one",
+                "--switch-models",
+                "--model-option",
+                "a/one:not-a-real-flag=1",
+            ],
+            [
+                "serve",
+                "--model",
+                "a/one",
+                "--switch-models",
+                "--model-option",
+                "a/one:max-concurrent-requests=99",
+            ],
+        ):
+            with self.subTest(argv=bad), self.assertRaises(launcher.ArgumentRefusal):
+                launcher.parse_args(bad)
 
 
 if __name__ == "__main__":
