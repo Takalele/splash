@@ -1245,6 +1245,10 @@ struct ServerTests {
         #expect(report.lanesCost == nil)
         let lanes = Server.report(Data(#"{"capabilities": {"max_context_tokens": 180224}, "memory_plan": {"maximum_context_tokens": 196608, "budget": {"maximum_batch_width": 8, "default_lanes_context_tokens": 262144}}}"#.utf8))
         #expect(lanes?.lanesCost == Server.LanesCost(lanes: 8, context: 180224, defaultContext: 262144))
+        // A router switching models answers 503 with the target model; other 503 bodies are ignored.
+        #expect(Server.switchingModel(Data(#"{"status": "switching", "model": "b/two"}"#.utf8)) == "b/two")
+        #expect(Server.switchingModel(Data(#"{"status": "switching", "model": null}"#.utf8)) == nil)
+        #expect(Server.switchingModel(Data(#"{"error": {"message": "no model is loaded"}}"#.utf8)) == nil)
     }
 
     /// What a running request does, as the engine's phase gives it, and when it came; one without

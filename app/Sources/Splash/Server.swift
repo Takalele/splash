@@ -746,10 +746,12 @@ final class Server {
         guard let report = await status(), phase == .ready else { return }
         // A server that switches models on request loads the one a request named in place of this
         // one: its start is followed as one of the app's own is.
-        if settings["--switch-models"] == "true", let served = report.model, let model, !Self.names(served, model) {
+        if settings["--switch-models"] == "true", let served = report.model, let model,
+           report.switching || !Self.names(served, model) {
             switched(to: served)
             return
         }
+        if report.switching { return }
         asleep = report.asleep
         recovering = report.recovering
         activity = report.activity
@@ -789,6 +791,8 @@ final class Server {
         /// The model the server serves, or loads in place of the one before where it switches
         /// models on request (`--switch-models`).
         var model: String?
+        /// True when a router's 503 `/status` reported a model switch in progress.
+        var switching = false
     }
 
     /// The report of `/status`'s body, if it is one, asked `now`.
@@ -898,14 +902,34 @@ final class Server {
         return models.data.first
     }
 
+    /// The model a switching router's 503 `/status` names, if `data` is one.
+    nonisolated static func switchingModel(_ data: Data) -> String? {
+        struct Switching: Decodable {
+            let status: String?
+            let model: String?
+        }
+        guard let reply = try? JSONDecoder().decode(Switching.self, from: data),
+              reply.status == "switching",
+              let model = reply.model, !model.isEmpty else { return nil }
+        return model
+    }
+
     private func status() async -> Report? {
         let asked = Date.now
         var request = settings.request("status")
         request.timeoutInterval = 2
-        // A refusal has no status fields. Keep the last report until the server answers again.
         guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return Self.report(data, at: asked)
+              let code = (response as? HTTPURLResponse)?.statusCode else { return nil }
+        if code == 200 {
+            return Self.report(data, at: asked)
+        }
+        // While a router switches models, /status answers 503 with the target model so the app can
+        // follow its start from the serve record before the new server is ready.
+        if code == 503, settings["--switch-models"] == "true", let target = Self.switchingModel(data) {
+            return Report(activity: Activity(), asleep: false, model: target, switching: true)
+        }
+        // Any other refusal has no status fields. Keep the last report until the server answers again.
+        return nil
     }
 }
 
