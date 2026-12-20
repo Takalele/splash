@@ -346,7 +346,16 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const bool externalDraft = draftDir.has_value();
   const bool hasVision = core.maxImagePatches != 0;
   ResidentModel::ExpertStreaming expertStreaming{};
-  const uint64_t residentBytes = ResidentModel::requiredBytes(context, lanes, q8Trunk, 0, externalDraft, hasVision);
+  const uint64_t residentBytes = [&]() -> uint64_t {
+    if (const auto omlxWeights = ResidentModel::omlxWeightBytes(resources.modelRoot / "target", externalDraft, hasVision)) {
+      const uint64_t kvAndScratch =
+          ResidentModel::nonExpertBytes(context, lanes, true, externalDraft, hasVision) -
+          ((6656ULL << 20) + (hasVision ? (1408ULL << 20) : 0ULL));
+      return *omlxWeights + (1024ULL << 20) + kvAndScratch;
+    }
+    return ResidentModel::requiredBytes(context, lanes, q8Trunk, 0, externalDraft, hasVision);
+  }();
+  const bool isOmlx = ResidentModel::omlxWeightBytes(resources.modelRoot / "target", externalDraft, hasVision).has_value();
   const uint64_t minExperts = ResidentModel::minimumExpertMemoryBytes();
   const uint64_t allExperts = ResidentModel::totalExpertMemoryBytes();
   const uint64_t charged = governor.snapshot().chargedBytes;
@@ -356,6 +365,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       break;
     case StreamedSetting::Mode::Size:
     case StreamedSetting::Mode::Loaded:
+      if (isOmlx)
+        throw UsageError("--expert-memory streaming is not supported for oMLX Trellis checkpoints; omit it to run resident");
       if (resources.expertMemory.bytes < minExperts)
         throw UsageError("--expert-memory needs at least " + std::to_string((minExperts + (1ULL << 20) - 1) >> 20) +
                          " MiB for " + std::string(ResidentModel::family));
@@ -364,6 +375,10 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       break;
     case StreamedSetting::Mode::Auto:
       if (residentBytes > budget) {
+        if (isOmlx)
+          throw UsageError("oMLX NemoChonk checkpoint needs ~" + std::to_string(residentBytes >> 20) +
+                           " MiB resident (budget " + std::to_string(budget >> 20) +
+                           " MiB); lower --max-context or use a smaller oQh quant");
         const uint64_t nonExpert = ResidentModel::nonExpertBytes(context, lanes, q8Trunk, externalDraft, hasVision);
         if (budget < nonExpert + minExperts)
           throw UsageError("resident target needs at least " + std::to_string((nonExpert + minExperts) >> 20) +
@@ -383,7 +398,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                                 minExperts, expertStreaming.memoryBytes))
             : 0;
     const auto bytes =
-        ResidentModel::requiredBytes(context, lanes, q8Trunk, startupExpertBytes, externalDraft, hasVision);
+        isOmlx ? residentBytes
+               : ResidentModel::requiredBytes(context, lanes, q8Trunk, startupExpertBytes, externalDraft, hasVision);
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
                                                lanes, quantizeTrunk, expertStreaming, draftDir);

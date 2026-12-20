@@ -3,6 +3,8 @@
 #include "metal/abi/DraftAttention.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Sampling.h"
+#include "metal/abi/Trellis.h"
+#include "metal/kernels/common/trellis.h"
 #include "model/DFlashDraft.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/GgufFile.hpp"
@@ -47,6 +49,7 @@ constexpr std::string_view kLayers = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EM
 struct Delta final {
   TextMatrix input, output;
   ops::DeltaProductWeights weights;
+  TextMatrix decayBeta{};
 };
 
 struct Mixer final {
@@ -1670,6 +1673,892 @@ ops::ProjectionShape af4g64Shape(uint32_t out, uint32_t in) {
       .shape();
 }
 
+// --- oMLX mistral_large5 / omlx_oqh v2 (Trellis) loader ---
+
+template <uint32_t Code>
+void orderTrellisTiles(uint32_t *data, uint32_t columns, uint64_t tileRows) noexcept {
+  constexpr uint32_t width = 32;
+  constexpr uint32_t stride = TRELLIS_TILE_STRIDE;
+  std::array<uint32_t, width * Code> stripe;
+  for (uint64_t row = 0; row < tileRows; ++row) {
+    for (uint32_t col = 0; col < columns / 16u; col += width) {
+      const uint32_t count = std::min(width, columns / 16u - col);
+      std::memcpy(stripe.data(), data, count * Code * sizeof(uint32_t));
+      for (uint32_t tile = 0; tile < count; tile += stride)
+        for (uint32_t j = 0; j < stride; ++j)
+          trellis_unpack_tile(data + tile * Code + j, stripe.data() + 4 * (tile + j), Code, 4 * count, stride);
+      data += count * Code;
+    }
+  }
+}
+
+void unpackTrellisWords(uint32_t *data, uint32_t columns, uint64_t tileRows, uint32_t code) {
+  switch (code) {
+  case TrellisT2: orderTrellisTiles<TrellisT2>(data, columns, tileRows); return;
+  case TrellisT2p5: orderTrellisTiles<TrellisT2p5>(data, columns, tileRows); return;
+  case TrellisT3: orderTrellisTiles<TrellisT3>(data, columns, tileRows); return;
+  case TrellisT3p5: orderTrellisTiles<TrellisT3p5>(data, columns, tileRows); return;
+  case TrellisT4: orderTrellisTiles<TrellisT4>(data, columns, tileRows); return;
+  case TrellisT5: orderTrellisTiles<TrellisT5>(data, columns, tileRows); return;
+  case TrellisT6: orderTrellisTiles<TrellisT6>(data, columns, tileRows); return;
+  }
+  throw WeightStoreError("unsupported oQh Trellis code: " + std::to_string(code));
+}
+
+void quantizeFloatRowToSplitQ8(const float *src, int8_t *dstCode, uint16_t *dstScale, uint32_t in) noexcept {
+  const uint32_t blocks = in / 32u;
+  for (uint32_t b = 0; b < blocks; ++b) {
+    float maxAbs = 0.0f;
+    for (uint32_t k = 0; k < 32u; ++k) {
+      const float a = std::fabs(src[b * 32u + k]);
+      if (a > maxAbs) maxAbs = a;
+    }
+    const uint16_t bfScale = floatToBf16(maxAbs / 127.0f);
+    dstScale[b] = bfScale;
+    const float roundedScale = bf16ToFloat(bfScale);
+    const float inv = roundedScale > 0.0f ? 1.0f / roundedScale : 0.0f;
+    int8_t *outBlk = dstCode + b * 32u;
+    for (uint32_t k = 0; k < 32u; ++k)
+      outBlk[k] = static_cast<int8_t>(std::clamp<int>(static_cast<int>(std::lround(src[b * 32u + k] * inv)), -127, 127));
+  }
+}
+
+void quantizeFloatRowToDraftQ4(const float *src, uint8_t *dstCode, uint16_t *dstScale, uint32_t in) noexcept {
+  const uint32_t blocks = in / 32u;
+  for (uint32_t b = 0; b < blocks; ++b) {
+    float maxAbs = 0.0f;
+    for (uint32_t k = 0; k < 32u; ++k) {
+      const float a = std::fabs(src[b * 32u + k]);
+      if (a > maxAbs) maxAbs = a;
+    }
+    const uint16_t bfScale = floatToBf16(maxAbs / 7.0f);
+    dstScale[b] = bfScale;
+    const float inv = maxAbs > 0.0f ? 7.0f / maxAbs : 0.0f;
+    uint8_t *outBlk = dstCode + b * 16u;
+    for (uint32_t k = 0; k < 16u; ++k) {
+      const int q0 = std::clamp<int>(static_cast<int>(std::lround(src[b * 32u + 2u * k] * inv)), -7, 7) + 8;
+      const int q1 = std::clamp<int>(static_cast<int>(std::lround(src[b * 32u + 2u * k + 1u] * inv)), -7, 7) + 8;
+      outBlk[k] = static_cast<uint8_t>(q0 | (q1 << 4));
+    }
+  }
+}
+
+void dequantizeMlxAffineRow(const uint32_t *words, const uint16_t *scales, const uint16_t *biases, bool fp16Scale,
+                            uint32_t bits, uint32_t groupSize, uint32_t in, float *dst) noexcept {
+  const uint32_t mask = (1u << bits) - 1u;
+  const uint32_t perWord = 32u / bits;
+  const uint32_t groups = in / groupSize;
+  for (uint32_t g = 0; g < groups; ++g) {
+    const float sc = fp16Scale ? fp16ToFloat(scales[g]) : bf16ToFloat(scales[g]);
+    const float bi = fp16Scale ? fp16ToFloat(biases[g]) : bf16ToFloat(biases[g]);
+    const uint32_t base = g * groupSize;
+    for (uint32_t i = 0; i < groupSize; ++i) {
+      const uint32_t col = base + i;
+      const uint32_t q = (words[col / perWord] >> ((col % perWord) * bits)) & mask;
+      dst[col] = static_cast<float>(q) * sc + bi;
+    }
+  }
+}
+
+bool isOmlxDirectory(const std::filesystem::path &directory) {
+  std::error_code error;
+  const auto configPath = directory / "config.json";
+  if (!std::filesystem::is_regular_file(configPath, error)) return false;
+  @autoreleasepool {
+    NSData *data = [NSData dataWithContentsOfFile:@(configPath.c_str())];
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![parsed isKindOfClass:NSDictionary.class]) return false;
+    if ([parsed[@"model_type"] isEqual:@"mistral_large5"]) return true;
+    id text = parsed[@"text_config"];
+    return [text isKindOfClass:NSDictionary.class] && [text[@"model_type"] isEqual:@"mistral_large5"];
+  }
+}
+
+struct OmlxConfig final {
+  OqhManifest oqh;
+  bool hasVisionConfig = false;
+};
+
+OmlxConfig readOmlxConfig(const std::filesystem::path &directory, bool vision) {
+  @autoreleasepool {
+    NSData *data = [NSData dataWithContentsOfFile:@((directory / "config.json").c_str())];
+    id root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![root isKindOfClass:NSDictionary.class]) throw WeightStoreError("invalid oMLX mistral_large5 config.json");
+    NSDictionary *text = [root[@"text_config"] isKindOfClass:NSDictionary.class] ? root[@"text_config"] : root;
+    auto eqNum = [](id v, double expected, double tol = 1e-9) {
+      return [v isKindOfClass:NSNumber.class] && std::fabs([v doubleValue] - expected) <= tol;
+    };
+    if (![text[@"model_type"] isEqual:@"mistral_large5"] || !eqNum(text[@"vocab_size"], NemoChonk::vocabulary) ||
+        !eqNum(text[@"hidden_size"], WIDE_WIDTH) || !eqNum(text[@"num_hidden_layers"], kGgufBlocks.size()) ||
+        ![text[@"hybrid_layer_pattern"] isEqual:@(kLayers.data())] ||
+        !eqNum(text[@"max_position_embeddings"], NemoChonk::maximumContext) ||
+        !eqNum(text[@"num_attention_heads"], SPARSE_QUERY_HEADS) || !eqNum(text[@"num_key_value_heads"], 1) ||
+        !eqNum(text[@"head_dim"], SPARSE_MQA_WIDTH) || !eqNum(text[@"intermediate_size"], 12288) ||
+        !eqNum(text[@"rms_norm_eps"], 1e-5, 1e-7) || !eqNum(text[@"activation_tanh_clamp_scale"], 16.0, 1e-4) ||
+        !eqNum(text[@"num_residual_streams"], 3) || !eqNum(text[@"linear_num_key_heads"], GDP_HEADS) ||
+        !eqNum(text[@"linear_num_value_heads"], GDP_HEADS) || !eqNum(text[@"linear_key_head_dim"], GDP_KEY) ||
+        !eqNum(text[@"linear_value_head_dim"], GDP_VALUE) || !eqNum(text[@"linear_conv_kernel_dim"], GDP_TAPS) ||
+        !eqNum(text[@"linear_num_householder"], GDP_STEPS) || !eqNum(text[@"n_routed_experts"], LATENT_EXPERTS) ||
+        !eqNum(text[@"num_experts_per_tok"], LATENT_ROUTES) || !eqNum(text[@"moe_intermediate_size"], LATENT_HIDDEN) ||
+        !eqNum(text[@"moe_latent_size"], LATENT_WIDTH) || !eqNum(text[@"n_shared_experts"], 1) ||
+        !eqNum(text[@"routed_scaling_factor"], 3.16, 1e-4) || !eqNum(text[@"index_topk"], SPARSE_KEYS) ||
+        !eqNum(text[@"index_n_heads"], SPARSE_INDEX_HEADS) || !eqNum(text[@"index_head_dim"], SPARSE_INDEX_WIDTH) ||
+        !eqNum(text[@"indexer_norm_eps"], 1e-6, 1e-8))
+      throw WeightStoreError("unsupported oMLX mistral_large5 text_config geometry");
+
+    OmlxConfig result;
+    id vis = root[@"vision_config"];
+    result.hasVisionConfig = [vis isKindOfClass:NSDictionary.class];
+    if (vision) {
+      if (!result.hasVisionConfig || ![vis[@"model_type"] isEqual:@"pixtral"] ||
+          !eqNum(vis[@"hidden_size"], ops::Pixtral::hidden) ||
+          !eqNum(vis[@"intermediate_size"], ops::Pixtral::intermediate) || !eqNum(vis[@"num_hidden_layers"], 30) ||
+          !eqNum(vis[@"num_attention_heads"], 16) || !eqNum(vis[@"patch_size"], ops::Pixtral::patch) ||
+          !eqNum(vis[@"image_size"], 1540))
+        throw WeightStoreError("unsupported oMLX mistral_large5 vision_config");
+    }
+
+    if (id oqh = root[@"omlx_oqh"]; oqh && oqh != [NSNull null]) {
+      if (![oqh isKindOfClass:NSDictionary.class] || !eqNum(oqh[@"version"], 2))
+        throw WeightStoreError("unsupported omlx_oqh version; expected version 2");
+      id tensors = oqh[@"tensors"];
+      if (![tensors isKindOfClass:NSDictionary.class] || ![tensors count])
+        throw WeightStoreError("omlx_oqh tensors must be a non-empty object");
+      for (id key in tensors) {
+        if (![key isKindOfClass:NSString.class]) throw WeightStoreError("invalid omlx_oqh tensor key");
+        id entry = tensors[key];
+        NSString *codeStr = nil;
+        if ([entry isKindOfClass:NSString.class]) codeStr = entry;
+        else if ([entry isKindOfClass:NSDictionary.class] && [entry[@"code"] isKindOfClass:NSString.class])
+          codeStr = entry[@"code"];
+        else
+          throw WeightStoreError(std::string("invalid omlx_oqh entry for ") + [key UTF8String]);
+        result.oqh.emplace([key UTF8String], oqhCode([codeStr UTF8String]));
+      }
+    }
+    return result;
+  }
+}
+
+class OmlxLoader final {
+public:
+  OmlxLoader(const SafetensorsCheckpoint &source, const OmlxConfig &config, WeightImages *storage,
+             MetalBackend *backend = nullptr, bool quantizeTrunk = false)
+      : source_(source), config_(config), storage_(storage), backend_(backend), quantizeTrunk_(quantizeTrunk) {}
+
+  [[nodiscard]] uint64_t totalBytes() const noexcept { return totalBytes_; }
+
+  ops::PixtralWeights vision() {
+    ops::PixtralWeights result;
+    constexpr uint32_t width = ops::Pixtral::hidden, ff = ops::Pixtral::intermediate;
+    result.patches = loadPatchConv("vision_tower.patch_conv.weight");
+    result.inputNorm = tensorBf16("vision_tower.ln_pre.weight", {width});
+    for (size_t i = 0; i < result.blocks.size(); ++i) {
+      const auto p = "vision_tower.transformer.layers." + std::to_string(i) + ".";
+      result.blocks[i] = {tensorBf16(p + "attention_norm.weight", {width}),
+                          loadVisionRopeProj(p + "attention.q_proj.weight", width),
+                          loadVisionRopeProj(p + "attention.k_proj.weight", width),
+                          tensorBf16(p + "attention.v_proj.weight", {width, width}),
+                          tensorBf16(p + "attention.o_proj.weight", {width, width}),
+                          tensorBf16(p + "ffn_norm.weight", {width}),
+                          tensorBf16(p + "feed_forward.gate_proj.weight", {ff, width}),
+                          tensorBf16(p + "feed_forward.up_proj.weight", {ff, width}),
+                          tensorBf16(p + "feed_forward.down_proj.weight", {width, ff})};
+    }
+    result.mergerNorm = tensorBf16("multi_modal_projector.norm.weight", {width});
+    result.merge = tensorBf16("multi_modal_projector.patch_merger.merging_layer.weight", {width, width * 4u});
+    result.adaptIn = tensorBf16("multi_modal_projector.linear_1.weight", {WIDE_WIDTH, width});
+    result.adaptOut = tensorBf16("multi_modal_projector.linear_2.weight", {WIDE_WIDTH, WIDE_WIDTH});
+    source_.checkUnchanged();
+    return result;
+  }
+
+  Weights load(bool *hasPredictor = nullptr, bool skipPredictor = false) {
+    Weights result;
+    result.embedding = loadFlexMatrix("language_model.model.embed_tokens", NemoChonk::vocabulary, WIDE_WIDTH);
+    result.layers.reserve(kGgufBlocks.size());
+    for (size_t b = 0; b < kGgufBlocks.size(); ++b) result.layers.push_back(loadBlock(b));
+    result.readout = {loadF32AsBf16("language_model.model.wide_residual_readout.read_logit", {3}),
+                      tensorBf16("language_model.model.norm.weight", {WIDE_WIDTH})};
+    result.output = loadFlexMatrix("language_model.lm_head", NemoChonk::vocabulary, WIDE_WIDTH);
+
+    const bool mtpPresent = !skipPredictor && source_.find("language_model.mtp.eagle_linear.weight") != nullptr;
+    if (hasPredictor) *hasPredictor = mtpPresent;
+    if (mtpPresent) {
+      result.draftOutput = loadDraftHead("language_model.lm_head", NemoChonk::vocabulary, WIDE_WIDTH);
+      const std::string p = "language_model.mtp.layers.0.";
+      result.predictor = {tensorBf16("language_model.mtp.norm_e.weight", {WIDE_WIDTH}),
+                          tensorBf16("language_model.mtp.norm_h.weight", {WIDE_WIDTH}),
+                          loadFlexMatrix("language_model.mtp.eagle_linear", WIDE_WIDTH, 2u * WIDE_WIDTH),
+                          tensorBf16(p + "input_layernorm.weight", {WIDE_WIDTH}),
+                          tensorBf16(p + "mlp.shortcut_norm.weight", {WIDE_WIDTH}),
+                          tensorBf16(p + "post_attention_layernorm.weight", {WIDE_WIDTH}),
+                          tensorBf16("language_model.mtp.norm.weight", {WIDE_WIDTH}),
+                          loadSparse(p + "self_attn."),
+                          loadFlexMatrix(p + "mlp.shared_experts.w1", LATENT_HIDDEN, WIDE_WIDTH),
+                          loadFlexMatrix(p + "mlp.shared_experts.w2", WIDE_WIDTH, LATENT_HIDDEN),
+                          loadLatent(p + "mlp.")};
+    }
+    source_.checkUnchanged();
+    return result;
+  }
+
+private:
+  const SafetensorsCheckpoint &source_;
+  const OmlxConfig &config_;
+  WeightImages *storage_;
+  MetalBackend *backend_;
+  bool quantizeTrunk_;
+  uint64_t totalBytes_ = 0;
+
+  void count(uint64_t bytes) noexcept { totalBytes_ += bytes; }
+
+  const SourceTensor &require(const std::string &name, const std::vector<uint64_t> &shape, const char *type) const {
+    const auto &t = source_.require(name);
+    if (t.dtype != type || t.shape != shape) throw WeightStoreError("unexpected type or shape for " + name);
+    return t;
+  }
+
+  MetalBuffer tensorBf16(const std::string &name, const std::vector<uint64_t> &shape) {
+    const auto &t = require(name, shape, "BF16");
+    count(t.bytes);
+    if (!storage_) return {};
+    return storage_->loadBuffer(name, t.bytes, [&t](std::span<uint8_t> bytes, const MetalBuffer &) {
+      t.read(0, bytes);
+      t.file->checkUnchanged();
+    });
+  }
+
+  MetalBuffer loadF32AsBf16(const std::string &name, const std::vector<uint64_t> &shape) {
+    const auto &t = source_.require(name);
+    if ((t.dtype != "F32" && t.dtype != "BF16") || t.shape != shape)
+      throw WeightStoreError("unexpected type or shape for " + name);
+    uint64_t elems = 1;
+    for (uint64_t d : shape) elems *= d;
+    const uint64_t outBytes = elems * 2u;
+    count(outBytes);
+    if (!storage_) return {};
+    return storage_->loadBuffer(name + ".bf16", outBytes, [&t, elems](std::span<uint8_t> dst, const MetalBuffer &) {
+      if (t.dtype == "BF16") {
+        t.read(0, dst);
+      } else {
+        std::vector<float> tmp(elems);
+        t.read(0, {reinterpret_cast<uint8_t *>(tmp.data()), tmp.size() * sizeof(float)});
+        auto *out = reinterpret_cast<uint16_t *>(dst.data());
+        for (uint64_t i = 0; i < elems; ++i) out[i] = floatToBf16(tmp[i]);
+      }
+      t.file->checkUnchanged();
+    });
+  }
+
+  MetalBuffer loadPatchConv(const std::string &name) {
+    constexpr uint32_t outC = ops::Pixtral::hidden, inC = 3u, kH = 14u, kW = 14u;
+    const auto &t = source_.require(name);
+    const bool nhwc = t.shape == std::vector<uint64_t>{outC, kH, kW, inC};
+    const bool nchw = t.shape == std::vector<uint64_t>{outC, inC, kH, kW};
+    if (t.dtype != "BF16" || (!nhwc && !nchw)) throw WeightStoreError("unexpected shape for " + name);
+    count(t.bytes);
+    if (!storage_) return {};
+    return storage_->loadBuffer(name, t.bytes, [&t, nhwc](std::span<uint8_t> dst, const MetalBuffer &) {
+      if (!nhwc) {
+        t.read(0, dst);
+      } else {
+        std::vector<uint16_t> raw(uint64_t{outC} * kH * kW * inC);
+        t.read(0, {reinterpret_cast<uint8_t *>(raw.data()), raw.size() * 2u});
+        auto *out = reinterpret_cast<uint16_t *>(dst.data());
+        for (uint32_t o = 0; o < outC; ++o)
+          for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x)
+              for (uint32_t c = 0; c < inC; ++c)
+                out[((o * inC + c) * kH + y) * kW + x] = raw[((o * kH + y) * kW + x) * inC + c];
+      }
+      t.file->checkUnchanged();
+    });
+  }
+
+  MetalBuffer loadVisionRopeProj(const std::string &name, uint32_t width) {
+    const auto &t = require(name, {width, width}, "BF16");
+    count(t.bytes);
+    if (!storage_) return {};
+    return storage_->loadBuffer(name + ".interleaved", t.bytes,
+                                [&t, width](std::span<uint8_t> dst, const MetalBuffer &) {
+                                  std::vector<uint16_t> raw(uint64_t{width} * width);
+                                  t.read(0, {reinterpret_cast<uint8_t *>(raw.data()), raw.size() * 2u});
+                                  auto *out = reinterpret_cast<uint16_t *>(dst.data());
+                                  constexpr uint32_t heads = 16u, halfHead = 64u;
+                                  const uint64_t rowBytes = uint64_t{width} * 2u;
+                                  for (uint32_t h = 0; h < heads; ++h)
+                                    for (uint32_t p = 0; p < halfHead; ++p)
+                                      for (uint32_t c = 0; c < 2u; ++c) {
+                                        const uint32_t srcRow = h * (2u * halfHead) + c * halfHead + p;
+                                        const uint32_t dstRow = h * (2u * halfHead) + p * 2u + c;
+                                        std::memcpy(out + uint64_t{dstRow} * width, raw.data() + uint64_t{srcRow} * width,
+                                                    rowBytes);
+                                      }
+                                  t.file->checkUnchanged();
+                                });
+  }
+
+  std::optional<TrellisCode> trellisCodeFor(const std::string &path) const {
+    if (const auto it = config_.oqh.find(path); it != config_.oqh.end()) return it->second;
+    if (const SourceTensor *w = source_.find(path + ".tq_words")) {
+      if (w->shape.size() >= 2 && w->dtype == "U32") {
+        // Infer code from tq_words last dim when config.json omits omlx_oqh.
+        if (const SourceTensor *isign = source_.find(path + ".tq_isign")) {
+          if (isign->shape.size() >= 2) {
+            const uint64_t k = isign->shape[isign->shape.size() - 2] * isign->shape.back() * 32u;
+            if (k && (w->shape.back() * 256u) % k == 0) {
+              const uint32_t c = static_cast<uint32_t>((w->shape.back() * 256u) / k);
+              if (trellis_words(c)) return static_cast<TrellisCode>(c);
+            }
+          }
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  struct AffineSpec final {
+    const SourceTensor *weight;
+    const SourceTensor *scales;
+    const SourceTensor *biases;
+    uint32_t bits;
+    uint32_t groupSize;
+    bool fp16Scale;
+  };
+
+  std::optional<AffineSpec> findAffine(const std::string &path, uint32_t out, uint32_t in) const {
+    const SourceTensor *scales = source_.find(path + ".scales");
+    const SourceTensor *biases = source_.find(path + ".biases");
+    if (!scales || !biases) return std::nullopt;
+    const SourceTensor &w = source_.require(path + ".weight");
+    if (w.dtype != "U32" || w.shape.size() != 2 || w.shape[0] != out || scales->shape.size() != 2 ||
+        scales->shape[0] != out || biases->shape != scales->shape || biases->dtype != scales->dtype ||
+        (scales->dtype != "BF16" && scales->dtype != "F16"))
+      throw WeightStoreError("invalid MLX affine tensor metadata for " + path);
+    const uint64_t packedCols = w.shape[1], groups = scales->shape[1];
+    if (!groups || in % groups != 0 || (packedCols * 32u) % in != 0)
+      throw WeightStoreError("invalid MLX affine dimensions for " + path);
+    const uint32_t bits = static_cast<uint32_t>((packedCols * 32u) / in);
+    const uint32_t groupSize = static_cast<uint32_t>(in / groups);
+    if ((bits != 8u && bits != 4u) || (groupSize != 32u && groupSize != 64u && groupSize != 128u))
+      throw WeightStoreError("unsupported MLX affine format (" + std::to_string(bits) + "-bit g" +
+                             std::to_string(groupSize) + ") for " + path);
+    return AffineSpec{&w, scales, biases, bits, groupSize, scales->dtype == "F16"};
+  }
+
+  TextMatrix loadTrellis(const std::string &path, uint32_t out, uint32_t in, TrellisCode code) {
+    const uint32_t rotIn = std::min<uint32_t>(TRELLIS_ROTATION_MAX, in & -in);
+    if (!trellis_words(code) || out % TRELLIS_OUTPUT_BLOCK || in % 64u || !trellis_rotation_block(rotIn))
+      throw WeightStoreError("invalid Trellis matrix geometry for " + path);
+    const auto &words = require(path + ".tq_words", {out, uint64_t{in} * code / 256u}, "U32");
+    const auto &scales = require(path + ".tq_rscale", {out}, "F32");
+    const auto &isign = require(path + ".tq_isign", {in / rotIn, rotIn / 32u}, "U32");
+    const auto &osign = require(path + ".tq_osign", {out / TRELLIS_OUTPUT_BLOCK, TRELLIS_OUTPUT_BLOCK / 32u}, "U32");
+    const uint64_t wordsBytes = words.bytes;
+    const uint64_t signsBytes = (uint64_t{in} + out) / 8u;
+    const uint64_t scalesBytes = scales.bytes;
+    const uint64_t wordsPad = (wordsBytes + 15u) & ~uint64_t{15u};
+    const uint64_t signsPad = (signsBytes + 15u) & ~uint64_t{15u};
+    count(wordsPad + signsPad + scalesBytes);
+    if (!storage_) return {{}, out, in, {}, false, {}, code, rotIn};
+    auto buf = storage_->loadBuffer(
+        path + ".trellis", wordsPad + signsPad + scalesBytes,
+        [&words, &scales, &isign, &osign, out, in, code, wordsBytes, wordsPad, signsPad, scalesBytes,
+         &source = source_](std::span<uint8_t> dst, const MetalBuffer &) {
+          words.read(0, dst.first(wordsBytes));
+          const uint64_t tileRows = out / 16u;
+          const uint64_t rowWords = uint64_t{in / 16u} * code;
+          const uint32_t workers = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
+          auto *wPtr = reinterpret_cast<uint32_t *>(dst.data());
+          if (workers <= 1u || tileRows < 16u) {
+            unpackTrellisWords(wPtr, in, tileRows, code);
+          } else {
+            std::vector<std::thread> threads;
+            const uint64_t chunk = (tileRows + workers - 1u) / workers;
+            for (uint32_t w = 0; w < workers; ++w) {
+              const uint64_t r0 = w * chunk, r1 = std::min(tileRows, r0 + chunk);
+              if (r0 < r1)
+                threads.emplace_back([=] { unpackTrellisWords(wPtr + r0 * rowWords, in, r1 - r0, code); });
+            }
+            for (auto &th : threads) th.join();
+          }
+          uint8_t *signsDst = dst.data() + wordsPad;
+          isign.read(0, {signsDst, in / 8u});
+          osign.read(0, {signsDst + in / 8u, out / 8u});
+          uint8_t *scalesDst = dst.data() + wordsPad + signsPad;
+          scales.read(0, {scalesDst, scalesBytes});
+          const auto *sc = reinterpret_cast<const float *>(scalesDst);
+          for (uint32_t r = 0; r < out; ++r)
+            if (!std::isfinite(sc[r]) || sc[r] == 0.0f) throw WeightStoreError("invalid oQh row scale");
+          source.checkUnchanged();
+        });
+    return {backend_->view(buf, 0, wordsBytes),       out, in, backend_->view(buf, wordsPad + signsPad, scalesBytes),
+            false,                                    backend_->view(buf, wordsPad, signsBytes),
+            static_cast<uint32_t>(code),              rotIn};
+  }
+
+  std::vector<TextMatrix> loadTrellisSlices(const std::string &path, uint32_t totalOut, uint32_t in, TrellisCode code,
+                                            std::initializer_list<std::pair<uint32_t, uint32_t>> slices) {
+    const uint32_t rotIn = std::min<uint32_t>(TRELLIS_ROTATION_MAX, in & -in);
+    if (!trellis_words(code) || totalOut % TRELLIS_OUTPUT_BLOCK || in % 64u || !trellis_rotation_block(rotIn))
+      throw WeightStoreError("invalid Trellis sliced geometry for " + path);
+    const auto &words = require(path + ".tq_words", {totalOut, uint64_t{in} * code / 256u}, "U32");
+    const auto &scales = require(path + ".tq_rscale", {totalOut}, "F32");
+    const auto &isign = require(path + ".tq_isign", {in / rotIn, rotIn / 32u}, "U32");
+    const auto &osign =
+        require(path + ".tq_osign", {totalOut / TRELLIS_OUTPUT_BLOCK, TRELLIS_OUTPUT_BLOCK / 32u}, "U32");
+    const uint64_t wordsBytes = words.bytes, scalesBytes = scales.bytes;
+    const uint64_t wordsPad = (wordsBytes + 15u) & ~uint64_t{15u};
+    const uint64_t scalesPad = (scalesBytes + 15u) & ~uint64_t{15u};
+    uint64_t totalSignsPad = 0;
+    std::vector<uint64_t> sliceSignOffsets;
+    for (const auto &[rowOff, rows] : slices) {
+      if (rowOff % TRELLIS_OUTPUT_BLOCK || rows % TRELLIS_OUTPUT_BLOCK || rowOff + rows > totalOut)
+        throw WeightStoreError("unaligned Trellis slice for " + path);
+      sliceSignOffsets.push_back(totalSignsPad);
+      totalSignsPad += (((uint64_t{in} + rows) / 8u) + 15u) & ~uint64_t{15u};
+    }
+    count(wordsPad + scalesPad + totalSignsPad);
+    std::vector<TextMatrix> result;
+    if (!storage_) {
+      for (const auto &[rowOff, rows] : slices) result.push_back({{}, rows, in, {}, false, {}, code, rotIn});
+      return result;
+    }
+    std::vector<std::pair<uint32_t, uint32_t>> sliceVec(slices);
+    auto buf = storage_->loadBuffer(
+        path + ".trellis_sliced", wordsPad + scalesPad + totalSignsPad,
+        [&words, &scales, &isign, &osign, totalOut, in, code, wordsBytes, wordsPad, scalesBytes, scalesPad,
+         sliceVec, sliceSignOffsets, &source = source_](std::span<uint8_t> dst, const MetalBuffer &) {
+          words.read(0, dst.first(wordsBytes));
+          unpackTrellisWords(reinterpret_cast<uint32_t *>(dst.data()), in, totalOut / 16u, code);
+          scales.read(0, dst.subspan(wordsPad, scalesBytes));
+          const auto *sc = reinterpret_cast<const float *>(dst.data() + wordsPad);
+          for (uint32_t r = 0; r < totalOut; ++r)
+            if (!std::isfinite(sc[r]) || sc[r] == 0.0f) throw WeightStoreError("invalid oQh row scale");
+          std::vector<uint8_t> inBuf(in / 8u), outBuf(totalOut / 8u);
+          isign.read(0, inBuf);
+          osign.read(0, outBuf);
+          for (size_t i = 0; i < sliceVec.size(); ++i) {
+            const auto [rowOff, rows] = sliceVec[i];
+            uint8_t *sDst = dst.data() + wordsPad + scalesPad + sliceSignOffsets[i];
+            std::memcpy(sDst, inBuf.data(), in / 8u);
+            std::memcpy(sDst + in / 8u, outBuf.data() + rowOff / 8u, rows / 8u);
+          }
+          source.checkUnchanged();
+        });
+    const uint64_t tileRowBytes = uint64_t{in / 16u} * code * sizeof(uint32_t);
+    size_t idx = 0;
+    for (const auto &[rowOff, rows] : slices) {
+      result.push_back({backend_->view(buf, uint64_t{rowOff / 16u} * tileRowBytes, uint64_t{rows / 16u} * tileRowBytes),
+                        rows, in, backend_->view(buf, wordsPad + uint64_t{rowOff} * sizeof(float), uint64_t{rows} * 4u),
+                        false, backend_->view(buf, wordsPad + scalesPad + sliceSignOffsets[idx], (uint64_t{in} + rows) / 8u),
+                        static_cast<uint32_t>(code), rotIn});
+      ++idx;
+    }
+    return result;
+  }
+
+  TextMatrix loadAffineSliceToQ8(const std::string &path, const AffineSpec &spec, uint32_t rowOffset,
+                                 uint32_t sliceRows, uint32_t in) {
+    const uint64_t codeBytes = uint64_t{sliceRows} * in;
+    const uint64_t scaleBytes = uint64_t{sliceRows} * (in / 32u) * 2u;
+    count(codeBytes + scaleBytes);
+    if (!storage_) return {{}, sliceRows, in};
+    const auto &w = *spec.weight;
+    const auto &sc = *spec.scales;
+    const auto &bi = *spec.biases;
+    const uint32_t bits = spec.bits, groupSize = spec.groupSize;
+    const bool fp16 = spec.fp16Scale;
+    auto combined = storage_->loadBuffer(
+        path + ".q8_" + std::to_string(rowOffset), codeBytes + scaleBytes,
+        [&w, &sc, &bi, rowOffset, sliceRows, in, bits, groupSize, fp16, codeBytes, &source = source_](
+            std::span<uint8_t> dst, const MetalBuffer &) {
+          const uint64_t wordsPerRow = uint64_t{in} * bits / 32u;
+          const uint64_t groupsPerRow = in / groupSize;
+          std::vector<uint32_t> rawW(uint64_t{sliceRows} * wordsPerRow);
+          std::vector<uint16_t> rawS(uint64_t{sliceRows} * groupsPerRow);
+          std::vector<uint16_t> rawB(uint64_t{sliceRows} * groupsPerRow);
+          w.read(uint64_t{rowOffset} * wordsPerRow * 4u,
+                 {reinterpret_cast<uint8_t *>(rawW.data()), rawW.size() * 4u});
+          sc.read(uint64_t{rowOffset} * groupsPerRow * 2u,
+                  {reinterpret_cast<uint8_t *>(rawS.data()), rawS.size() * 2u});
+          bi.read(uint64_t{rowOffset} * groupsPerRow * 2u,
+                  {reinterpret_cast<uint8_t *>(rawB.data()), rawB.size() * 2u});
+          source.checkUnchanged();
+          auto *outCodes = reinterpret_cast<int8_t *>(dst.data());
+          auto *outScales = reinterpret_cast<uint16_t *>(dst.data() + codeBytes);
+          const uint32_t blocks = in / 32u;
+          const uint32_t workers = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
+          auto run = [&](uint32_t r0, uint32_t r1) {
+            std::vector<float> rowVals(in);
+            for (uint32_t r = r0; r < r1; ++r) {
+              dequantizeMlxAffineRow(rawW.data() + uint64_t{r} * wordsPerRow, rawS.data() + uint64_t{r} * groupsPerRow,
+                                     rawB.data() + uint64_t{r} * groupsPerRow, fp16, bits, groupSize, in,
+                                     rowVals.data());
+              quantizeFloatRowToSplitQ8(rowVals.data(), outCodes + uint64_t{r} * in, outScales + uint64_t{r} * blocks,
+                                        in);
+            }
+          };
+          std::vector<std::thread> threads;
+          const uint32_t chunk = (sliceRows + workers - 1u) / workers;
+          for (uint32_t th = 0; th < workers; ++th) {
+            const uint32_t r0 = th * chunk, r1 = std::min(sliceRows, r0 + chunk);
+            if (r0 < r1) threads.emplace_back(run, r0, r1);
+          }
+          for (auto &th : threads) th.join();
+        });
+    return {backend_->view(combined, 0, codeBytes), sliceRows, in, backend_->view(combined, codeBytes, scaleBytes)};
+  }
+
+  TextMatrix loadBf16Slice(const std::string &path, uint32_t totalOut, uint32_t rowOffset, uint32_t sliceRows,
+                           uint32_t in, bool allowQ8) {
+    const auto &t = require(path + ".weight", {totalOut, in}, "BF16");
+    if (allowQ8 && quantizeTrunk_) {
+      const uint64_t codeBytes = uint64_t{sliceRows} * in;
+      const uint64_t scaleBytes = uint64_t{sliceRows} * (in / 32u) * 2u;
+      count(codeBytes + scaleBytes);
+      if (!storage_) return {{}, sliceRows, in};
+      auto combined = storage_->loadBuffer(
+          path + ".q8_" + std::to_string(rowOffset), codeBytes + scaleBytes,
+          [&t, rowOffset, sliceRows, in, codeBytes](std::span<uint8_t> dst, const MetalBuffer &) {
+            std::vector<uint16_t> raw(uint64_t{sliceRows} * in);
+            t.read(uint64_t{rowOffset} * in * 2u, {reinterpret_cast<uint8_t *>(raw.data()), raw.size() * 2u});
+            t.file->checkUnchanged();
+            auto *codes = reinterpret_cast<int8_t *>(dst.data());
+            auto *scales = reinterpret_cast<uint16_t *>(dst.data() + codeBytes);
+            const uint32_t blocks = in / 32u;
+            for (uint32_t r = 0; r < sliceRows; ++r)
+              quantizeBf16RowToSplitQ8(raw.data() + uint64_t{r} * in, codes + uint64_t{r} * in,
+                                       scales + uint64_t{r} * blocks, in);
+          });
+      return {backend_->view(combined, 0, codeBytes), sliceRows, in, backend_->view(combined, codeBytes, scaleBytes)};
+    }
+    const uint64_t bytes = uint64_t{sliceRows} * in * 2u;
+    count(bytes);
+    if (!storage_) return {{}, sliceRows, in};
+    return {storage_->loadBuffer(path + ".bf16_" + std::to_string(rowOffset), bytes,
+                                 [&t, rowOffset, in](std::span<uint8_t> dst, const MetalBuffer &) {
+                                   t.read(uint64_t{rowOffset} * in * 2u, dst);
+                                   t.file->checkUnchanged();
+                                 }),
+            sliceRows, in};
+  }
+
+  TextMatrix loadFlexMatrix(const std::string &path, uint32_t out, uint32_t in, bool allowQ8 = true) {
+    if (const auto code = trellisCodeFor(path)) return loadTrellis(path, out, in, *code);
+    if (const auto aff = findAffine(path, out, in)) return loadAffineSliceToQ8(path, *aff, 0u, out, in);
+    return loadBf16Slice(path, out, 0u, out, in, allowQ8);
+  }
+
+  std::vector<TextMatrix> loadFlexSlices(const std::string &path, uint32_t totalOut, uint32_t in,
+                                         std::initializer_list<std::pair<uint32_t, uint32_t>> slices) {
+    if (const auto code = trellisCodeFor(path)) return loadTrellisSlices(path, totalOut, in, *code, slices);
+    if (const auto aff = findAffine(path, totalOut, in)) {
+      std::vector<TextMatrix> result;
+      for (const auto &[rowOff, rows] : slices) result.push_back(loadAffineSliceToQ8(path, *aff, rowOff, rows, in));
+      return result;
+    }
+    std::vector<TextMatrix> result;
+    for (const auto &[rowOff, rows] : slices) result.push_back(loadBf16Slice(path, totalOut, rowOff, rows, in, true));
+    return result;
+  }
+
+  ops::DraftHeadMatrix loadDraftHead(const std::string &path, uint32_t out, uint32_t in) {
+    const uint64_t codeBytes = uint64_t{out} * (in / 2u);
+    const uint64_t scaleBytes = uint64_t{out} * (in / 32u) * 2u;
+    count(codeBytes + scaleBytes);
+    const auto aff = findAffine(path, out, in);
+    const SourceTensor *bf = aff ? nullptr : &require(path + ".weight", {out, in}, "BF16");
+    if (!storage_) return {{}, {}, out, in};
+    auto combined = storage_->loadBuffer(
+        path + ".draft_q4", codeBytes + scaleBytes,
+        [aff, bf, out, in, codeBytes, &source = source_](std::span<uint8_t> dst, const MetalBuffer &) {
+          auto *codes = dst.data();
+          auto *scales = reinterpret_cast<uint16_t *>(dst.data() + codeBytes);
+          const uint32_t blocks = in / 32u;
+          const uint32_t workers = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
+          if (aff) {
+            const uint64_t wordsPerRow = uint64_t{in} * aff->bits / 32u;
+            const uint64_t groupsPerRow = in / aff->groupSize;
+            std::vector<uint32_t> rawW(uint64_t{out} * wordsPerRow);
+            std::vector<uint16_t> rawS(uint64_t{out} * groupsPerRow);
+            std::vector<uint16_t> rawB(uint64_t{out} * groupsPerRow);
+            aff->weight->read(0, {reinterpret_cast<uint8_t *>(rawW.data()), rawW.size() * 4u});
+            aff->scales->read(0, {reinterpret_cast<uint8_t *>(rawS.data()), rawS.size() * 2u});
+            aff->biases->read(0, {reinterpret_cast<uint8_t *>(rawB.data()), rawB.size() * 2u});
+            source.checkUnchanged();
+            auto run = [&](uint32_t r0, uint32_t r1) {
+              std::vector<float> rowVals(in);
+              for (uint32_t r = r0; r < r1; ++r) {
+                dequantizeMlxAffineRow(rawW.data() + uint64_t{r} * wordsPerRow,
+                                       rawS.data() + uint64_t{r} * groupsPerRow,
+                                       rawB.data() + uint64_t{r} * groupsPerRow, aff->fp16Scale, aff->bits,
+                                       aff->groupSize, in, rowVals.data());
+                quantizeFloatRowToDraftQ4(rowVals.data(), codes + uint64_t{r} * (in / 2u),
+                                          scales + uint64_t{r} * blocks, in);
+              }
+            };
+            std::vector<std::thread> threads;
+            const uint32_t chunk = (out + workers - 1u) / workers;
+            for (uint32_t w = 0; w < workers; ++w) {
+              const uint32_t r0 = w * chunk, r1 = std::min(out, r0 + chunk);
+              if (r0 < r1) threads.emplace_back(run, r0, r1);
+            }
+            for (auto &th : threads) th.join();
+          } else {
+            std::vector<uint16_t> raw(uint64_t{out} * in);
+            bf->read(0, {reinterpret_cast<uint8_t *>(raw.data()), raw.size() * 2u});
+            bf->file->checkUnchanged();
+            auto run = [&](uint32_t r0, uint32_t r1) {
+              std::vector<float> rowVals(in);
+              for (uint32_t r = r0; r < r1; ++r) {
+                for (uint32_t k = 0; k < in; ++k) rowVals[k] = bf16ToFloat(raw[uint64_t{r} * in + k]);
+                quantizeFloatRowToDraftQ4(rowVals.data(), codes + uint64_t{r} * (in / 2u),
+                                          scales + uint64_t{r} * blocks, in);
+              }
+            };
+            std::vector<std::thread> threads;
+            const uint32_t chunk = (out + workers - 1u) / workers;
+            for (uint32_t w = 0; w < workers; ++w) {
+              const uint32_t r0 = w * chunk, r1 = std::min(out, r0 + chunk);
+              if (r0 < r1) threads.emplace_back(run, r0, r1);
+            }
+            for (auto &th : threads) th.join();
+          }
+        });
+    return {backend_->view(combined, 0, codeBytes), backend_->view(combined, codeBytes, scaleBytes), out, in};
+  }
+
+  ops::TrellisExpertMatrix loadTrellisExperts(const std::string &path, uint32_t out, uint32_t in, TrellisCode code) {
+    const uint32_t rotIn = std::min<uint32_t>(TRELLIS_ROTATION_MAX, in & -in);
+    if (!trellis_words(code) || out % TRELLIS_OUTPUT_BLOCK || in % 64u || !trellis_rotation_block(rotIn))
+      throw WeightStoreError("invalid Trellis expert geometry for " + path);
+    const auto &words = require(path + ".tq_words", {LATENT_EXPERTS, out, uint64_t{in} * code / 256u}, "U32");
+    const auto &scales = require(path + ".tq_rscale", {LATENT_EXPERTS, out}, "F32");
+    const auto &isign = source_.require(path + ".tq_isign");
+    const bool sharedIsign = isign.dtype == "U32" && isign.shape == std::vector<uint64_t>{in / rotIn, rotIn / 32u};
+    const bool perExpertIsign =
+        isign.dtype == "U32" && isign.shape == std::vector<uint64_t>{LATENT_EXPERTS, in / rotIn, rotIn / 32u};
+    if (!sharedIsign && !perExpertIsign) throw WeightStoreError("unexpected tq_isign shape for " + path);
+    const auto &osign =
+        require(path + ".tq_osign", {LATENT_EXPERTS, out / TRELLIS_OUTPUT_BLOCK, TRELLIS_OUTPUT_BLOCK / 32u}, "U32");
+    const uint64_t wordsBytes = words.bytes;
+    const uint64_t perExpSigns = (uint64_t{in} + out) / 8u;
+    const uint64_t signsBytes = uint64_t{LATENT_EXPERTS} * perExpSigns;
+    const uint64_t scalesBytes = scales.bytes;
+    const uint64_t wordsPad = (wordsBytes + 15u) & ~uint64_t{15u};
+    const uint64_t signsPad = (signsBytes + 15u) & ~uint64_t{15u};
+    count(wordsPad + signsPad + scalesBytes);
+    if (!storage_) return {{}, {}, {}, static_cast<uint32_t>(code), rotIn};
+    auto buf = storage_->loadBuffer(
+        path + ".trellis_exp", wordsPad + signsPad + scalesBytes,
+        [&words, &scales, &isign, &osign, sharedIsign, out, in, code, wordsBytes, wordsPad, signsPad, scalesBytes,
+         perExpSigns, &source = source_](std::span<uint8_t> dst, const MetalBuffer &) {
+          words.read(0, dst.first(wordsBytes));
+          const uint64_t expTileRows = out / 16u;
+          const uint64_t expWords = expTileRows * (in / 16u) * code;
+          auto *wPtr = reinterpret_cast<uint32_t *>(dst.data());
+          const uint32_t workers = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
+          std::vector<std::thread> threads;
+          const uint32_t chunk = (LATENT_EXPERTS + workers - 1u) / workers;
+          for (uint32_t w = 0; w < workers; ++w) {
+            const uint32_t e0 = w * chunk, e1 = std::min<uint32_t>(LATENT_EXPERTS, e0 + chunk);
+            if (e0 < e1)
+              threads.emplace_back([=] {
+                unpackTrellisWords(wPtr + uint64_t{e0} * expWords, in, uint64_t{e1 - e0} * expTileRows, code);
+              });
+          }
+          for (auto &th : threads) th.join();
+          const uint64_t inSignBytes = in / 8u, outSignBytes = out / 8u;
+          std::vector<uint8_t> inRaw(sharedIsign ? inSignBytes : uint64_t{LATENT_EXPERTS} * inSignBytes);
+          std::vector<uint8_t> outRaw(uint64_t{LATENT_EXPERTS} * outSignBytes);
+          isign.read(0, inRaw);
+          osign.read(0, outRaw);
+          if (out == LATENT_HIDDEN && !sharedIsign) {
+            for (uint32_t e = 1; e < LATENT_EXPERTS; ++e)
+              if (std::memcmp(inRaw.data(), inRaw.data() + uint64_t{e} * inSignBytes, inSignBytes) != 0)
+                throw WeightStoreError("per-expert tq_isign on routed expand projection is unsupported");
+          }
+          uint8_t *signsDst = dst.data() + wordsPad;
+          for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) {
+            uint8_t *eDst = signsDst + uint64_t{e} * perExpSigns;
+            std::memcpy(eDst, inRaw.data() + (sharedIsign ? 0 : uint64_t{e} * inSignBytes), inSignBytes);
+            std::memcpy(eDst + inSignBytes, outRaw.data() + uint64_t{e} * outSignBytes, outSignBytes);
+          }
+          uint8_t *scalesDst = dst.data() + wordsPad + signsPad;
+          scales.read(0, {scalesDst, scalesBytes});
+          const auto *sc = reinterpret_cast<const float *>(scalesDst);
+          for (uint64_t r = 0; r < uint64_t{LATENT_EXPERTS} * out; ++r)
+            if (!std::isfinite(sc[r]) || sc[r] == 0.0f) throw WeightStoreError("invalid oQh expert row scale");
+          source.checkUnchanged();
+        });
+    return {backend_->view(buf, 0, wordsBytes), backend_->view(buf, wordsPad, signsBytes),
+            backend_->view(buf, wordsPad + signsPad, scalesBytes), static_cast<uint32_t>(code), rotIn};
+  }
+
+  ops::ExpertMatrix loadMxfp4Experts(const std::string &path, uint32_t out, uint32_t in) {
+    const auto &w = require(path + ".weight", {LATENT_EXPERTS, out, in / 8u}, "U32");
+    const auto &sc = require(path + ".scales", {LATENT_EXPERTS, out, in / 32u}, "U8");
+    const uint64_t codeBytes = w.bytes, scaleBytes = sc.bytes;
+    count(codeBytes + scaleBytes);
+    if (!storage_) return {};
+    auto combined = storage_->loadBuffer(
+        path + ".mxfp4", codeBytes + scaleBytes,
+        [&w, &sc, codeBytes, scaleBytes, &source = source_](std::span<uint8_t> dst, const MetalBuffer &) {
+          w.read(0, dst.first(codeBytes));
+          sc.read(0, dst.subspan(codeBytes, scaleBytes));
+          source.checkUnchanged();
+        });
+    return {backend_->view(combined, 0, codeBytes), backend_->view(combined, codeBytes, scaleBytes)};
+  }
+
+  ops::WideReader loadReader(const std::string &logitName, const std::string &normName) {
+    return {loadF32AsBf16(logitName, {3}), tensorBf16(normName, {WIDE_WIDTH})};
+  }
+
+  ops::WideWriter loadWriter(const std::string &prefix) {
+    return {loadF32AsBf16(prefix + "write_logit", {3}), loadF32AsBf16(prefix + "retention_logit", {3})};
+  }
+
+  Delta loadDelta(const std::string &p) {
+    Delta d;
+    constexpr uint32_t qkvGateRows = GDP_PACKED_BETA_OFFSET; // 18432
+    d.input = loadFlexMatrix(p + "wqkv_gate", qkvGateRows, WIDE_WIDTH);
+    // oMLX w_decay_beta packs [w_decay (24), w_beta (72)]; Splash DeltaProduct
+    // expects [w_beta (72), w_decay (24)] at GDP_PACKED_BETA_OFFSET.
+    constexpr uint32_t betaRows = GDP_HEADS * GDP_STEPS, decayRows = GDP_HEADS, dbRows = betaRows + decayRows;
+    const auto &tdb = require(p + "w_decay_beta.weight", {dbRows, WIDE_WIDTH}, "BF16");
+    count(tdb.bytes);
+    if (storage_) {
+      d.decayBeta = {
+          storage_->loadBuffer(p + "w_beta_decay.bf16", tdb.bytes,
+                               [&tdb](std::span<uint8_t> dst, const MetalBuffer &) {
+                                 constexpr uint64_t decayBytes = uint64_t{decayRows} * WIDE_WIDTH * 2u;
+                                 constexpr uint64_t betaBytes = uint64_t{betaRows} * WIDE_WIDTH * 2u;
+                                 tdb.read(decayBytes, dst.first(betaBytes));
+                                 tdb.read(0, dst.subspan(betaBytes, decayBytes));
+                                 tdb.file->checkUnchanged();
+                               }),
+          dbRows, WIDE_WIDTH};
+    } else {
+      d.decayBeta = {{}, dbRows, WIDE_WIDTH};
+    }
+    const auto &tconv = source_.require(p + "conv1d.weight");
+    const uint64_t totalConv = ops::DeltaProduct::widths[0] + ops::DeltaProduct::widths[1] + ops::DeltaProduct::widths[2];
+    const bool conv3d = tconv.shape == std::vector<uint64_t>{totalConv, GDP_TAPS, 1};
+    const bool conv2d = tconv.shape == std::vector<uint64_t>{totalConv, GDP_TAPS};
+    if (tconv.dtype != "BF16" || (!conv3d && !conv2d))
+      throw WeightStoreError("unexpected conv1d shape for " + p + "conv1d.weight");
+    count(tconv.bytes);
+    if (storage_) {
+      auto convBuf = storage_->loadBuffer(p + "conv1d.bf16", tconv.bytes,
+                                          [&tconv](std::span<uint8_t> dst, const MetalBuffer &) {
+                                            tconv.read(0, dst);
+                                            tconv.file->checkUnchanged();
+                                          });
+      uint64_t off = 0;
+      for (uint32_t j = 0; j < 3u; ++j) {
+        const uint64_t partBytes = uint64_t{ops::DeltaProduct::widths[j]} * GDP_TAPS * 2u;
+        d.weights.convolution[j] = backend_->view(convBuf, off, partBytes);
+        off += partBytes;
+      }
+    }
+    d.weights.logA = loadF32AsBf16(p + "A_log", {GDP_HEADS});
+    d.weights.bias = loadF32AsBf16(p + "dt_bias", {GDP_HEADS});
+    d.weights.norm = tensorBf16(p + "o_norm.weight", {GDP_OUTPUT});
+    d.output = loadFlexMatrix(p + "o_proj", WIDE_WIDTH, GDP_OUTPUT);
+    return d;
+  }
+
+  ops::SparseWeights loadSparse(const std::string &p) {
+    constexpr uint32_t query = SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH;
+    constexpr uint32_t totalQkv = query + 2u * SPARSE_MQA_WIDTH;
+    auto qkv = loadFlexSlices(p + "qkv_proj", totalQkv, WIDE_WIDTH,
+                              {{0u, query}, {query, SPARSE_MQA_WIDTH}, {query + SPARSE_MQA_WIDTH, SPARSE_MQA_WIDTH}});
+    const std::string ix = p + "indexer.";
+    return {std::move(qkv[0]),
+            std::move(qkv[1]),
+            std::move(qkv[2]),
+            loadFlexMatrix(p + "o_proj", WIDE_WIDTH, query),
+            loadFlexMatrix(ix + "wq_b", SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH, WIDE_WIDTH),
+            loadFlexMatrix(ix + "wk", SPARSE_INDEX_WIDTH, WIDE_WIDTH, false),
+            loadFlexMatrix(ix + "weights_proj", SPARSE_INDEX_HEADS, WIDE_WIDTH, false),
+            tensorBf16(ix + "q_input_norm.weight", {WIDE_WIDTH}),
+            tensorBf16(ix + "q_input_norm.bias", {WIDE_WIDTH}),
+            tensorBf16(ix + "k_norm.weight", {SPARSE_INDEX_WIDTH}),
+            tensorBf16(ix + "k_norm.bias", {SPARSE_INDEX_WIDTH}),
+            {},
+            {}};
+  }
+
+  std::string resolveSwitchProj(const std::string &p, const char *primary, const char *fallback) const {
+    const std::string a = p + "switch_mlp." + primary;
+    if (source_.find(a + ".tq_words") || source_.find(a + ".weight")) return a;
+    return p + "switch_mlp." + fallback;
+  }
+
+  ops::LatentWeights loadLatent(const std::string &p) {
+    ops::ExpertMatrix w1{}, w2{};
+    ops::TrellisExpertMatrix t1{}, t2{};
+    const std::string exp1 = resolveSwitchProj(p, "gate_up_proj", "w1");
+    const std::string exp2 = resolveSwitchProj(p, "down_proj", "w2");
+    if (const auto c1 = trellisCodeFor(exp1)) t1 = loadTrellisExperts(exp1, LATENT_HIDDEN, LATENT_WIDTH, *c1);
+    else w1 = loadMxfp4Experts(exp1, LATENT_HIDDEN, LATENT_WIDTH);
+    if (const auto c2 = trellisCodeFor(exp2)) t2 = loadTrellisExperts(exp2, LATENT_WIDTH, LATENT_HIDDEN, *c2);
+    else w2 = loadMxfp4Experts(exp2, LATENT_WIDTH, LATENT_HIDDEN);
+
+    const auto &tbias = require(p + "router_biases", {LATENT_EXPERTS}, "F32");
+    count(tbias.bytes);
+    MetalBuffer biasBuf;
+    if (storage_) {
+      biasBuf = storage_->loadBuffer(p + "router_biases", tbias.bytes,
+                                     [&tbias](std::span<uint8_t> dst, const MetalBuffer &) {
+                                       tbias.read(0, dst);
+                                       tbias.file->checkUnchanged();
+                                     });
+    }
+    return {loadFlexMatrix(p + "gate", LATENT_EXPERTS, WIDE_WIDTH, false),
+            loadFlexMatrix(p + "routed_expert_down_proj", LATENT_WIDTH, WIDE_WIDTH),
+            loadFlexMatrix(p + "routed_expert_up_proj", WIDE_WIDTH, LATENT_WIDTH),
+            std::move(biasBuf),
+            tensorBf16(p + "routed_expert_norm.weight", {LATENT_WIDTH}),
+            std::move(w1),
+            std::move(w2),
+            {},
+            nullptr,
+            0u,
+            std::move(t1),
+            std::move(t2)};
+  }
+
+  Layer loadBlock(size_t b) {
+    const std::string p = "language_model.model.layers." + std::to_string(b) + ".";
+    const auto spec = kGgufBlocks[b];
+    Layer layer;
+    auto &m = layer.mixer.emplace();
+    m.reader = loadReader(p + "attention_wide_residual.read_logit", p + "input_layernorm.weight");
+    m.writer = loadWriter(p + "attention_wide_residual.");
+    if (spec.sparse) m.attention = loadSparse(p + "self_attn.");
+    else m.attention = loadDelta(p + "self_attn.");
+    if (spec.dense || spec.moe) {
+      auto &ffn = layer.ffn.emplace();
+      ffn.reader = loadReader(p + "ffn_wide_residual.read_logit", p + "post_attention_layernorm.weight");
+      ffn.writer = loadWriter(p + "ffn_wide_residual.");
+      if (spec.dense) {
+        ffn.up = loadFlexMatrix(p + "mlp.w1", 12288u, WIDE_WIDTH);
+        ffn.down = loadFlexMatrix(p + "mlp.w2", WIDE_WIDTH, 12288u);
+      } else {
+        ffn.up = loadFlexMatrix(p + "mlp.shared_experts.w1", LATENT_HIDDEN, WIDE_WIDTH);
+        ffn.down = loadFlexMatrix(p + "mlp.shared_experts.w2", WIDE_WIDTH, LATENT_HIDDEN);
+        ffn.shortcut = Shortcut{loadReader(p + "mlp.shortcut_wide_residual.read_logit", p + "mlp.shortcut_norm.weight"),
+                                loadLatent(p + "mlp.")};
+      }
+    }
+    return layer;
+  }
+};
+
 } // namespace
 
 bool NemoChonk::isResidentRoot(const std::filesystem::path &root) {
@@ -1681,15 +2570,17 @@ bool NemoChonk::isResidentRoot(const std::filesystem::path &root) {
     NSData *data = [NSData dataWithContentsOfFile:@(configPath.c_str())];
     id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     if (![parsed isKindOfClass:NSDictionary.class]) return false;
-    if ([parsed[@"model_type"] isEqual:@"nemochonk"]) return true;
+    if ([parsed[@"model_type"] isEqual:@"nemochonk"] || [parsed[@"model_type"] isEqual:@"mistral_large5"]) return true;
     id text = parsed[@"text_config"];
-    return [text isKindOfClass:NSDictionary.class] && [text[@"model_type"] isEqual:@"nemochonk"];
+    return [text isKindOfClass:NSDictionary.class] &&
+           ([text[@"model_type"] isEqual:@"nemochonk"] || [text[@"model_type"] isEqual:@"mistral_large5"]);
   }
 }
 
 bool NemoChonk::trunkIsQ8(const std::filesystem::path &directory) {
   std::error_code error;
   if (std::filesystem::is_regular_file(directory / "params.json", error)) return false;
+  if (isOmlxDirectory(directory)) return false;
   try {
     const OpenGguf headers(findTargetGgufs(directory), SourceContents::Headers);
     const GgufTensor *t = headers.file().find("blk.0.ffn_up.weight");
@@ -1704,6 +2595,25 @@ void NemoChonk::inspect(const std::filesystem::path &directory, bool vision) {
   const SafetensorsCheckpoint source(directory, SourceContents::Headers);
   Loader(source, nullptr).load();
   if (vision) Loader(source, nullptr).vision();
+}
+
+void NemoChonk::inspectOmlx(const std::filesystem::path &directory, bool vision) {
+  const OmlxConfig cfg = readOmlxConfig(directory, vision);
+  const SafetensorsCheckpoint source(directory, SourceContents::Headers);
+  OmlxLoader loader(source, cfg, nullptr);
+  loader.load();
+  if (vision) loader.vision();
+}
+
+std::optional<uint64_t> NemoChonk::omlxWeightBytes(const std::filesystem::path &directory, bool externalDraft,
+                                                   bool vision) {
+  if (!isOmlxDirectory(directory)) return std::nullopt;
+  const OmlxConfig cfg = readOmlxConfig(directory, vision);
+  const SafetensorsCheckpoint source(directory, SourceContents::Headers);
+  OmlxLoader loader(source, cfg, nullptr);
+  loader.load(nullptr, externalDraft);
+  if (vision) loader.vision();
+  return loader.totalBytes();
 }
 
 void NemoChonk::inspectGguf(const std::filesystem::path &targetHeaders, bool vision,
@@ -1849,7 +2759,18 @@ struct NemoChonk::Impl final {
     }
     std::error_code fsErr;
     const bool isSafetensors = std::filesystem::is_regular_file(directory / "params.json", fsErr);
-    if (isSafetensors) {
+    const bool isOmlx = !isSafetensors && isOmlxDirectory(directory);
+    if (isOmlx) {
+      const OmlxConfig cfg = readOmlxConfig(directory, imagePatches != 0);
+      source = std::make_shared<SafetensorsCheckpoint>(directory);
+      OmlxLoader(*source, cfg, nullptr).load(&hasPredictor, hasExternalDraft);
+      if (imagePatches) {
+        OmlxLoader(*source, cfg, nullptr).vision();
+        encoder = std::make_unique<ops::Pixtral>(backend, OmlxLoader(*source, cfg, &storage).vision(), imagePatches);
+      }
+      weights = OmlxLoader(*source, cfg, &storage, &backend, quantizeTrunk).load(&hasPredictor, hasExternalDraft);
+      if (hasExternalDraft) hasPredictor = false;
+    } else if (isSafetensors) {
       source = std::make_shared<SafetensorsCheckpoint>(directory);
       checkParameters(directory, imagePatches != 0);
       Loader(*source, nullptr).load(hasExternalDraft);
@@ -1971,7 +2892,30 @@ struct NemoChonk::Impl final {
       auto headPlan = std::make_shared<HeadPlan>();
       gguf::ImageBuilder headBuilder("output-draft.bin", 0, 1);
       std::function<void()> checkHeadSource;
-      if (isSafetensors) {
+      if (isOmlx) {
+        headPlan->stOwner = source;
+        const SourceTensor *sc = source->find("language_model.lm_head.scales");
+        const SourceTensor *bi = source->find("language_model.lm_head.biases");
+        const SourceTensor &t = source->require("language_model.lm_head.weight");
+        if (sc && bi && t.dtype == "U32" && t.shape == std::vector<uint64_t>{vocabulary, WIDE_WIDTH / 4u} &&
+            sc->shape == std::vector<uint64_t>{vocabulary, WIDE_WIDTH / 64u}) {
+          const QuantFormat &fmt = kQuantFormats[GGUF_FMT_AF8G64];
+          gguf::Repack repack = headBuilder.planes(GGUF_FMT_AF8G64, vocabulary, WIDE_WIDTH, "output");
+          repack.sources.push_back(
+              {"output", fmt.ggml_type, 0, vocabulary, ggufRowBytes(fmt, WIDE_WIDTH), {}, t.file,
+               {.codes = &t, .scales = sc, .biases = bi, .scalesFloat16 = sc->dtype == "F16"}});
+          headBuilder.repack(std::move(repack));
+        } else if (t.dtype == "BF16" && t.shape == std::vector<uint64_t>{vocabulary, WIDE_WIDTH}) {
+          const QuantFormat &fmt = kQuantFormats[GGUF_FMT_AF4G64];
+          gguf::Repack repack = headBuilder.planes(GGUF_FMT_AF4G64, vocabulary, WIDE_WIDTH, "output");
+          repack.sources.push_back(
+              {"output", fmt.ggml_type, 0, vocabulary, ggufRowBytes(fmt, WIDE_WIDTH), {}, t.file, {.bfloat16 = &t}});
+          headBuilder.repack(std::move(repack));
+        } else {
+          throw WeightStoreError("unsupported oMLX language_model.lm_head format for DFlash2 draft head");
+        }
+        checkHeadSource = [src = source] { src->checkUnchanged(); };
+      } else if (isSafetensors) {
         headPlan->stOwner = source;
         const SourceTensor &t = source->require("output.weight");
         if (t.dtype != "BF16" || t.shape != std::vector<uint64_t>{vocabulary, WIDE_WIDTH})
@@ -2579,7 +3523,13 @@ struct NemoChonk::Impl final {
     const bool isPrefillStep = phase == Phase::Prefill;
     auto runMixer = [&](const Mixer &m) {
       if (const auto *d = std::get_if<Delta>(&m.attention)) {
-        text.project(graph, d->input, text.input, text.delta.packed, totalRows);
+        if (d->decayBeta.values) {
+          text.projectStrided(graph, d->input, text.input, text.delta.packed, totalRows, GDP_PACKED_WIDTH, 0u);
+          text.projectStrided(graph, d->decayBeta, text.input, text.delta.packed, totalRows, GDP_PACKED_WIDTH,
+                              GDP_PACKED_BETA_OFFSET);
+        } else {
+          text.project(graph, d->input, text.input, text.delta.packed, totalRows);
+        }
         const bool canBatchDelta =
             batch.size() > 1 &&
             std::ranges::all_of(batch, [&](const LaneSubmit &it) { return lanes[it.lane].batchRows <= 8; });

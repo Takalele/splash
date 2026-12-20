@@ -84,6 +84,9 @@ public:
   static bool isResidentRoot(const std::filesystem::path &root);
   static bool trunkIsQ8(const std::filesystem::path &directory);
   static void inspect(const std::filesystem::path &directory, bool vision);
+  static void inspectOmlx(const std::filesystem::path &directory, bool vision);
+  static std::optional<uint64_t> omlxWeightBytes(const std::filesystem::path &directory, bool externalDraft = false,
+                                                 bool vision = false);
   static void inspectGguf(const std::filesystem::path &targetHeaders, bool vision,
                           std::optional<gguf::WeightModes> *weights = nullptr);
   static void inspectVisionGguf(const std::filesystem::path &visionDirectory, SourceContents contents);

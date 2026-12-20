@@ -1,7 +1,11 @@
+#include "OqhFixture.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "metal/Allocation.hpp"
+#include "metal/abi/Gguf.h"
 #include "metal/abi/LatentExperts.h"
+#include "metal/abi/Trellis.h"
+#include "metal/kernels/common/trellis.h"
 #include "Bfloat16.hpp"
 #include "model/LatentExpertStore.hpp"
 #include "model/NemoChonk.hpp"
@@ -2030,6 +2034,545 @@ void verifyExternalDFlash(MetalBackend &backend, const std::filesystem::path &na
   }
 }
 
+// --- oQh v2 Trellis trunk, strided BF16, routed experts, and synthetic oMLX inspection ---
+
+float clampedSquareRef(float x) {
+  const float v = 16.0f * std::tanh(std::max(0.0f, x) / 16.0f);
+  return v * v;
+}
+
+// Fast Walsh-Hadamard transform of length `width` (power of 2), normalized by 1/sqrt(width).
+void fwhtInPlace(double *v, uint32_t width) {
+  for (uint32_t step = 1; step < width; step <<= 1) {
+    for (uint32_t i = 0; i < width; i += step << 1) {
+      for (uint32_t j = 0; j < step; ++j) {
+        const double a = v[i + j], b = v[i + j + step];
+        v[i + j] = a + b;
+        v[i + j + step] = a - b;
+      }
+    }
+  }
+  const double inv = 1.0 / std::sqrt(double(width));
+  for (uint32_t i = 0; i < width; ++i) v[i] *= inv;
+}
+
+std::vector<double> trellisRefRow(const std::vector<float> &weights, const std::vector<float> &scales,
+                                  const std::vector<uint32_t> &signs, uint32_t n, uint32_t k, uint32_t rotIn,
+                                  const uint16_t *xBf16) {
+  auto bit = [&](uint32_t idx) -> double { return ((signs[idx / 32] >> (idx % 32)) & 1u) ? -1.0 : 1.0; };
+  std::vector<double> rx(k);
+  for (uint32_t b = 0; b < k; b += rotIn) {
+    for (uint32_t j = 0; j < rotIn; ++j) rx[b + j] = bit(b + j) * double(widenBfloat16(xBf16[b + j]));
+    fwhtInPlace(rx.data() + b, rotIn);
+    // Match bf16 intermediate stored by gguf_rotate_bits_b*.
+    for (uint32_t j = 0; j < rotIn; ++j) rx[b + j] = double(widenBfloat16(roundBfloat16(float(rx[b + j]))));
+  }
+  std::vector<double> y(n, 0.0);
+  for (uint32_t i = 0; i < n; ++i) {
+    const float *row = weights.data() + size_t{i} * k;
+    double acc = 0.0;
+    for (uint32_t j = 0; j < k; ++j) acc += rx[j] * double(row[j]);
+    y[i] = acc * double(scales[i]);
+  }
+  for (uint32_t b = 0; b < n; b += 128u) fwhtInPlace(y.data() + b, 128u);
+  for (uint32_t i = 0; i < n; ++i) y[i] *= bit(k + i);
+  return y;
+}
+
+// Round-trip FITQ words -> oQh v2 on-disk tq_words -> unpacked image tiles (same unpack as OmlxLoader).
+std::vector<uint32_t> roundTripOqhToImage(std::span<const uint32_t> fitq, uint32_t n, uint32_t k, uint32_t code) {
+  std::vector<uint32_t> disk = splash::test::oqhWords(fitq, code, k);
+  std::vector<uint32_t> unpacked = disk;
+  constexpr uint32_t stripeWidth = 32u, stride = TRELLIS_TILE_STRIDE;
+  std::vector<uint32_t> stripe(stripeWidth * code);
+  uint32_t *ptr = unpacked.data();
+  for (uint32_t tr = 0; tr < n / 16u; ++tr) {
+    for (uint32_t col = 0; col < k / 16u; col += stripeWidth) {
+      const uint32_t count = std::min(stripeWidth, k / 16u - col);
+      std::memcpy(stripe.data(), ptr, count * code * sizeof(uint32_t));
+      for (uint32_t tile = 0; tile < count; tile += stride)
+        for (uint32_t j = 0; j < stride; ++j)
+          trellis_unpack_tile(ptr + tile * code + j, stripe.data() + 4 * (tile + j), code, 4 * count, stride);
+      ptr += count * code;
+    }
+  }
+  const std::vector<uint32_t> expected = splash::test::imageWords(fitq, code);
+  require(unpacked == expected, "oqhWords -> trellis_unpack_tile round-trip mismatch");
+  return unpacked;
+}
+
+void trellisTrunkAndStrided(MetalBackend &backend) {
+  std::mt19937 rng(0x7472656cu);
+  splash::ops::HybridText text(backend, 64, 64);
+
+  // 1. Trellis trunk projections across codes, input rotations, row counts (decode + prefill), and epilogues.
+  struct Case {
+    uint32_t code, n, k;
+  };
+  for (const Case c : {Case{TrellisT6, 256, 768}, Case{TrellisT3, 256, 3072}, Case{TrellisT6, 256, 4096}}) {
+    const uint32_t rotIn = std::min<uint32_t>(TRELLIS_ROTATION_MAX, c.k & -c.k);
+    std::vector<uint32_t> fitq(size_t{c.n} * c.k / 256u * c.code);
+    for (auto &w : fitq) w = rng();
+    std::vector<uint32_t> signs((c.k + c.n) / 32u);
+    for (auto &s : signs) s = rng();
+    std::vector<float> scales(c.n);
+    for (auto &sc : scales) sc = (8.0f + float(rng() % 32)) / 16384.0f;
+    const std::vector<float> refW = splash::test::fitqWeights(fitq, c.code, c.n, c.k);
+    const std::vector<uint32_t> img = roundTripOqhToImage(fitq, c.n, c.k, c.code);
+
+    const auto tilesBuf = sharedBuffer(backend, img.size() * 4u);
+    const auto signsBuf = sharedBuffer(backend, signs.size() * 4u);
+    const auto scalesBuf = sharedBuffer(backend, scales.size() * 4u);
+    std::memcpy(tilesBuf.contents(), img.data(), img.size() * 4u);
+    std::memcpy(signsBuf.contents(), signs.data(), signs.size() * 4u);
+    std::memcpy(scalesBuf.contents(), scales.data(), scales.size() * 4u);
+    const splash::ops::TextMatrix mat{tilesBuf, c.n, c.k, scalesBuf, false, signsBuf, c.code, rotIn};
+
+    for (uint32_t rows : {1u, 4u, 8u, 32u, 48u}) {
+      const auto xBuf = sharedBuffer(backend, size_t{rows} * c.k * 2u);
+      const auto yBuf = sharedBuffer(backend, size_t{rows} * c.n * 2u);
+      for (size_t i = 0; i < size_t{rows} * c.k; ++i)
+        bits(xBuf)[i] = roundBfloat16(float(int(rng() % 201) - 100) / 64.0f);
+
+      const std::vector<splash::ops::TextEpilogue> eps =
+          rows <= 8u
+              ? std::vector<splash::ops::TextEpilogue>{splash::ops::TextEpilogue::None,
+                                                       splash::ops::TextEpilogue::Relu2,
+                                                       splash::ops::TextEpilogue::Add}
+              : std::vector<splash::ops::TextEpilogue>{splash::ops::TextEpilogue::None};
+      for (const auto ep : eps) {
+        std::vector<uint16_t> initOut(size_t{rows} * c.n, 0);
+        if (ep == splash::ops::TextEpilogue::Add) {
+          for (auto &v : initOut) v = roundBfloat16(float(int(rng() % 101) - 50) / 32.0f);
+          std::memcpy(yBuf.contents(), initOut.data(), initOut.size() * 2u);
+        } else {
+          std::memset(yBuf.contents(), 0xda, yBuf.sizeBytes());
+        }
+        CommandGraph g;
+        text.project(g, mat, xBuf, yBuf, rows, false, ep);
+        static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+
+        const uint16_t *got = bits(yBuf);
+        for (uint32_t r = 0; r < rows; ++r) {
+          const auto ref = trellisRefRow(refW, scales, signs, c.n, c.k, rotIn, bits(xBuf) + size_t{r} * c.k);
+          for (uint32_t col = 0; col < c.n; ++col) {
+            float exp = float(ref[col]);
+            if (ep == splash::ops::TextEpilogue::Relu2) exp = clampedSquareRef(widenBfloat16(roundBfloat16(exp)));
+            else if (ep == splash::ops::TextEpilogue::Add) exp += widenBfloat16(initOut[size_t{r} * c.n + col]);
+            const float actual = widenBfloat16(got[size_t{r} * c.n + col]);
+            const float tol = std::max(0.02f, 0.03f * std::abs(exp));
+            require(std::abs(actual - exp) <= tol, "trellis trunk projection mismatch");
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Strided BF16 projection (GDP w_decay_beta: 96 x 3072 written at offset 18432 of stride 18528).
+  {
+    constexpr uint32_t in = WIDE_WIDTH, out = 96u, stride = 18528u, offset = 18432u;
+    const auto wBuf = sharedBuffer(backend, size_t{out} * in * 2u);
+    for (size_t i = 0; i < size_t{out} * in; ++i)
+      bits(wBuf)[i] = roundBfloat16(float(int(rng() % 33) - 16) / 128.0f);
+    const splash::ops::TextMatrix mat{wBuf, out, in};
+    for (uint32_t rows : {1u, 4u, 33u}) {
+      const auto xBuf = sharedBuffer(backend, size_t{rows} * in * 2u);
+      const auto yBuf = sharedBuffer(backend, size_t{rows} * stride * 2u);
+      for (size_t i = 0; i < size_t{rows} * in; ++i)
+        bits(xBuf)[i] = roundBfloat16(float(int(rng() % 33) - 16) / 64.0f);
+      std::fill_n(bits(yBuf), size_t{rows} * stride, uint16_t{0xbeef});
+      CommandGraph g;
+      text.projectStrided(g, mat, xBuf, yBuf, rows, stride, offset);
+      static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+      const uint16_t *got = bits(yBuf);
+      for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c = 0; c < offset; ++c)
+          require(got[size_t{r} * stride + c] == uint16_t{0xbeef}, "strided projection clobbered prefix");
+        for (uint32_t c = 0; c < out; ++c) {
+          double acc = 0.0;
+          for (uint32_t k = 0; k < in; ++k)
+            acc += double(widenBfloat16(bits(xBuf)[size_t{r} * in + k])) *
+                   double(widenBfloat16(bits(wBuf)[size_t{c} * in + k]));
+          const float actual = widenBfloat16(got[size_t{r} * stride + offset + c]);
+          const float tol = std::max(0.01f, 0.02f * std::abs(float(acc)));
+          require(std::abs(actual - float(acc)) <= tol, "strided BF16 projection mismatch");
+        }
+      }
+    }
+  }
+}
+
+void trellisRoutedExperts(MetalBackend &backend) {
+  // Test latent_trellis_expand_{w32,s32}, latent_trellis_rotate_contract, and latent_trellis_contract_{w32,s32}
+  // across t2, t2p5, t3, t3p5 at single-row and multi-row grouped batches (including live > 16 tiles)
+  // against exact double CPU reference!
+  constexpr uint32_t numExperts = 8u;
+  constexpr uint32_t expRot = 256u, conRot = 4096u;
+  std::mt19937 rng(0x6f716832u);
+
+  for (const uint32_t code : {uint32_t{TrellisT2}, uint32_t{TrellisT2p5}, uint32_t{TrellisT3}, uint32_t{TrellisT3p5}}) {
+    const uint64_t expTileWords = uint64_t{LATENT_HIDDEN} * LATENT_WIDTH / 256u * code;
+    const uint64_t conTileWords = uint64_t{LATENT_WIDTH} * LATENT_HIDDEN / 256u * code;
+    const uint32_t expSignU32 = (LATENT_WIDTH + LATENT_HIDDEN) / 32u;
+    const uint32_t conSignU32 = (LATENT_HIDDEN + LATENT_WIDTH) / 32u;
+
+    const auto expTilesBuf = sharedBuffer(backend, numExperts * expTileWords * 4u);
+    const auto expSignsBuf = sharedBuffer(backend, numExperts * expSignU32 * 4u);
+    const auto expScalesBuf = sharedBuffer(backend, numExperts * LATENT_HIDDEN * 4u);
+    const auto conTilesBuf = sharedBuffer(backend, numExperts * conTileWords * 4u);
+    const auto conSignsBuf = sharedBuffer(backend, numExperts * conSignU32 * 4u);
+    const auto conScalesBuf = sharedBuffer(backend, numExperts * LATENT_WIDTH * 4u);
+
+    std::vector<uint32_t> sharedExpIn(LATENT_WIDTH / 32u);
+    for (auto &s : sharedExpIn) s = rng();
+
+    std::vector<std::vector<float>> expW(numExperts), conW(numExperts);
+    std::vector<std::vector<float>> expSc(numExperts), conSc(numExperts);
+    std::vector<std::vector<uint32_t>> expSg(numExperts), conSg(numExperts);
+
+    for (uint32_t e = 0; e < numExperts; ++e) {
+      std::vector<uint32_t> eFitq(expTileWords), cFitq(conTileWords);
+      for (auto &w : eFitq) w = rng();
+      for (auto &w : cFitq) w = rng();
+      expW[e] = splash::test::fitqWeights(eFitq, code, LATENT_HIDDEN, LATENT_WIDTH);
+      conW[e] = splash::test::fitqWeights(cFitq, code, LATENT_WIDTH, LATENT_HIDDEN);
+      const auto eImg = splash::test::imageWords(eFitq, code);
+      const auto cImg = splash::test::imageWords(cFitq, code);
+      std::memcpy(static_cast<uint32_t *>(expTilesBuf.contents()) + e * expTileWords, eImg.data(), expTileWords * 4u);
+      std::memcpy(static_cast<uint32_t *>(conTilesBuf.contents()) + e * conTileWords, cImg.data(), conTileWords * 4u);
+
+      expSg[e].resize(expSignU32);
+      std::copy(sharedExpIn.begin(), sharedExpIn.end(), expSg[e].begin());
+      for (uint32_t i = LATENT_WIDTH / 32u; i < expSignU32; ++i) expSg[e][i] = rng();
+      std::memcpy(static_cast<uint32_t *>(expSignsBuf.contents()) + e * expSignU32, expSg[e].data(), expSignU32 * 4u);
+
+      conSg[e].resize(conSignU32);
+      for (auto &s : conSg[e]) s = rng();
+      std::memcpy(static_cast<uint32_t *>(conSignsBuf.contents()) + e * conSignU32, conSg[e].data(), conSignU32 * 4u);
+
+      expSc[e].resize(LATENT_HIDDEN);
+      for (auto &sc : expSc[e]) sc = (8.0f + float(rng() % 24)) / 32768.0f;
+      std::memcpy(static_cast<float *>(expScalesBuf.contents()) + e * LATENT_HIDDEN, expSc[e].data(),
+                  LATENT_HIDDEN * 4u);
+
+      conSc[e].resize(LATENT_WIDTH);
+      for (auto &sc : conSc[e]) sc = (8.0f + float(rng() % 24)) / 32768.0f;
+      std::memcpy(static_cast<float *>(conScalesBuf.contents()) + e * LATENT_WIDTH, conSc[e].data(),
+                  LATENT_WIDTH * 4u);
+    }
+
+    // Test single-row (rows=1) and multi-row (rows=19 -> 190 routes across 8 experts -> ~24 routes/expert > 16!)
+    // on BOTH wide (w32) and staged (s32) kernels so Apple9 and Apple10+ paths are both verified.
+    for (const uint32_t rows : {1u, 19u}) {
+      const uint32_t count = rows * LATENT_ROUTES;
+      const auto xBuf = sharedBuffer(backend, size_t{rows} * LATENT_WIDTH * 2u);
+      const auto routesBuf = sharedBuffer(backend, count * 4u);
+      const auto groupedBuf = sharedBuffer(backend, count * 4u);
+      const auto tileDescsBuf = sharedBuffer(backend, (2u + count / 32u + LATENT_EXPERTS) * 16u);
+      const auto groupedXBuf = sharedBuffer(backend, size_t{count} * LATENT_WIDTH * 2u);
+      const auto contractSumsBuf = sharedBuffer(backend, size_t{count} * 4u);
+      const auto hiddenBuf = sharedBuffer(backend, size_t{count} * LATENT_HIDDEN * 2u);
+      const auto outBuf = sharedBuffer(backend, size_t{count} * LATENT_WIDTH * 2u);
+
+      for (size_t i = 0; i < size_t{rows} * LATENT_WIDTH; ++i)
+        bits(xBuf)[i] = roundBfloat16(float(int(rng() % 65) - 32) / 32.0f);
+      auto *rIds = static_cast<uint32_t *>(routesBuf.contents());
+      for (uint32_t i = 0; i < count; ++i) rIds[i] = rng() % numExperts;
+
+      // Compute exact double CPU reference per route.
+      std::vector<std::vector<double>> refOut(count);
+      for (uint32_t rt = 0; rt < count; ++rt) {
+        const uint32_t e = rIds[rt], tok = rt / LATENT_ROUTES;
+        const auto h = trellisRefRow(expW[e], expSc[e], expSg[e], LATENT_HIDDEN, LATENT_WIDTH, expRot,
+                                     bits(xBuf) + size_t{tok} * LATENT_WIDTH);
+        std::vector<uint16_t> hAct(LATENT_HIDDEN);
+        for (uint32_t j = 0; j < LATENT_HIDDEN; ++j)
+          hAct[j] = roundBfloat16(clampedSquareRef(widenBfloat16(roundBfloat16(float(h[j])))));
+        refOut[rt] = trellisRefRow(conW[e], conSc[e], conSg[e], LATENT_WIDTH, LATENT_HIDDEN, conRot, hAct.data());
+      }
+
+      const bool canWide = backend.capabilities().gpuClass() != splash::GpuClass::Apple9;
+      for (const bool staged : {true, false}) {
+        if (!staged && !canWide) continue;
+        const uint32_t rotRows = (staged && rows >= 2u) ? count : rows;
+        const uint32_t sumsOff = uint32_t((size_t{rotRows} * LATENT_WIDTH * 2u + 15u) & ~size_t{15u});
+        const uint64_t rotBytes = sumsOff + size_t{rotRows} * (LATENT_WIDTH / expRot) * 4u;
+        const auto rotBuf = sharedBuffer(backend, rotBytes);
+        const uint32_t threads = staged ? 256u : 128u;
+        const uint32_t maxTiles = count / 32u + LATENT_EXPERTS;
+
+        struct GroupParams {
+          uint32_t count, maxRows, expandGridX, contractGridX;
+        };
+        CommandGraph g;
+        if (rows >= 2u) {
+          g.add("latent_group", {routesBuf, groupedBuf, tileDescsBuf},
+                GroupParams{count, 32u, LATENT_HIDDEN / TRELLIS_OUTPUT_BLOCK, LATENT_WIDTH / TRELLIS_OUTPUT_BLOCK},
+                {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+          if (staged) g.add("latent_gather_x", {xBuf, groupedBuf, groupedXBuf}, {count, 1, 1}, {128, 1, 1});
+        }
+        g.add("gguf_rotate_bits_b256", {(staged && rows >= 2u) ? groupedXBuf : xBuf, expSignsBuf, rotBuf},
+              TrellisRotationParams{LATENT_WIDTH, sumsOff, 0u}, {LATENT_WIDTH / expRot, rotRows, 1},
+              {trellis_rotation_threads(expRot), 1, 1});
+        const LatentTrellisParams ep{code, rows, sumsOff, expRot};
+        const char *expK = staged ? "latent_trellis_expand_s32" : "latent_trellis_expand_w32";
+        if (rows == 1u)
+          g.add(expK, {rotBuf, expTilesBuf, expSignsBuf, expScalesBuf, routesBuf, groupedBuf, tileDescsBuf,
+                       contractSumsBuf, hiddenBuf},
+                ep, {LATENT_HIDDEN / TRELLIS_OUTPUT_BLOCK, LATENT_ROUTES, 1}, {threads, 1, 1});
+        else
+          g.add(expK, {rotBuf, expTilesBuf, expSignsBuf, expScalesBuf, routesBuf, groupedBuf, tileDescsBuf,
+                       contractSumsBuf, hiddenBuf},
+                ep, {LATENT_HIDDEN / TRELLIS_OUTPUT_BLOCK, maxTiles, 1}, splash::metal::IndirectGrid{tileDescsBuf, 0},
+                {threads, 1, 1});
+        g.specialize({{GGUF_CONSTANT_FORMAT0, code}, {GGUF_CONSTANT_FORMAT1, code}, {GGUF_CONSTANT_FORMAT2, code}});
+
+        g.add("latent_trellis_rotate_contract", {hiddenBuf, conSignsBuf, routesBuf, groupedBuf, contractSumsBuf}, rows,
+              {1, count, 1}, {trellis_rotation_threads(LATENT_HIDDEN), 1, 1});
+        const LatentTrellisParams cp{code, rows, 0u, conRot};
+        const char *conK = staged ? "latent_trellis_contract_s32" : "latent_trellis_contract_w32";
+        if (rows == 1u)
+          g.add(conK, {hiddenBuf, conTilesBuf, conSignsBuf, conScalesBuf, routesBuf, groupedBuf, tileDescsBuf,
+                       contractSumsBuf, outBuf},
+                cp, {LATENT_WIDTH / TRELLIS_OUTPUT_BLOCK, LATENT_ROUTES, 1}, {threads, 1, 1});
+        else
+          g.add(conK, {hiddenBuf, conTilesBuf, conSignsBuf, conScalesBuf, routesBuf, groupedBuf, tileDescsBuf,
+                       contractSumsBuf, outBuf},
+                cp, {LATENT_WIDTH / TRELLIS_OUTPUT_BLOCK, maxTiles, 1}, splash::metal::IndirectGrid{tileDescsBuf, 16},
+                {threads, 1, 1});
+        g.specialize({{GGUF_CONSTANT_FORMAT0, code}, {GGUF_CONSTANT_FORMAT1, code}, {GGUF_CONSTANT_FORMAT2, code}});
+        static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+
+        const uint16_t *got = bits(outBuf);
+        for (uint32_t rt = 0; rt < count; ++rt) {
+          for (uint32_t col = 0; col < LATENT_WIDTH; ++col) {
+            const float exp = float(refOut[rt][col]);
+            const float actual = widenBfloat16(got[size_t{rt} * LATENT_WIDTH + col]);
+            const float tol = std::max(0.02f, 0.04f * std::abs(exp));
+            require(std::abs(actual - exp) <= tol, "trellis routed expert output mismatch");
+          }
+        }
+      }
+    }
+  }
+}
+
+void omlxSyntheticInspection() {
+  // Build a header-only synthetic oMLX mistral_large5 oQ3h checkpoint (zero-byte data offsets)
+  // matching the exact real oQ3h shard layout, and verify inspectOmlx (text + vision) and omlxWeightBytes.
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("splash-omlx-test-" + std::to_string(getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  struct Guard {
+    fs::path p;
+    ~Guard() { std::error_code ec; fs::remove_all(p, ec); }
+  } guard{dir};
+
+  std::string header = "{";
+  bool first = true;
+  uint64_t cursor = 0;
+  auto addTensor = [&](const std::string &name, const std::string &dtype, std::initializer_list<uint64_t> shape) {
+    uint64_t elemBytes = 2u;
+    if (dtype == "F32" || dtype == "U32") elemBytes = 4u;
+    else if (dtype == "U8") elemBytes = 1u;
+    uint64_t bytes = elemBytes;
+    for (uint64_t d : shape) bytes *= d;
+    if (!first) header += ",";
+    first = false;
+    header += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+    bool sf = true;
+    for (uint64_t d : shape) {
+      if (!sf) header += ",";
+      sf = false;
+      header += std::to_string(d);
+    }
+    const uint64_t start = cursor;
+    cursor += bytes;
+    header += "],\"data_offsets\":[" + std::to_string(start) + "," + std::to_string(cursor) + "]}";
+  };
+
+  std::string oqhEntries;
+  bool firstOqh = true;
+  auto addTrellis = [&](const std::string &path, uint64_t out, uint64_t in, const char *codeName, uint32_t code,
+                        uint64_t experts = 0, bool sharedIn = true) {
+    const uint64_t rotIn = std::min<uint64_t>(TRELLIS_ROTATION_MAX, in & -in);
+    if (!firstOqh) oqhEntries += ",";
+    firstOqh = false;
+    oqhEntries += "\"" + path + "\":{\"code\":\"" + codeName + "\"}";
+    if (experts == 0) {
+      addTensor(path + ".tq_words", "U32", {out, in * code / 256u});
+      addTensor(path + ".tq_rscale", "F32", {out});
+      addTensor(path + ".tq_isign", "U32", {in / rotIn, rotIn / 32u});
+      addTensor(path + ".tq_osign", "U32", {out / 128u, 4u});
+    } else {
+      addTensor(path + ".tq_words", "U32", {experts, out, in * code / 256u});
+      addTensor(path + ".tq_rscale", "F32", {experts, out});
+      if (sharedIn) addTensor(path + ".tq_isign", "U32", {in / rotIn, rotIn / 32u});
+      else addTensor(path + ".tq_isign", "U32", {experts, in / rotIn, rotIn / 32u});
+      addTensor(path + ".tq_osign", "U32", {experts, out / 128u, 4u});
+    }
+  };
+  auto addAffine8 = [&](const std::string &path, uint64_t out, uint64_t in) {
+    addTensor(path + ".weight", "U32", {out, in / 4u});
+    addTensor(path + ".scales", "BF16", {out, in / 64u});
+    addTensor(path + ".biases", "BF16", {out, in / 64u});
+  };
+  auto addWide = [&](const std::string &prefix) {
+    addTensor(prefix + "read_logit", "F32", {3});
+    addTensor(prefix + "write_logit", "F32", {3});
+    addTensor(prefix + "retention_logit", "F32", {3});
+  };
+
+  addAffine8("language_model.model.embed_tokens", 262144, 3072);
+  addAffine8("language_model.lm_head", 262144, 3072);
+  addTensor("language_model.model.norm.weight", "BF16", {3072});
+  addTensor("language_model.model.wide_residual_readout.read_logit", "F32", {3});
+
+  const std::array<bool, 40> isSparse = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0,
+                                         0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+  const std::array<bool, 40> isDense = {1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1};
+  const std::array<bool, 40> isMoe = {0, 0, 0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1,
+                                      1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 0, 0};
+  for (uint32_t i = 0; i < 40; ++i) {
+    const std::string p = "language_model.model.layers." + std::to_string(i) + ".";
+    addWide(p + "attention_wide_residual.");
+    addTensor(p + "input_layernorm.weight", "BF16", {3072});
+    if (isSparse[i]) {
+      addTrellis(p + "self_attn.qkv_proj", 4608, 3072, "t6", TrellisT6);
+      addTrellis(p + "self_attn.o_proj", 3072, 4096, "t6", TrellisT6);
+      addTrellis(p + "self_attn.indexer.wq_b", 512, 3072, "t6", TrellisT6);
+      addTensor(p + "self_attn.indexer.wk.weight", "BF16", {128, 3072});
+      addTensor(p + "self_attn.indexer.weights_proj.weight", "BF16", {4, 3072});
+      addTensor(p + "self_attn.indexer.q_input_norm.weight", "BF16", {3072});
+      addTensor(p + "self_attn.indexer.q_input_norm.bias", "BF16", {3072});
+      addTensor(p + "self_attn.indexer.k_norm.weight", "BF16", {128});
+      addTensor(p + "self_attn.indexer.k_norm.bias", "BF16", {128});
+    } else {
+      addTrellis(p + "self_attn.wqkv_gate", 18432, 3072, "t6", TrellisT6);
+      addTensor(p + "self_attn.w_decay_beta.weight", "BF16", {96, 3072});
+      addTrellis(p + "self_attn.o_proj", 3072, 1536, "t6", TrellisT6);
+      addTensor(p + "self_attn.conv1d.weight", "BF16", {16896, 4, 1});
+      addTensor(p + "self_attn.A_log", "F32", {24});
+      addTensor(p + "self_attn.dt_bias", "F32", {24});
+      addTensor(p + "self_attn.o_norm.weight", "BF16", {1536});
+    }
+    if (isDense[i]) {
+      addWide(p + "ffn_wide_residual.");
+      addTensor(p + "post_attention_layernorm.weight", "BF16", {3072});
+      addTrellis(p + "mlp.w1", 12288, 3072, "t6", TrellisT6);
+      addTrellis(p + "mlp.w2", 3072, 12288, "t6", TrellisT6);
+    } else if (isMoe[i]) {
+      addWide(p + "ffn_wide_residual.");
+      addTensor(p + "post_attention_layernorm.weight", "BF16", {3072});
+      addTensor(p + "mlp.shortcut_wide_residual.read_logit", "F32", {3});
+      addTensor(p + "mlp.shortcut_norm.weight", "BF16", {3072});
+      addTrellis(p + "mlp.shared_experts.w1", 4096, 3072, "t6", TrellisT6);
+      addTrellis(p + "mlp.shared_experts.w2", 3072, 4096, "t6", TrellisT6);
+      addTensor(p + "mlp.gate.weight", "BF16", {512, 3072});
+      addTensor(p + "mlp.router_biases", "F32", {512});
+      addTrellis(p + "mlp.routed_expert_down_proj", 768, 3072, "t6", TrellisT6);
+      addTrellis(p + "mlp.routed_expert_up_proj", 3072, 768, "t6", TrellisT6);
+      addTensor(p + "mlp.routed_expert_norm.weight", "BF16", {768});
+      addTrellis(p + "mlp.switch_mlp.gate_up_proj", 4096, 768, "t3p5", TrellisT3p5, 512, true);
+      addTrellis(p + "mlp.switch_mlp.down_proj", 768, 4096, "t3p5", TrellisT3p5, 512, false);
+    }
+  }
+  // MTP layer 0 (affine 8-bit + MXFP4 routed experts).
+  {
+    const std::string p = "language_model.mtp.layers.0.";
+    addAffine8("language_model.mtp.eagle_linear", 3072, 6144);
+    addTensor("language_model.mtp.norm_e.weight", "BF16", {3072});
+    addTensor("language_model.mtp.norm_h.weight", "BF16", {3072});
+    addTensor("language_model.mtp.norm.weight", "BF16", {3072});
+    addTensor(p + "input_layernorm.weight", "BF16", {3072});
+    addAffine8(p + "self_attn.qkv_proj", 4608, 3072);
+    addAffine8(p + "self_attn.o_proj", 3072, 4096);
+    addAffine8(p + "self_attn.indexer.wq_b", 512, 3072);
+    addTensor(p + "self_attn.indexer.wk.weight", "BF16", {128, 3072});
+    addTensor(p + "self_attn.indexer.weights_proj.weight", "BF16", {4, 3072});
+    addTensor(p + "self_attn.indexer.q_input_norm.weight", "BF16", {3072});
+    addTensor(p + "self_attn.indexer.q_input_norm.bias", "BF16", {3072});
+    addTensor(p + "self_attn.indexer.k_norm.weight", "BF16", {128});
+    addTensor(p + "self_attn.indexer.k_norm.bias", "BF16", {128});
+    addTensor(p + "mlp.shortcut_norm.weight", "BF16", {3072});
+    addTensor(p + "post_attention_layernorm.weight", "BF16", {3072});
+    addAffine8(p + "mlp.shared_experts.w1", 4096, 3072);
+    addAffine8(p + "mlp.shared_experts.w2", 3072, 4096);
+    addTensor(p + "mlp.gate.weight", "BF16", {512, 3072});
+    addTensor(p + "mlp.router_biases", "F32", {512});
+    addAffine8(p + "mlp.routed_expert_down_proj", 768, 3072);
+    addAffine8(p + "mlp.routed_expert_up_proj", 3072, 768);
+    addTensor(p + "mlp.routed_expert_norm.weight", "BF16", {768});
+    addTensor(p + "mlp.switch_mlp.w1.weight", "U32", {512, 4096, 96});
+    addTensor(p + "mlp.switch_mlp.w1.scales", "U8", {512, 4096, 24});
+    addTensor(p + "mlp.switch_mlp.w2.weight", "U32", {512, 768, 512});
+    addTensor(p + "mlp.switch_mlp.w2.scales", "U8", {512, 768, 128});
+  }
+  // Vision tower (Pixtral).
+  {
+    addTensor("vision_tower.patch_conv.weight", "BF16", {2048, 14, 14, 3});
+    addTensor("vision_tower.ln_pre.weight", "BF16", {2048});
+    for (uint32_t i = 0; i < 30; ++i) {
+      const std::string p = "vision_tower.transformer.layers." + std::to_string(i) + ".";
+      addTensor(p + "attention_norm.weight", "BF16", {2048});
+      addTensor(p + "ffn_norm.weight", "BF16", {2048});
+      addTensor(p + "attention.q_proj.weight", "BF16", {2048, 2048});
+      addTensor(p + "attention.k_proj.weight", "BF16", {2048, 2048});
+      addTensor(p + "attention.v_proj.weight", "BF16", {2048, 2048});
+      addTensor(p + "attention.o_proj.weight", "BF16", {2048, 2048});
+      addTensor(p + "feed_forward.gate_proj.weight", "BF16", {6144, 2048});
+      addTensor(p + "feed_forward.up_proj.weight", "BF16", {6144, 2048});
+      addTensor(p + "feed_forward.down_proj.weight", "BF16", {2048, 6144});
+    }
+    addTensor("multi_modal_projector.norm.weight", "BF16", {2048});
+    addTensor("multi_modal_projector.patch_merger.merging_layer.weight", "BF16", {2048, 8192});
+    addTensor("multi_modal_projector.linear_1.weight", "BF16", {3072, 2048});
+    addTensor("multi_modal_projector.linear_2.weight", "BF16", {3072, 3072});
+  }
+  header += "}";
+
+  {
+    std::ofstream cfg(dir / "config.json");
+    cfg << "{\"architectures\":[\"MistralLarge5ForConditionalGeneration\"],"
+           "\"model_type\":\"mistral_large5\",\"eos_token_id\":2,"
+           "\"text_config\":{\"model_type\":\"mistral_large5\",\"vocab_size\":262144,\"hidden_size\":3072,"
+           "\"num_hidden_layers\":40,\"num_attention_heads\":16,\"num_key_value_heads\":1,\"head_dim\":256,"
+           "\"v_head_dim\":256,\"intermediate_size\":12288,\"rms_norm_eps\":1e-5,"
+           "\"max_position_embeddings\":1048576,\"tie_word_embeddings\":false,"
+           "\"hybrid_layer_pattern\":\"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-\","
+           "\"activation_tanh_clamp_scale\":16.0,\"num_residual_streams\":3,\"linear_num_key_heads\":24,"
+           "\"linear_num_value_heads\":24,\"linear_key_head_dim\":128,\"linear_value_head_dim\":64,"
+           "\"linear_conv_kernel_dim\":4,\"linear_num_householder\":3,\"n_routed_experts\":512,"
+           "\"num_experts_per_tok\":10,\"moe_intermediate_size\":4096,\"moe_latent_size\":768,"
+           "\"n_shared_experts\":1,\"routed_scaling_factor\":3.16,\"index_topk\":2048,\"index_n_heads\":4,"
+           "\"index_head_dim\":128,\"indexer_norm_eps\":1e-6,\"num_nextn_predict_layers\":1},"
+           "\"vision_config\":{\"model_type\":\"pixtral\",\"hidden_size\":2048,\"intermediate_size\":6144,"
+           "\"num_hidden_layers\":30,\"num_attention_heads\":16,\"head_dim\":128,\"image_size\":1540,\"patch_size\":14},"
+           "\"omlx_oqh\":{\"version\":2,\"tensors\":{"
+        << oqhEntries << "}}}\n";
+  }
+  {
+    // Write sparse safetensors file: 8-byte header len + header JSON + sparse seek to largest tensor end.
+    const uint64_t hLen = header.size();
+    std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+    sf.write(reinterpret_cast<const char *>(&hLen), 8);
+    sf.write(header.data(), static_cast<std::streamsize>(hLen));
+    sf.seekp(static_cast<std::streamoff>(8 + hLen + cursor - 1));
+    sf.put(0);
+  }
+
+  require(splash::model::NemoChonk::isResidentRoot(dir), "isResidentRoot rejected oMLX mistral_large5");
+  splash::model::NemoChonk::inspectOmlx(dir, false);
+  splash::model::NemoChonk::inspectOmlx(dir, true);
+  const auto bytesOpt = splash::model::NemoChonk::omlxWeightBytes(dir, false);
+  require(bytesOpt.has_value(), "omlxWeightBytes returned nullopt");
+  const uint64_t bytes = *bytesOpt;
+  require(bytes > (35ULL << 30) && bytes < (48ULL << 30), "unexpected oQ3h resident weight byte estimate");
+  std::cout << "synthetic oMLX oQ3h inspection passed (" << (bytes >> 20) << " MiB resident)\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2053,6 +2596,9 @@ int main(int argc, char **argv) {
     q8Prefill(backend);
     multiRequestKernels(backend);
     attentionSplitBoundaryParity(backend);
+    trellisTrunkAndStrided(backend);
+    trellisRoutedExperts(backend);
+    omlxSyntheticInspection();
     if (argc == 5) {
       verifyExternalDFlash(backend, argv[2], argv[4]);
     } else if (argc >= 3) {

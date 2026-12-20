@@ -22,11 +22,19 @@ struct TextMatrix final {
   metal::MetalBuffer values;
   uint32_t outputs, inputs;
   // Optional symmetric block-32 Q8_0 scales [outputs, inputs/32]; when
-  // set, `values` stores int8 codes [outputs, inputs] instead of BF16 weights.
-  // Scales are BF16 by default, or native GGML FP16 when `fp16Scales` is set.
+  // set (and trellisCode == 0), `values` stores int8 codes [outputs, inputs]
+  // instead of BF16 weights. Scales are BF16 by default, or native GGML FP16
+  // when `fp16Scales` is set.
   metal::MetalBuffer scales{};
   bool fp16Scales = false;
-  [[nodiscard]] bool isQ8() const noexcept { return static_cast<bool>(scales); }
+  // Optional oQh v2 Trellis projection: `values` holds unpacked tq_words,
+  // `signs` holds [input_signs (inputs/8), output_signs (outputs/8)],
+  // `scales` holds float32 row scales (outputs * 4).
+  metal::MetalBuffer signs{};
+  uint32_t trellisCode = 0;
+  uint32_t trellisRotIn = 0;
+  [[nodiscard]] bool isQ8() const noexcept { return !trellisCode && static_cast<bool>(scales); }
+  [[nodiscard]] bool isTrellis() const noexcept { return trellisCode != 0; }
 };
 
 struct DraftHeadMatrix final {
@@ -44,6 +52,15 @@ struct WideWriter final {
 
 struct ExpertMatrix final {
   metal::MetalBuffer codes, scales;
+};
+
+struct TrellisExpertMatrix final {
+  metal::MetalBuffer tiles;  // [E, N/16, K/16, W] unpacked in TRELLIS_TILE_STRIDE order
+  metal::MetalBuffer signs;  // [E, (K + N) / 8]
+  metal::MetalBuffer scales; // [E, N] float32
+  uint32_t code = 0;         // TrellisCode (16..48)
+  uint32_t rotIn = 0;        // 256 for expand, 4096 for contract
+  [[nodiscard]] bool active() const noexcept { return code != 0; }
 };
 
 // Streamed MXFP4 routed expert store interface (implemented by
@@ -65,6 +82,8 @@ struct LatentWeights final {
   TextMatrix gateDown{};
   const LatentExpertStream *stream = nullptr;
   uint32_t streamLayer = 0;
+  TrellisExpertMatrix expandTrellis{};
+  TrellisExpertMatrix contractTrellis{};
 };
 
 struct SparseWeights final {
@@ -116,6 +135,8 @@ public:
   void project(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &input,
                const metal::MetalBuffer &out, uint32_t rows, bool floatOutput = false,
                TextEpilogue epilogue = TextEpilogue::None) const;
+  void projectStrided(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &input,
+                      const metal::MetalBuffer &out, uint32_t rows, uint32_t outStride, uint32_t outOffset) const;
   void projectSplitF32Bf16(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &input,
                            const metal::MetalBuffer &outF32, const metal::MetalBuffer &outBf16, uint32_t out0,
                            uint32_t out1, uint32_t rows) const;
@@ -186,6 +207,12 @@ private:
       expertHidden_, expertOut_, routedOut_, unpacked_;
   metal::MetalBuffer queries_, keys_, values_, indexQ_, indexK_, indexHeads_, scores_, positions_;
   metal::MetalBuffer selectScratch_, mqaPartials_, mqaMeta_;
+  mutable metal::MetalBuffer trellisRotated_, trellisContractSums_;
+  void ensureTrellisRotated(uint64_t bytes) const;
+  void ensureTrellisContractSums(uint64_t bytes) const;
+  void projectTrellis(metal::CommandGraph &graph, const TextMatrix &m, const metal::MetalBuffer &x,
+                      const metal::MetalBuffer &out, uint32_t rows, uint32_t outStride, uint32_t outOffset,
+                      bool floatOutput, TextEpilogue epilogue) const;
 };
 
 } // namespace splash::ops

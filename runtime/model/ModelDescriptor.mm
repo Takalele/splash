@@ -1803,6 +1803,13 @@ bool isNemochonkConfig(NSDictionary *config) {
   return [text isKindOfClass:NSDictionary.class] && [text[@"model_type"] isEqual:@"nemochonk"];
 }
 
+bool isOmlxNemochonkConfig(NSDictionary *config) {
+  if (![config isKindOfClass:NSDictionary.class]) return false;
+  if ([config[@"model_type"] isEqual:@"mistral_large5"]) return true;
+  id text = config[@"text_config"];
+  return [text isKindOfClass:NSDictionary.class] && [text[@"model_type"] isEqual:@"mistral_large5"];
+}
+
 void validateNemochonkVisionConfig(NSDictionary *config) {
   id v = config[@"vision_config"];
   if (![v isKindOfClass:NSDictionary.class]) throw std::invalid_argument("missing Pixtral vision_config");
@@ -1879,6 +1886,14 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
       if (draft) NemoChonk::inspectDraft(*draft);
       return NemoChonk::family;
     }
+    if (targetFormat == "mlx-affine" && isOmlxNemochonkConfig(target)) {
+      if (visionFormat != "none" && visionFormat != "safetensors")
+        throw std::invalid_argument("unsupported vision format for oMLX NemoChonk");
+      if (!targetHeaders) throw std::invalid_argument("an oMLX NemoChonk target is checked with its headers");
+      NemoChonk::inspectOmlx(*targetHeaders, visionFormat == "safetensors");
+      if (draft) NemoChonk::inspectDraft(*draft);
+      return NemoChonk::family;
+    }
     NSDictionary *checkpoint = draft ? readObject(*draft, "draft config") : nil;
     // Unnamed: the record names an installation, which this precedes.
     const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint);
@@ -1923,6 +1938,11 @@ void checkVisionSource(std::string_view targetFormat, std::string_view visionFor
       if (visionFormat != "gguf") throw std::invalid_argument("a vision check needs a GGUF vision source");
       validateNemochonkVisionConfig(parsed);
       NemoChonk::inspectVisionGguf(root / "vision", contents);
+      return;
+    }
+    if (targetFormat == "mlx-affine" && isOmlxNemochonkConfig(parsed)) {
+      if (visionFormat != "safetensors") throw std::invalid_argument("a vision check needs a safetensors vision source");
+      NemoChonk::inspectOmlx(root / "target", true);
       return;
     }
     const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, parsed, nil);

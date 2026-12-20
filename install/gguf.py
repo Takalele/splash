@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import json
 import math
 import struct
 from collections.abc import Callable
@@ -382,6 +383,92 @@ def tekken_files(metadata):
         },
     }
     return {"tokenizer/tekken.json": models.json_bytes(tekken)}
+
+
+def tekken_from_hf_tokenizer(tokenizer_json_bytes):
+    """Reconstruct Tekken v15's tekken.json from a Hugging Face fast tokenizer.json
+    (as exported by oMLX mistral_large5 checkpoints) so mistral-common encodes
+    prompts, tool calls, reasoning effort and grammars identically to native
+    Mistral checkpoints."""
+    try:
+        parsed = json.loads(tokenizer_json_bytes)
+    except ValueError as error:
+        raise ModelError(f"invalid tokenizer.json: {error}") from None
+    model = parsed.get("model") if isinstance(parsed, dict) else None
+    raw_vocab = model.get("vocab") if isinstance(model, dict) else None
+    if not isinstance(raw_vocab, dict) or not raw_vocab:
+        raise ModelError("tokenizer.json is missing model.vocab")
+    by_id = {}
+    for token_str, idx in raw_vocab.items():
+        if not isinstance(token_str, str) or type(idx) is not int or idx < 0:
+            raise ModelError("invalid model.vocab entry in tokenizer.json")
+        by_id[idx] = token_str
+    for added in parsed.get("added_tokens") or ():
+        if isinstance(added, dict) and type(added.get("id")) is int and isinstance(added.get("content"), str):
+            by_id.setdefault(added["id"], added["content"])
+    total = len(by_id)
+    if total <= TEKKEN_SPECIAL_TOKENS or any(i not in by_id for i in range(total)):
+        raise ModelError("tokenizer.json vocabulary is not a dense Tekken table")
+    tokens = [by_id[i] for i in range(total)]
+    for index, expected in TEKKEN_REQUIRED_CONTROLS.items():
+        if tokens[index] != expected:
+            raise ModelError(f"unexpected Tekken control token at {index}: {tokens[index]!r}")
+    special = [
+        {
+            "rank": index,
+            "token_str": tokens[index],
+            "is_control": tokens[index] not in ("[THINK]", "[/THINK]"),
+        }
+        for index in range(TEKKEN_SPECIAL_TOKENS)
+    ]
+    vocab = []
+    decode_byte = _GPT2_UNICODE_TO_BYTE
+    try:
+        for rank, token in enumerate(tokens[TEKKEN_SPECIAL_TOKENS:]):
+            raw = bytes(decode_byte[ch] for ch in token)
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                text = None
+            vocab.append(
+                {
+                    "rank": rank,
+                    "token_bytes": base64.b64encode(raw).decode("ascii"),
+                    "token_str": text,
+                }
+            )
+    except KeyError as error:
+        raise ModelError("tokenizer.json Tekken token is not valid GPT-2 byte-level BPE") from error
+    tekken = {
+        "config": {
+            "pattern": TEKKEN_NUM3_PATTERN,
+            "num_vocab_tokens": len(tokens),
+            "default_vocab_size": len(tokens),
+            "default_num_special_tokens": TEKKEN_SPECIAL_TOKENS,
+            "version": "v15",
+        },
+        "vocab": vocab,
+        "special_tokens": special,
+        "image": {
+            "image_patch_size": 14,
+            "max_image_size": 1540,
+            "spatial_merge_size": 2,
+        },
+        "model_settings_builder": {
+            "reasoning_effort": {
+                "type": "enum",
+                "accepts_none": True,
+                "default": "high",
+                "values": ["low", "high", "max"],
+            },
+            "json_schema": {
+                "type": "json_schema",
+                "accepts_none": False,
+                "default": None,
+            },
+        },
+    }
+    return models.json_bytes(tekken)
 
 
 def tokenizer_files(metadata):

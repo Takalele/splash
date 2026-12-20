@@ -688,6 +688,8 @@ def inspect_target(repo, variant, language_only, scratch):
             return _gguf_target(repo, variant, text_only, into)
         if is_mistral(repo):
             return mistral_target(repo, into, text_only)
+        if is_omlx_mistral_large5(repo):
+            return omlx_mistral_large5_target(repo, into, text_only)
         return mlx_target(repo, text_only, into)
 
     try:
@@ -752,7 +754,14 @@ def prepared_tower(target, paths, scratch, text):
     where it refuses, for a family that serves text instead
     (ModelFamily.text_fallback), text(), its text target, the refusal its
     vision_note; another family's refusal stands."""
-    if target.vision_format == "none" or target.format == "mistral":
+    if (
+        target.vision_format == "none"
+        or target.format == "mistral"
+        or (
+            target.format == "mlx-affine"
+            and target.family.name == "NemoChonk-Nano-95B-A7B"
+        )
+    ):
         return target
     try:
         check_vision(target, paths, scratch)
@@ -899,6 +908,67 @@ def gguf_target(repo, names, scratch, *, projector=None):
 
 def is_mistral(repo):
     return {"params.json", "tekken.json"} <= repo.files
+
+
+def is_omlx_mistral_large5(repo):
+    if "config.json" not in repo.files:
+        return False
+    try:
+        cfg = json.loads(repo.file("config.json").read_bytes())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    if cfg.get("model_type") == "mistral_large5":
+        return True
+    text = cfg.get("text_config")
+    return isinstance(text, dict) and text.get("model_type") == "mistral_large5"
+
+
+def omlx_mistral_large5_target(repo, scratch, text_only):
+    """Check an oMLX mistral_large5 (oQh v2 Trellis / MLX) checkpoint's shard headers."""
+    shards = sorted(
+        n for n in repo.files if "/" not in n and n.endswith(".safetensors")
+    )
+    if not shards:
+        raise models.ModelError("an oMLX mistral_large5 checkpoint needs safetensors shards")
+    if "tekken.json" not in repo.files and "tokenizer.json" not in repo.files:
+        raise models.ModelError(
+            "an oMLX mistral_large5 checkpoint needs tekken.json or tokenizer.json"
+        )
+    headers = safetensors_headers(repo, shards, scratch)
+    config_bytes = repo.file("config.json").read_bytes()
+    config = headers / "config.json"
+    config.write_bytes(config_bytes)
+    has_vision = False
+    if not text_only:
+        cfg = json.loads(config_bytes)
+        if isinstance(cfg.get("vision_config"), dict):
+            has_vision = any(
+                any(k.startswith("vision_tower.") for k in _safetensors_header_keys(headers / s))
+                for s in shards
+            )
+    vision = "safetensors" if has_vision else "none"
+    family = check_model("mlx-affine", vision, config, headers=headers)
+    files = {
+        "config.json": "config.json",
+        "target/config.json": "config.json",
+    }
+    if "tekken.json" in repo.files:
+        files["tokenizer/tekken.json"] = "tekken.json"
+    else:
+        files["tokenizer/tokenizer.json"] = "tokenizer.json"
+    files.update({f"target/{name}": name for name in shards})
+    if has_vision:
+        files["vision/config.json"] = "config.json"
+    return Target("mlx-affine", vision, config, headers, family, files)
+
+
+def _safetensors_header_keys(path: Path):
+    with path.open("rb") as f:
+        length = int.from_bytes(f.read(8), "little")
+        header = json.loads(f.read(length))
+    return tuple(k for k in header if k != "__metadata__")
 
 
 def mistral_target(repo, scratch, text_only):
@@ -1950,6 +2020,17 @@ def publish(
         if record["target_format"] == "gguf":
             record["metadata"], derived = assembly.derived_metadata(
                 models_root, files, records
+            )
+            files = files | derived
+            records |= _file_records(previous, derived.values())
+        elif (
+            record["family"] == "NemoChonk-Nano-95B-A7B"
+            and "tokenizer/tekken.json" not in files
+            and "tokenizer/tokenizer.json" in files
+        ):
+            tok_path = files["tokenizer/tokenizer.json"]
+            record["metadata"], derived = assembly.derived_tekken(
+                models_root, tok_path, records[tok_path]
             )
             files = files | derived
             records |= _file_records(previous, derived.values())

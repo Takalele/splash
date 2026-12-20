@@ -240,13 +240,14 @@ def _well_formed(record):
     mistral = record.get("target_format") == "mistral"
     family = families.named(record.get("family"))
     embedded_predictor = mistral or (
-        gguf_target and family is not None and family.draft_repo is None
+        family is not None and family.draft_repo is None
     )
     sources = record.get("sources")
     files = record.get("files")
+    has_metadata = "metadata" in record
     return (
         set(record) - OPTIONAL_RECORD_KEYS
-        == RECORD_KEYS | ({"metadata"} if gguf_target else set())
+        == RECORD_KEYS | ({"metadata"} if (gguf_target or has_metadata) else set())
         and isinstance(record.get("vision_unavailable", ""), str)
         and isinstance(record.get("quantizable_weights"), bool | None)
         and isinstance(record.get("reasoning"), dict | None)
@@ -259,7 +260,7 @@ def _well_formed(record):
         and isinstance(record["family"], str)
         and record["target_format"] in TARGET_FORMATS
         and record["vision_format"] in VISION_FORMATS
-        and (not gguf_target or models.is_hex_digest(record["metadata"], 64))
+        and (not (gguf_target or has_metadata) or models.is_hex_digest(record["metadata"], 64))
         and isinstance(sources, dict)
         and (
             set(sources) in ({"target"}, {"target", "draft"})
@@ -464,10 +465,32 @@ def derived_metadata(models_root: Path, files, records):
     return key, derived
 
 
+def derived_tekken(models_root: Path, tokenizer_path: Path, source_record):
+    """Derive tokenizer/tekken.json from a Hugging Face tokenizer.json (for oMLX
+    mistral_large5 checkpoints) and cache it under models/.metadata/<key>."""
+    key = _metadata_key([source_record])
+
+    def write(stage):
+        data = gguf.tekken_from_hf_tokenizer(tokenizer_path.read_bytes())
+        if file_record(tokenizer_path, source_record) != source_record:
+            raise models.ModelError("tokenizer.json changed while deriving tekken.json")
+        _write_durably(stage / "tokenizer/tekken.json", data)
+        hashes = {"tokenizer/tekken.json": hashlib.sha256(data).hexdigest()}
+        _write_durably(stage / "files.json", models.json_bytes(hashes))
+
+    entry = models_root / ".metadata" / key
+    _reuse_or_write(entry, write, _check_metadata)
+    return key, {"tokenizer/tekken.json": entry / "tokenizer/tekken.json"}
+
+
 def _check_metadata(entry):
     """Raise unless a metadata entry holds its files as its files.json lists them."""
     hashes = models.read_json(entry / "files.json")
-    if set(hashes) not in (set(gguf.DERIVED_FILES), set(gguf.TEKKEN_DERIVED_FILES)):
+    if set(hashes) not in (
+        set(gguf.DERIVED_FILES),
+        set(gguf.TEKKEN_DERIVED_FILES),
+        {"tokenizer/tekken.json"},
+    ):
         raise models.ModelError("invalid prepared GGUF metadata record")
     for name in hashes:
         if models.sha256(entry / name) != hashes[name]:

@@ -2,11 +2,14 @@
 
 #include "metal/abi/DenseLinear.h"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/Trellis.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelCalibration.hpp"
+#include "ops/Linear.hpp"
 #include "ops/SparseSelect.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 
 namespace splash::ops {
@@ -115,6 +118,81 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   mqaMeta_ = bytes(mqaSlots * SPARSE_QUERY_HEADS * 8);
 }
 
+void HybridText::ensureTrellisRotated(uint64_t bytes) const {
+  if (trellisRotated_ && trellisRotated_.sizeBytes() >= bytes) return;
+  trellisRotated_ = backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, "hybrid trellis rotated");
+  std::memset(trellisRotated_.contents(), 0, bytes);
+}
+
+void HybridText::ensureTrellisContractSums(uint64_t bytes) const {
+  if (trellisContractSums_ && trellisContractSums_.sizeBytes() >= bytes) return;
+  trellisContractSums_ = backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, "hybrid trellis sums");
+}
+
+void HybridText::projectTrellis(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,
+                                uint32_t rows, uint32_t outStride, uint32_t outOffset, bool floatOutput,
+                                TextEpilogue epilogue) const {
+  const uint32_t k = m.inputs, n = m.outputs, code = m.trellisCode, block = m.trellisRotIn;
+  if (!trellis_words(code) || !trellis_rotation_block(block) || k % block || k % 64u ||
+      n % TRELLIS_OUTPUT_BLOCK || outOffset % TRELLIS_OUTPUT_BLOCK || outOffset + n > outStride)
+    throw std::invalid_argument("invalid hybrid trellis projection");
+  requireBytes(m.values, uint64_t{n / 16u} * (k / 16u) * trellis_words(code) * sizeof(uint32_t), "trellis words");
+  requireBytes(m.signs, (uint64_t{k} + n) / 8u, "trellis signs");
+  requireBytes(m.scales, uint64_t{n} * sizeof(float), "trellis scales");
+  const bool prefill = rows > kMaximumDecodeTileRows;
+  const bool staged = backend_.capabilities().gpuClass() == GpuClass::Apple9;
+  const uint32_t storage = trellisStorageRows(rows, prefill);
+  const uint32_t elemBytes = floatOutput ? 4u : 2u;
+  const uint64_t rotBytes = trellisRotatedBytes(storage, k, block, elemBytes);
+  ensureTrellisRotated(rotBytes);
+  const uint32_t sumsOff = static_cast<uint32_t>(trellisSumsOffset(storage, k, elemBytes));
+  const uint32_t lowOff = static_cast<uint32_t>(trellisLowOffset(storage, k, elemBytes));
+  graph.add(std::string("gguf_rotate_bits_") + (floatOutput ? "f32_" : "") + "b" + std::to_string(block),
+            {x, m.signs, trellisRotated_}, TrellisRotationParams{k, sumsOff, lowOff}, {k / block, rows, 1},
+            {trellis_rotation_threads(block), 1, 1});
+  const bool residual = epilogue == TextEpilogue::Add;
+  const std::string ep = residual ? "r" : (floatOutput ? "a_f32" : "a");
+  const std::string kernel = prefill ? "gguf_prefill_trellis_" + ep
+                                     : std::string("gguf_matrix_trellis_") + (staged ? "s" : "") + ep + "_m" +
+                                           std::to_string(trellisKernelRows(rows, staged));
+  GgufTrellisParams params{rows, k, outStride, {n, 0u, 0u}, {code, 0u, 0u}, {outOffset, 0u, 0u}, 1u, block, sumsOff,
+                           lowOff};
+  metal::BufferList bindings{trellisRotated_, m.values, m.signs, m.scales, m.values, m.signs, m.scales,
+                             m.values,        m.signs,  m.scales, out,     residual ? out : trellisRotated_};
+  if (prefill) {
+    graph.add(kernel, std::move(bindings), params,
+              {(rows + TRELLIS_PREFILL_ROWS - 1u) / TRELLIS_PREFILL_ROWS, n / TRELLIS_OUTPUT_BLOCK, 1},
+              {TRELLIS_PREFILL_THREADS, 1, 1});
+  } else {
+    bindings.insert(bindings.end(), {trellisRotated_, trellisRotated_});
+    graph.add(kernel, std::move(bindings), params, {n / TRELLIS_OUTPUT_BLOCK, 1u, 1},
+              {trellis_tile_threads(staged), 1, 1});
+  }
+  graph.specialize({{GGUF_CONSTANT_FORMAT0, code}, {GGUF_CONSTANT_FORMAT1, code}, {GGUF_CONSTANT_FORMAT2, code}});
+  if (epilogue == TextEpilogue::Relu2) {
+    if (outOffset != 0 || outStride != n || n % 256u)
+      throw std::invalid_argument("trellis relu2 requires contiguous outputs % 256 == 0");
+    graph.add("clamped_squared_relu", {out}, {uint64_t{rows} * n / 256u, 1, 1});
+  }
+}
+
+void HybridText::projectStrided(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,
+                                uint32_t rows, uint32_t outStride, uint32_t outOffset) const {
+  if (!rows || rows > capacity_ || !m.outputs || !m.inputs || m.inputs % 8u || outOffset + m.outputs > outStride)
+    throw std::invalid_argument("invalid strided hybrid projection");
+  requireBytes(x, uint64_t{rows} * m.inputs * 2u, "strided text input");
+  requireBytes(out, uint64_t{rows} * outStride * 2u, "strided text output");
+  if (m.isTrellis()) {
+    projectTrellis(graph, m, x, out, rows, outStride, outOffset, false, TextEpilogue::None);
+    return;
+  }
+  if (m.isQ8()) throw std::invalid_argument("strided projection expects BF16 or Trellis weights");
+  requireBytes(m.values, uint64_t{m.inputs} * m.outputs * 2u, "strided BF16 matrix");
+  graph.add("text_project_bf16_strided", {x, m.values, out},
+            TextStridedProjectionParams{m.inputs, m.outputs, rows, outStride, outOffset},
+            {(m.outputs + 3u) / 4u, rows, 1}, {128, 1, 1});
+}
+
 void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,
                          uint32_t rows, bool floatOutput, TextEpilogue epilogue) const {
   if (!rows || rows > capacity_ || !m.outputs || !m.inputs || m.inputs % 4 || m.inputs > 12288 || m.outputs > 262144)
@@ -123,6 +201,10 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
     throw std::invalid_argument("fused text epilogue requires bf16 rows <= 8");
   requireBytes(x, uint64_t{rows} * m.inputs * 2, "text input");
   requireBytes(out, uint64_t{rows} * m.outputs * (floatOutput ? 4 : 2), "text output");
+  if (m.isTrellis()) {
+    projectTrellis(graph, m, x, out, rows, m.outputs, 0u, floatOutput, epilogue);
+    return;
+  }
   if (m.isQ8()) {
     if (m.inputs % 32 != 0) throw std::invalid_argument("Q8 text matrix requires inputs % 32 == 0");
     requireBytes(m.values, uint64_t{m.inputs} * m.outputs, "Q8 text codes");
@@ -417,7 +499,17 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
     uint32_t expandGridX;
     uint32_t contractGridX;
   };
-  if (rows >= 128) {
+  const bool anyTrellis = w.expandTrellis.active() || w.contractTrellis.active();
+  if (anyTrellis) {
+    if (rows >= 2) {
+      const uint32_t expGridX = w.expandTrellis.active() ? (LATENT_HIDDEN / TRELLIS_OUTPUT_BLOCK)
+                                                         : (LATENT_HIDDEN / LATENT_EXPAND_TILE);
+      const uint32_t conGridX = w.contractTrellis.active() ? (LATENT_WIDTH / TRELLIS_OUTPUT_BLOCK)
+                                                           : (LATENT_WIDTH / LATENT_CONTRACT_TILE);
+      graph.add("latent_group", {routes_, grouped_, tileDescs_},
+                GroupParams{count, 32u, expGridX, conGridX}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+    }
+  } else if (rows >= 128) {
     graph.add("latent_group", {routes_, grouped_, tileDescs_},
               GroupParams{count, 64u, LATENT_HIDDEN / LATENT_EXPAND_TILE, LATENT_WIDTH / LATENT_CONTRACT_TILE},
               {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
@@ -429,6 +521,102 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
 
 void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
   const uint32_t count = rows * LATENT_ROUTES;
+  const bool anyTrellis = w.expandTrellis.active() || w.contractTrellis.active();
+  if (anyTrellis) {
+    const bool staged = backend_.capabilities().gpuClass() == GpuClass::Apple9;
+    const uint32_t trellisThreads = staged ? 256u : 128u;
+    const uint32_t maxTiles = count / 32u + LATENT_EXPERTS;
+    // Expand pass: Trellis or MXFP4 (supports mixed oQ3.5 too).
+    if (w.expandTrellis.active()) {
+      const auto &et = w.expandTrellis;
+      const uint32_t rotRows = (staged && rows >= 2) ? count : rows;
+      const MetalBuffer &rotSrc = (staged && rows >= 2) ? groupedLatent_ : latent_;
+      if (staged && rows >= 2)
+        graph.add("latent_gather_x", {latent_, grouped_, groupedLatent_}, {count, 1, 1}, {128, 1, 1});
+      const uint64_t rotBytes = trellisRotatedBytes(rotRows, LATENT_WIDTH, et.rotIn, 2u);
+      ensureTrellisRotated(rotBytes);
+      const uint32_t sumsOff = static_cast<uint32_t>(trellisSumsOffset(rotRows, LATENT_WIDTH, 2u));
+      graph.add("gguf_rotate_bits_b" + std::to_string(et.rotIn), {rotSrc, et.signs, trellisRotated_},
+                TrellisRotationParams{LATENT_WIDTH, sumsOff, 0u}, {LATENT_WIDTH / et.rotIn, rotRows, 1},
+                {trellis_rotation_threads(et.rotIn), 1, 1});
+      const LatentTrellisParams ep{et.code, rows, sumsOff, et.rotIn};
+      const char *kName = staged ? "latent_trellis_expand_s32" : "latent_trellis_expand_w32";
+      ensureTrellisContractSums(sizeof(float));
+      if (rows == 1) {
+        graph.add(kName,
+                  {trellisRotated_, et.tiles, et.signs, et.scales, routes_, grouped_, tileDescs_, trellisContractSums_,
+                   expertHidden_},
+                  ep, {LATENT_HIDDEN / TRELLIS_OUTPUT_BLOCK, LATENT_ROUTES, 1}, {trellisThreads, 1, 1});
+      } else {
+        graph.add(kName,
+                  {trellisRotated_, et.tiles, et.signs, et.scales, routes_, grouped_, tileDescs_, trellisContractSums_,
+                   expertHidden_},
+                  ep, {LATENT_HIDDEN / TRELLIS_OUTPUT_BLOCK, maxTiles, 1}, metal::IndirectGrid{tileDescs_, 0},
+                  {trellisThreads, 1, 1});
+      }
+      graph.specialize({{GGUF_CONSTANT_FORMAT0, et.code}, {GGUF_CONSTANT_FORMAT1, et.code},
+                        {GGUF_CONSTANT_FORMAT2, et.code}});
+    } else {
+      constexpr uint64_t elements = uint64_t{LATENT_EXPERTS} * LATENT_HIDDEN * LATENT_WIDTH;
+      requireBytes(w.expand.codes, elements / 2, "expert expand weights");
+      requireBytes(w.expand.scales, elements / 32, "expert expand scales");
+      if (rows >= 2) {
+        graph.add("latent_gather_x", {latent_, grouped_, groupedLatent_}, {count, 1, 1}, {128, 1, 1});
+        graph.add("latent_expand_batch",
+                  {groupedLatent_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_},
+                  {LATENT_HIDDEN / LATENT_EXPAND_TILE, maxTiles, 1}, metal::IndirectGrid{tileDescs_, 0},
+                  {LATENT_EXPAND_TILE, 1, 1});
+      } else {
+        graph.add("latent_expand", {latent_, w.expand.codes, w.expand.scales, routes_, expertHidden_},
+                  {LATENT_HIDDEN / 16, count, 1});
+      }
+    }
+    // Contract pass: Trellis or MXFP4.
+    if (w.contractTrellis.active()) {
+      const auto &ct = w.contractTrellis;
+      ensureTrellisContractSums(uint64_t{count} * sizeof(float));
+      graph.add("latent_trellis_rotate_contract",
+                {expertHidden_, ct.signs, routes_, grouped_, trellisContractSums_}, rows, {1, count, 1},
+                {trellis_rotation_threads(LATENT_HIDDEN), 1, 1});
+      const LatentTrellisParams cp{ct.code, rows, 0u, ct.rotIn};
+      const char *kName = staged ? "latent_trellis_contract_s32" : "latent_trellis_contract_w32";
+      if (rows == 1) {
+        graph.add(kName,
+                  {expertHidden_, ct.tiles, ct.signs, ct.scales, routes_, grouped_, tileDescs_, trellisContractSums_,
+                   expertOut_},
+                  cp, {LATENT_WIDTH / TRELLIS_OUTPUT_BLOCK, LATENT_ROUTES, 1}, {trellisThreads, 1, 1});
+      } else {
+        graph.add(kName,
+                  {expertHidden_, ct.tiles, ct.signs, ct.scales, routes_, grouped_, tileDescs_, trellisContractSums_,
+                   expertOut_},
+                  cp, {LATENT_WIDTH / TRELLIS_OUTPUT_BLOCK, maxTiles, 1}, metal::IndirectGrid{tileDescs_, 16},
+                  {trellisThreads, 1, 1});
+      }
+      graph.specialize({{GGUF_CONSTANT_FORMAT0, ct.code}, {GGUF_CONSTANT_FORMAT1, ct.code},
+                        {GGUF_CONSTANT_FORMAT2, ct.code}});
+    } else {
+      constexpr uint64_t elements = uint64_t{LATENT_EXPERTS} * LATENT_HIDDEN * LATENT_WIDTH;
+      requireBytes(w.contract.codes, elements / 2, "expert contract weights");
+      requireBytes(w.contract.scales, elements / 32, "expert contract scales");
+      if (rows >= 2) {
+        graph.add("latent_contract_batch",
+                  {expertHidden_, w.contract.codes, w.contract.scales, grouped_, tileDescs_, expertOut_},
+                  {LATENT_WIDTH / LATENT_CONTRACT_TILE, maxTiles, 1}, metal::IndirectGrid{tileDescs_, 16},
+                  {LATENT_CONTRACT_TILE, 1, 1});
+      } else {
+        graph.add("latent_contract", {expertHidden_, w.contract.codes, w.contract.scales, routes_, expertOut_},
+                  {LATENT_WIDTH / 16, count, 1});
+      }
+    }
+    graph.add("latent_combine", {expertOut_, scales_, w.norm, latent_}, {rows, 1, 1});
+    if (rows <= 8 && w.up.inputs % 8 == 0) {
+      project(graph, w.up, latent_, update, rows, false, TextEpilogue::Add);
+    } else {
+      project(graph, w.up, latent_, routedOut_, rows);
+      graph.add("shared_routed_sum", {update, routedOut_}, {rows * WIDE_WIDTH / 256, 1, 1});
+    }
+    return;
+  }
   // Only gather once the mixer and shared FFN have released packed scratch.
   if (rows >= 128)
     graph.add("latent_gather_x", {latent_, grouped_, groupedLatent_}, {count, 1, 1}, {128, 1, 1});

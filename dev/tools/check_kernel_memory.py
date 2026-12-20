@@ -191,6 +191,11 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "each thread adds to its own elements",
     ),
     ("clamped_squared_relu", "x", "each thread rewrites its own element"),
+    (
+        "latent_trellis_rotate_contract",
+        "hidden",
+        "each threadgroup rotates its own routed hidden row in place",
+    ),
     ("shared_routed_sum", "shared", "each thread adds to its own element"),
     (
         "wide_write wide_write_read_norm wide_write_read_norm_pair",

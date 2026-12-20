@@ -123,3 +123,18 @@ struct TextPackCacheParams {
   uint32_t width;
   uint32_t lanes;
 };
+
+struct TextStridedProjectionParams {
+  uint32_t inputs;
+  uint32_t outputs;
+  uint32_t rows;
+  uint32_t out_stride;
+  uint32_t out_offset;
+};
+
+struct LatentTrellisParams {
+  uint32_t code;
+  uint32_t rows;
+  uint32_t sums_offset;
+  uint32_t block;
+};

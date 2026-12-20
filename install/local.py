@@ -312,6 +312,8 @@ def _inspect(target, mmproj, language_only, scratch):
                 )
             if upstream.is_mistral(repo):
                 return repo, upstream.mistral_target(repo, scratch, language_only)
+            if upstream.is_omlx_mistral_large5(repo):
+                return repo, upstream.omlx_mistral_large5_target(repo, scratch, language_only)
             try:
                 inspected = upstream.with_text_fallback(
                     lambda text_only: upstream.mlx_target(repo, text_only, scratch),
