@@ -38,44 +38,48 @@ constant constexpr ushort kMatrixRuns = GGUF_COLUMN_COLUMNS / MatmulLaneQuads::S
 // ahead took 10-39% more time; the four lanes of a column set sharing its coefficients by simd_shuffle (each decoding
 // one column's) 3% more over six formats, Q4_K 9-14%; simdgroups on contiguous K rather than interleaved 2.5% more;
 // four plane addresses a lane rather than one 8% more.
+template <class F>
+inline QuantCoef matrix_load_coef(device uchar *m, ushort j) {
+  return F::coef(F::loadMeta(m), j);
+}
+template <>
+inline QuantCoef matrix_load_coef<FmtQ6K>(device uchar *m, ushort j) {
+  const float d = float(*reinterpret_cast<device const half *>(m + 16));
+  const uint pair = *reinterpret_cast<device const ushort *>(m + 2 * j);
+  return {float2(d * float(as_type<char>(uchar(pair & 0xFFu))), d * float(as_type<char>(uchar(pair >> 8))))};
+}
+template <>
+inline QuantCoef matrix_load_coef<FmtQ2K>(device uchar *m, ushort j) {
+  const uint dm = *reinterpret_cast<device const uint *>(m);
+  const float d = float(as_type<half>(ushort(dm & 0xFFFF))), dmin = float(as_type<half>(ushort(dm >> 16)));
+  const uint pair = *reinterpret_cast<device const ushort *>(m + 4 + 2 * j);
+  return {float2(d * float(pair & 0xF), d * float((pair >> 8) & 0xF)),
+          float2(-dmin * float((pair >> 4) & 0xF), -dmin * float((pair >> 12) & 0xF))};
+}
+
 template <class F, ushort Rows, class Fold>
 inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w0, device uchar *w1, device uchar *meta,
                         uint column0, uint g_begin, uint g_end, uint stride, threadgroup half2 *tl, ushort lane,
                         Fold fold) {
-  // A short tile reads eight rows. Q4_K holds both fragments of a 32-row tile in one accumulator,
-  // preserving the two 16-input steps of each group. The 48-row tile consumes a whole group at once.
   static_assert(Rows == 8 || Rows == 16 || Rows == 32 || Rows == 48);
-  constexpr bool split = Rows == 32 && F::Id != GGUF_FMT_Q4K;
-  constexpr ushort height = split ? GGUF_FRAGMENT_ROWS : Rows, depth = Rows == 48 ? 32 : kMatrixStep;
-  constexpr ushort batch = (height + GGUF_FRAGMENT_ROWS - 1) / GGUF_FRAGMENT_ROWS;
+  constexpr ushort height = Rows, depth = 32;
+  constexpr ushort fragments = (Rows + GGUF_FRAGMENT_ROWS - 1) / GGUF_FRAGMENT_ROWS;
   constexpr auto descriptor = matmul2d_descriptor(height, GGUF_COLUMN_COLUMNS, depth, false, true,
                                                   false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroup> op;
-  // A step of one batch of fragments, a tensor of static extents at its offset (no bounds to check).
   device bfloat *rows = const_cast<device bfloat *>(x);
   const array<int, 2> strides{1, int(input_size)};
-  const auto step = [&](uint input, ushort fi) __attribute__((always_inline)) {
-    return tensor(rows + input + ulong(fi) * GGUF_FRAGMENT_ROWS * input_size, extents<int, depth, height>(), strides);
+  const auto step = [&](uint input) __attribute__((always_inline)) {
+    return tensor(rows + input, extents<int, depth, height>(), strides);
   };
   auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
-  auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
-  auto slice = step(0, 0);
-  // Cooperative tensors cannot be array elements. Only the split 32-row tile needs both accumulators.
-  auto s0 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
-  auto s1 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
-  const auto each = [&](auto fn) __attribute__((always_inline)) {
-    fn(ushort(0), s0);
-    if constexpr (split) fn(ushort(1), s1);
-  };
-  each([&](ushort, thread auto &sums) __attribute__((always_inline)) {
+  auto slice = step(0);
+  auto sums = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
 #pragma unroll
-    for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
-  });
+  for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
   const ushort2 coord = MatmulLaneQuads::at(lane);
   const ushort chunk = coord.x / 4;
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
-  // The lane's columns y + 8 j of the 32 from column0 (a multiple of 32) lie in one plane tile of QUANT_TILE_ROWS
-  // ([N / 64][G][64][P]): one address a plane, column j's 8 j plane rows on.
   const uint plane_tile = column0 / QUANT_TILE_ROWS, plane_row = column0 % QUANT_TILE_ROWS + coord.y;
   device uchar *c0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
   device uchar *c1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
@@ -83,46 +87,37 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
   for (uint g = g_begin; g < g_end; g += stride) {
     device uchar *g0 = c0 + ulong(g) * QUANT_TILE_ROWS * F::P0, *g1 = c1 + ulong(g) * QUANT_TILE_ROWS * F::P1,
                  *gm = cm + ulong(g / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes;
+    const ushort meta_j = ushort(g % F::MetaGroups);
 #pragma unroll
     for (ushort j = 0; j < 4; ++j) {
       const typename F::Chunk q = F::loadChunk(g0 + 8 * j * F::P0, g1 + 8 * j * F::P1, chunk);
-      const typename F::Meta m = F::loadMeta(gm + 8 * j * F::MetaBytes);
       QuantCoef k;
-      if constexpr (F::ScaleInChunk) k = F::coef(m, q); else k = F::coef(m, ushort(g % F::MetaGroups));
+      if constexpr (F::ScaleInChunk) k = F::coef(F::loadMeta(gm + 8 * j * F::MetaBytes), q);
+      else k = matrix_load_coef<F>(gm + 8 * j * F::MetaBytes, meta_j);
       half4 lo, hi;
-      if constexpr (F::Id == GGUF_FMT_Q4K) {
-        k.s *= 0x1p24f;
-        dequant_linear_chunk<F>(q, k, lo, hi);
-      } else dequant_chunk<F>(q, k, tl, lo, hi);
+      dequant_chunk<F, true>(q, k, tl, lo, hi);
 #pragma unroll
       for (ushort i = 0; i < 4; ++i) {
         first[4 * j + i] = lo[i];
-        if constexpr (depth == 32) first[16 + 4 * j + i] = hi[i];
-        else second[4 * j + i] = hi[i];
+        first[16 + 4 * j + i] = hi[i];
       }
     }
-    each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
-      auto a = step(g * 32, fi);
-      op.run(a, first, sums);
-      if constexpr (depth == kMatrixStep) {
-        auto b = step(g * 32 + kMatrixStep, fi);
-        op.run(b, second, sums);
+    auto a = step(g * 32);
+    op.run(a, first, sums);
+  }
+#pragma unroll
+  for (ushort f = 0; f < fragments; ++f) {
+    fold(f, [&](auto write) __attribute__((always_inline)) {
+#pragma unroll
+      for (ushort q = 0; q < 4; ++q) {
+        const uint2 offset = MatmulLaneQuads::offset(q * 4, kMatrixRuns);
+        if (offset.y >= height) continue;  // the padded half of an eight-row tile
+        const ushort base = f * 16 + q * 4;
+        write(uint(coord.y + offset.y), uint(coord.x + offset.x),
+              float4(float(sums[base]), float(sums[base + 1]), float(sums[base + 2]), float(sums[base + 3])));
       }
     });
   }
-  each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
-#pragma unroll
-    for (ushort f = 0; f < batch; ++f) {
-      fold(fi + f, [&](auto write) __attribute__((always_inline)) {
-#pragma unroll
-        for (ushort e = 0; e < 16; ++e) {
-          const uint2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
-          if (offset.y >= height) continue;  // the padded half of an eight-row tile
-          write(uint(coord.y + offset.y), uint(coord.x + offset.x), float(sums[f * 16 + e]));
-        }
-      });
-    }
-  });
 }
 
 // A simdgroup's sums of one 16-column strip of an oQh tensor of `code` (metal/abi/Trellis.h) for Rows rows of x, the
@@ -333,16 +328,16 @@ inline void matrix_sums_gate_up(device const bfloat *x, uint input_size,
                                 uint column0, uint g_begin, uint g_end, uint stride, threadgroup half2 *tl,
                                 ushort lane, Fold fold) {
   static_assert(Rows == 8 || Rows == GGUF_FRAGMENT_ROWS);
-  constexpr auto descriptor = matmul2d_descriptor(Rows, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
+  constexpr ushort depth = 32;
+  constexpr auto descriptor = matmul2d_descriptor(Rows, GGUF_COLUMN_COLUMNS, depth, false, true,
                                                   false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroup> op;
   device bfloat *rows = const_cast<device bfloat *>(x);
   const array<int, 2> strides{1, int(input_size)};
   const auto step = [&](uint input) __attribute__((always_inline)) {
-    return tensor(rows + input, extents<int, kMatrixStep, Rows>(), strides);
+    return tensor(rows + input, extents<int, depth, Rows>(), strides);
   };
   auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
-  auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto slice = step(0);
   auto g0 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
   auto u0 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
@@ -363,41 +358,38 @@ inline void matrix_sums_gate_up(device const bfloat *x, uint input_size,
     device uchar *p0 = c0 + ulong(g) * QUANT_TILE_ROWS * F::P0;
     device uchar *p1 = c1 + ulong(g) * QUANT_TILE_ROWS * F::P1;
     device uchar *pm = cm + ulong(g / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes;
+    const ushort meta_j = ushort(g % F::MetaGroups);
 #pragma unroll
     for (ushort j = 0; j < 4; ++j) {
       const typename F::Chunk q = F::loadChunk(p0 + 8 * j * F::P0, p1 + 8 * j * F::P1, chunk);
-      const typename F::Meta m = F::loadMeta(pm + 8 * j * F::MetaBytes);
       QuantCoef k;
-      if constexpr (F::ScaleInChunk) k = F::coef(m, q); else k = F::coef(m, ushort(g % F::MetaGroups));
+      if constexpr (F::ScaleInChunk) k = F::coef(F::loadMeta(pm + 8 * j * F::MetaBytes), q);
+      else k = matrix_load_coef<F>(pm + 8 * j * F::MetaBytes, meta_j);
       half4 lo, hi;
-      if constexpr (F::Id == GGUF_FMT_Q4K) {
-        k.s *= 0x1p24f;
-        dequant_linear_chunk<F>(q, k, lo, hi);
-      } else dequant_chunk<F>(q, k, tl, lo, hi);
+      dequant_chunk<F, true>(q, k, tl, lo, hi);
 #pragma unroll
       for (ushort i = 0; i < 4; ++i) {
         first[4 * j + i] = lo[i];
-        second[4 * j + i] = hi[i];
+        first[16 + 4 * j + i] = hi[i];
       }
     }
   };
   for (uint g = g_begin; g < g_end; g += stride) {
     auto a = step(g * 32);
-    auto b = step(g * 32 + kMatrixStep);
     decode_weights(gc0, gc1, gcm, g);
     op.run(a, first, g0);
-    op.run(b, second, g0);
     decode_weights(uc0, uc1, ucm, g);
     op.run(a, first, u0);
-    op.run(b, second, u0);
   }
   const auto emit = [&](ushort t, thread auto &sums) __attribute__((always_inline)) {
     fold(t, [&](auto write) __attribute__((always_inline)) {
 #pragma unroll
-      for (ushort e = 0; e < 16; ++e) {
-        const uint2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
+      for (ushort q = 0; q < 4; ++q) {
+        const uint2 offset = MatmulLaneQuads::offset(q * 4, kMatrixRuns);
         if (offset.y >= Rows) continue;
-        write(uint(coord.y + offset.y), uint(coord.x + offset.x), float(sums[e]));
+        const ushort base = q * 4;
+        write(uint(coord.y + offset.y), uint(coord.x + offset.x),
+              float4(float(sums[base]), float(sums[base + 1]), float(sums[base + 2]), float(sums[base + 3])));
       }
     });
   };
