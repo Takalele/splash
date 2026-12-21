@@ -186,7 +186,21 @@ void HybridText::projectStrided(CommandGraph &graph, const TextMatrix &m, const 
     projectTrellis(graph, m, x, out, rows, outStride, outOffset, false, TextEpilogue::None);
     return;
   }
-  if (m.isQ8()) throw std::invalid_argument("strided projection expects BF16 or Trellis weights");
+  if (m.isQ8()) {
+    if (m.inputs % 32u != 0) throw std::invalid_argument("Q8 strided matrix requires inputs % 32 == 0");
+    requireBytes(m.values, uint64_t{m.inputs} * m.outputs, "Q8 strided codes");
+    requireBytes(m.scales, uint64_t{m.inputs / 32u} * m.outputs * 2u, "Q8 strided scales");
+    const TextStridedProjectionParams sp{m.inputs, m.outputs, rows, outStride, outOffset};
+    if (rows >= 32u && m.outputs % 64u == 0 && m.inputs % 64u == 0 &&
+        x.sizeBytes() >= uint64_t{(rows + 63u) / 64u * 64u} * m.inputs * 2u) {
+      graph.add("text_project_q8_strided_m64", {x, m.values, m.scales, out}, sp,
+                {m.outputs / 64u, (rows + 63u) / 64u, 1}, {128, 1, 1});
+    } else {
+      graph.add("text_project_q8_strided", {x, m.values, m.scales, out}, sp,
+                {(m.outputs + 7u) / 8u, (rows + 7u) / 8u, 1}, {256, 1, 1});
+    }
+    return;
+  }
   requireBytes(m.values, uint64_t{m.inputs} * m.outputs * 2u, "strided BF16 matrix");
   graph.add("text_project_bf16_strided", {x, m.values, out},
             TextStridedProjectionParams{m.inputs, m.outputs, rows, outStride, outOffset},

@@ -160,6 +160,141 @@ kernel void text_project_bf16_strided(device const bfloat *x [[buffer(0)]], devi
   if (!lane) y[ulong(g.y) * p.out_stride + p.out_offset + col] = bfloat(s);
 }
 
+namespace latent_trellis {
+
+inline float q8_dot_block(device const uint4 *xq, uint4 w_lo, uint4 w_hi) {
+  float s = 0.0f;
+  {
+    const uint4 xv = xq[0];
+    s += dot(float4(as_type<bfloat4>(xv.xy)), float4(as_type<char4>(w_lo.x))) +
+         dot(float4(as_type<bfloat4>(xv.zw)), float4(as_type<char4>(w_lo.y)));
+  }
+  {
+    const uint4 xv = xq[1];
+    s += dot(float4(as_type<bfloat4>(xv.xy)), float4(as_type<char4>(w_lo.z))) +
+         dot(float4(as_type<bfloat4>(xv.zw)), float4(as_type<char4>(w_lo.w)));
+  }
+  {
+    const uint4 xv = xq[2];
+    s += dot(float4(as_type<bfloat4>(xv.xy)), float4(as_type<char4>(w_hi.x))) +
+         dot(float4(as_type<bfloat4>(xv.zw)), float4(as_type<char4>(w_hi.y)));
+  }
+  {
+    const uint4 xv = xq[3];
+    s += dot(float4(as_type<bfloat4>(xv.xy)), float4(as_type<char4>(w_hi.z))) +
+         dot(float4(as_type<bfloat4>(xv.zw)), float4(as_type<char4>(w_hi.w)));
+  }
+  return s;
+}
+
+} // namespace latent_trellis
+
+// Split-Q8 projection writing into a strided destination buffer at [r * out_stride + out_offset + col].
+// Used when an oMLX GDP layer keeps wqkv_gate in MLX 8-bit affine (converted to split-Q8)
+// alongside BF16 w_decay_beta. Grid ((outputs + 7) / 8, (rows + 7) / 8, 1), 256 threads (8 simdgroups).
+kernel void text_project_q8_strided(device const bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
+                                    device const bfloat *scales [[buffer(2)]], device bfloat *y [[buffer(3)]],
+                                    constant TextStridedProjectionParams &p [[buffer(4)]],
+                                    uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint col = g.x * 8u + sg;
+  if (col >= p.outputs) return;
+  const uint row0 = g.y * 8u;
+  if (row0 >= p.rows) return;
+  const uint live = min(8u, p.rows - row0);
+  const uint blocks = p.inputs / 32u;
+  const uint row_quads = blocks * 4u;
+  device const uint4 *xb = reinterpret_cast<device const uint4 *>(x + ulong(row0) * p.inputs);
+  device const uint4 *w = reinterpret_cast<device const uint4 *>(codes + ulong(col) * p.inputs);
+  device const bfloat *s = scales + ulong(col) * blocks;
+  float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+  for (uint j = lane; j < blocks; j += 32u) {
+    const uint4 w_lo = w[j * 2u + 0u], w_hi = w[j * 2u + 1u];
+    const float sc = float(s[j]);
+    const uint q0 = j * 4u;
+    a0 += latent_trellis::q8_dot_block(xb + q0, w_lo, w_hi) * sc;
+    if (live > 1u) a1 += latent_trellis::q8_dot_block(xb + row_quads + q0, w_lo, w_hi) * sc;
+    if (live > 2u) a2 += latent_trellis::q8_dot_block(xb + 2u * row_quads + q0, w_lo, w_hi) * sc;
+    if (live > 3u) a3 += latent_trellis::q8_dot_block(xb + 3u * row_quads + q0, w_lo, w_hi) * sc;
+    if (live > 4u) a4 += latent_trellis::q8_dot_block(xb + 4u * row_quads + q0, w_lo, w_hi) * sc;
+    if (live > 5u) a5 += latent_trellis::q8_dot_block(xb + 5u * row_quads + q0, w_lo, w_hi) * sc;
+    if (live > 6u) a6 += latent_trellis::q8_dot_block(xb + 6u * row_quads + q0, w_lo, w_hi) * sc;
+    if (live > 7u) a7 += latent_trellis::q8_dot_block(xb + 7u * row_quads + q0, w_lo, w_hi) * sc;
+  }
+  { const float v = simd_sum(a0); if (!lane) y[ulong(row0 + 0u) * p.out_stride + p.out_offset + col] = bfloat(v); }
+  if (live > 1u) { const float v = simd_sum(a1); if (!lane) y[ulong(row0 + 1u) * p.out_stride + p.out_offset + col] = bfloat(v); }
+  if (live > 2u) { const float v = simd_sum(a2); if (!lane) y[ulong(row0 + 2u) * p.out_stride + p.out_offset + col] = bfloat(v); }
+  if (live > 3u) { const float v = simd_sum(a3); if (!lane) y[ulong(row0 + 3u) * p.out_stride + p.out_offset + col] = bfloat(v); }
+  if (live > 4u) { const float v = simd_sum(a4); if (!lane) y[ulong(row0 + 4u) * p.out_stride + p.out_offset + col] = bfloat(v); }
+  if (live > 5u) { const float v = simd_sum(a5); if (!lane) y[ulong(row0 + 5u) * p.out_stride + p.out_offset + col] = bfloat(v); }
+  if (live > 6u) { const float v = simd_sum(a6); if (!lane) y[ulong(row0 + 6u) * p.out_stride + p.out_offset + col] = bfloat(v); }
+  if (live > 7u) { const float v = simd_sum(a7); if (!lane) y[ulong(row0 + 7u) * p.out_stride + p.out_offset + col] = bfloat(v); }
+}
+
+// MPP 64x64x64 split-Q8 prefill tile writing into a strided destination buffer.
+// Grid (outputs / 64, (rows + 63) / 64, 1), 128 threads (4 simdgroups).
+kernel void text_project_q8_strided_m64(device bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
+                                        device const bfloat *scales [[buffer(2)]], device bfloat *y [[buffer(3)]],
+                                        constant TextStridedProjectionParams &p [[buffer(4)]],
+                                        uint2 g [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+  alignas(16) threadgroup bfloat w_stage[64 * 64];
+  const uint c0 = g.x * 64u;
+  const uint r0 = g.y * 64u;
+  if (r0 >= p.rows || c0 >= p.outputs) return;
+  auto a = tensor(x + ulong(r0) * p.inputs, dextents<int, 2>{int(p.inputs), 64}, array<int, 2>{1, int(p.inputs)});
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt(w_stage, dextents<int, 2>{64, 64}, array<int, 2>{1, 64});
+  auto b = bt.template slice<64, 64>(0, 0);
+  constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, false,
+                                            matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto acc = op.template get_destination_cooperative_tensor<decltype(a.template slice<64, 64>(0, 0)), decltype(b), float>();
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+
+  const uint col_local = tid >> 1;
+  const uint half_k = tid & 1u;
+  const uint blocks = p.inputs / 32u;
+  const ulong row_idx = ulong(c0 + col_local);
+  device const uint4 *w_q = reinterpret_cast<device const uint4 *>(codes + row_idx * p.inputs);
+  device const bfloat *s_row = scales + row_idx * blocks;
+  threadgroup bfloat4 *dst = reinterpret_cast<threadgroup bfloat4 *>(w_stage + col_local * 64u + half_k * 32u);
+  const uint steps = p.inputs / 64u;
+
+  uint4 lo = w_q[half_k * 2u + 0u];
+  uint4 hi = w_q[half_k * 2u + 1u];
+  bfloat sc_bf = s_row[half_k];
+
+  for (uint s = 0; s < steps; ++s) {
+    const float fsc = float(sc_bf);
+    dst[0] = bfloat4(float4(as_type<char4>(lo.x)) * fsc);
+    dst[1] = bfloat4(float4(as_type<char4>(lo.y)) * fsc);
+    dst[2] = bfloat4(float4(as_type<char4>(lo.z)) * fsc);
+    dst[3] = bfloat4(float4(as_type<char4>(lo.w)) * fsc);
+    dst[4] = bfloat4(float4(as_type<char4>(hi.x)) * fsc);
+    dst[5] = bfloat4(float4(as_type<char4>(hi.y)) * fsc);
+    dst[6] = bfloat4(float4(as_type<char4>(hi.z)) * fsc);
+    dst[7] = bfloat4(float4(as_type<char4>(hi.w)) * fsc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (s + 1u < steps) {
+      const uint blk = (s + 1u) * 2u + half_k;
+      lo = w_q[blk * 2u + 0u];
+      hi = w_q[blk * 2u + 1u];
+      sc_bf = s_row[blk];
+    }
+    auto as = a.template slice<64, 64>(int(s * 64u), 0);
+    op.run(as, b, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (!acc.is_valid_element(i)) continue;
+    const auto idx = acc.get_multidimensional_index(i);
+    const uint row = r0 + uint(idx[1]);
+    if (row < p.rows) y[ulong(row) * p.out_stride + p.out_offset + c0 + uint(idx[0])] = bfloat(acc[i]);
+  }
+}
+
 // In-place 4096-point Hadamard rotation of expertHidden [count, LATENT_HIDDEN]
 // using each route's expert's input signs. Writes 1 float block-sum per row
 // into `sums`. Grid (1, count, 1), 256 threads.

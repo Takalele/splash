@@ -2200,6 +2200,51 @@ void trellisTrunkAndStrided(MetalBackend &backend) {
       }
     }
   }
+
+  // 3. Strided split-Q8 projection (both text_project_q8_strided and MPP text_project_q8_strided_m64).
+  {
+    constexpr uint32_t in = 256u, out = 192u, stride = 288u, offset = 0u;
+    const auto codesBuf = sharedBuffer(backend, size_t{out} * in);
+    const auto scalesBuf = sharedBuffer(backend, size_t{out} * (in / 32u) * 2u);
+    for (size_t i = 0; i < size_t{out} * in; ++i)
+      static_cast<int8_t *>(codesBuf.contents())[i] = int8_t(int(rng() % 255) - 127);
+    for (size_t i = 0; i < size_t{out} * (in / 32u); ++i)
+      bits(scalesBuf)[i] = roundBfloat16(float(1 + rng() % 32) / 1024.0f);
+    const splash::ops::TextMatrix mat{codesBuf, out, in, scalesBuf};
+    for (uint32_t rows : {1u, 5u, 33u, 64u}) {
+      const uint32_t padded = (rows + 63u) / 64u * 64u;
+      const auto xBuf = sharedBuffer(backend, size_t{padded} * in * 2u);
+      const auto yBuf = sharedBuffer(backend, size_t{rows} * stride * 2u);
+      std::memset(xBuf.contents(), 0, xBuf.sizeBytes());
+      for (size_t i = 0; i < size_t{rows} * in; ++i)
+        bits(xBuf)[i] = roundBfloat16(float(int(rng() % 33) - 16) / 32.0f);
+      std::fill_n(bits(yBuf), size_t{rows} * stride, uint16_t{0xcafe});
+      CommandGraph g;
+      text.projectStrided(g, mat, xBuf, yBuf, rows, stride, offset);
+      static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+      const uint16_t *got = bits(yBuf);
+      const auto *qc = static_cast<const int8_t *>(codesBuf.contents());
+      const uint16_t *qs = bits(scalesBuf);
+      for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c = out; c < stride; ++c)
+          require(got[size_t{r} * stride + c] == uint16_t{0xcafe}, "strided Q8 clobbered suffix");
+        for (uint32_t c = 0; c < out; ++c) {
+          double acc = 0.0;
+          for (uint32_t k = 0; k < in; ++k) {
+            float wv = float(qc[size_t{c} * in + k]) * widenBfloat16(qs[size_t{c} * (in / 32u) + k / 32u]);
+            if (rows >= 32u) wv = widenBfloat16(roundBfloat16(wv));
+            acc += double(widenBfloat16(bits(xBuf)[size_t{r} * in + k])) * double(wv);
+          }
+          const float actual = widenBfloat16(got[size_t{r} * stride + offset + c]);
+          const float tol = std::max(0.02f, 0.03f * std::abs(float(acc)));
+          if (std::abs(actual - float(acc)) > tol)
+            throw std::runtime_error("strided Q8 mismatch at rows=" + std::to_string(rows) + " r=" + std::to_string(r) +
+                                     " c=" + std::to_string(c) + " actual=" + std::to_string(actual) +
+                                     " exp=" + std::to_string(acc));
+        }
+      }
+    }
+  }
 }
 
 void trellisRoutedExperts(MetalBackend &backend) {

@@ -586,6 +586,17 @@ def _adapt_served_args(served, installed, family_info, overrides, family_name=No
                 f"Note · {installed.model} caps --max-concurrent-requests to 4"
             )
             served.max_concurrent_requests = 4
+        max_tokens = _positive_int(family_info.get("max_context_tokens")) if family_info else None
+        if (
+            max_tokens is not None
+            and getattr(served, "max_context", None) is not None
+            and served.max_context > max_tokens
+        ):
+            diagnostics.print_line(
+                f"Note · {installed.model} caps --max-context to {max_tokens}"
+            )
+            served.max_context = max_tokens
+        return
     if not family_info:
         return
     supported_kv = family_info.get("kv_formats") or ()
