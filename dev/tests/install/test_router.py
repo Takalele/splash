@@ -881,6 +881,17 @@ class LauncherTest(unittest.TestCase):
             self.assertEqual(models.loaded, a)
             models.close()
 
+    def test_send_ignores_broken_pipe_after_client_disconnect(self):
+        handler = router.RouterHandler.__new__(router.RouterHandler)
+        handler.command = "POST"
+        handler.send_response = mock.Mock()
+        handler.send_header = mock.Mock()
+        handler.end_headers = mock.Mock(side_effect=BrokenPipeError("Broken pipe"))
+        handler.wfile = mock.Mock()
+        # Must swallow client disconnect errors without raising.
+        handler._error(503, "cannot load model", "model_load_failed")
+        handler.wfile.write.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

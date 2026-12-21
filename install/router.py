@@ -1238,15 +1238,19 @@ class RouterHandler(BaseHTTPRequestHandler):
                     return
 
     def _send(self, status, headers, body):
-        self.send_response(status)
-        for key, value in headers:
-            if key.lower() not in HOP_HEADERS:
-                self.send_header(key, value)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+        try:
+            self.send_response(status)
+            for key, value in headers:
+                if key.lower() not in HOP_HEADERS:
+                    self.send_header(key, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except OSError:
+            # The client already disconnected before the response was written.
+            return
 
     def _json(self, status, value):
         self._send(
