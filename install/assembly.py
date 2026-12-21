@@ -52,8 +52,9 @@ from pathlib import Path
 from . import families, gguf, hub, models
 
 GGUF_VISION = "vision/mmproj.gguf"
+GGUF_PREDICTOR = "predictor/mtp.gguf"
 LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
-TARGET_FORMATS = ("mlx-affine", "gguf")
+TARGET_FORMATS = ("mlx-affine", "gguf", "mistral")
 VISION_FORMATS = ("none", "safetensors", "gguf")
 RECORD_KEYS = {
     "version",
@@ -236,11 +237,17 @@ def current_file_record(entry):
 
 def _well_formed(record):
     gguf_target = record.get("target_format") == "gguf"
+    mistral = record.get("target_format") == "mistral"
+    family = families.named(record.get("family"))
+    embedded_predictor = mistral or (
+        family is not None and family.draft_repo is None
+    )
     sources = record.get("sources")
     files = record.get("files")
+    has_metadata = "metadata" in record
     return (
         set(record) - OPTIONAL_RECORD_KEYS
-        == RECORD_KEYS | ({"metadata"} if gguf_target else set())
+        == RECORD_KEYS | ({"metadata"} if (gguf_target or has_metadata) else set())
         and isinstance(record.get("vision_unavailable", ""), str)
         and isinstance(record.get("quantizable_weights"), bool | None)
         and isinstance(record.get("reasoning"), dict | None)
@@ -253,9 +260,13 @@ def _well_formed(record):
         and isinstance(record["family"], str)
         and record["target_format"] in TARGET_FORMATS
         and record["vision_format"] in VISION_FORMATS
-        and (not gguf_target or models.is_hex_digest(record["metadata"], 64))
+        and (not (gguf_target or has_metadata) or models.is_hex_digest(record["metadata"], 64))
         and isinstance(sources, dict)
-        and set(sources) - {"tokenizer"} == {"target", "draft"}
+        and (
+            set(sources) in ({"target"}, {"target", "draft"})
+            if embedded_predictor
+            else set(sources) - {"tokenizer"} == {"target", "draft"}
+        )
         and all(
             isinstance(source, dict)
             and set(source) == {"repo", "revision"}
@@ -285,7 +296,7 @@ def _well_formed(record):
 def _source_files(record):
     """Local components never become Hub-owned just because they are in
     a subdirectory of a source's snapshot."""
-    local_draft = record["sources"]["draft"]["revision"] is None
+    local_draft = record["sources"].get("draft", {}).get("revision") is None
     for name, entry in record["files"].items():
         if name.startswith("lora/") or (local_draft and name.startswith("draft/")):
             continue
@@ -365,12 +376,22 @@ def family(path: Path):
 
 
 def vocabulary(path: Path) -> int:
-    """The vocabulary the assembly path names serves: its DFlash2 draft's
-    (draft/config.json), which the engine refuses unless it is its target's
-    (ModelDescriptor.mm readDraftLayout)."""
-    size = models.read_json(Path(path) / "draft/config.json").get("vocab_size")
+    """The target's own vocabulary for an embedded predictor, otherwise
+    the draft's, which the engine checks against its target."""
+    root = Path(path)
+    if (root / "target/params.json").is_file():
+        config = "target/params.json"
+        size = models.read_json(root / config).get("vocab_size")
+    elif (root / "draft/config.json").is_file():
+        config = "draft/config.json"
+        size = models.read_json(root / config).get("vocab_size")
+    else:
+        config = "config.json"
+        data = models.read_json(root / config)
+        text = data.get("text_config")
+        size = (text if isinstance(text, dict) else data).get("vocab_size")
     if type(size) is not int or size <= 0:
-        raise models.ModelError(f"{path}/draft/config.json names no vocabulary size")
+        raise models.ModelError(f"{path}/{config} names no vocabulary size")
     return size
 
 
@@ -437,17 +458,41 @@ def derived_metadata(models_root: Path, files, records):
 
     entry = models_root / ".metadata" / key
     _reuse_or_write(entry, write, _check_metadata)
-    derived = {name: entry / name for name in gguf.DERIVED_FILES}
-    derived["tokenizer/config.json"] = entry / "config.json"
+    hashes = models.read_json(entry / "files.json")
+    derived = {name: entry / name for name in hashes}
+    if "tokenizer/tokenizer.json" in derived:
+        derived["tokenizer/config.json"] = entry / "config.json"
     return key, derived
+
+
+def derived_tekken(models_root: Path, tokenizer_path: Path, source_record):
+    """Derive tokenizer/tekken.json from a Hugging Face tokenizer.json (for oMLX
+    mistral_large5 checkpoints) and cache it under models/.metadata/<key>."""
+    key = _metadata_key([source_record])
+
+    def write(stage):
+        data = gguf.tekken_from_hf_tokenizer(tokenizer_path.read_bytes())
+        if file_record(tokenizer_path, source_record) != source_record:
+            raise models.ModelError("tokenizer.json changed while deriving tekken.json")
+        _write_durably(stage / "tokenizer/tekken.json", data)
+        hashes = {"tokenizer/tekken.json": hashlib.sha256(data).hexdigest()}
+        _write_durably(stage / "files.json", models.json_bytes(hashes))
+
+    entry = models_root / ".metadata" / key
+    _reuse_or_write(entry, write, _check_metadata)
+    return key, {"tokenizer/tekken.json": entry / "tokenizer/tekken.json"}
 
 
 def _check_metadata(entry):
     """Raise unless a metadata entry holds its files as its files.json lists them."""
     hashes = models.read_json(entry / "files.json")
-    if set(hashes) != set(gguf.DERIVED_FILES):
+    if set(hashes) not in (
+        set(gguf.DERIVED_FILES),
+        set(gguf.TEKKEN_DERIVED_FILES),
+        {"tokenizer/tekken.json"},
+    ):
         raise models.ModelError("invalid prepared GGUF metadata record")
-    for name in gguf.DERIVED_FILES:
+    for name in hashes:
         if models.sha256(entry / name) != hashes[name]:
             raise models.ModelError("prepared GGUF metadata changed: " + name)
 

@@ -538,11 +538,11 @@ class ModelOverrides:
         return self.per_model_local_dir.get(model_id)
 
 
-def _adapt_served_args(served, installed, family_info, overrides):
+def _adapt_served_args(served, installed, family_info, overrides, family_name=None):
     """Tailor shared serve options for `installed` before spawning its server:
     apply explicit per-model overrides, attach only this model's aliases, and
     reset/clamp options its family does not support (such as --kv-format nvfp4
-    on non-Qwen4 models)."""
+    on non-Qwen4 models or persistent-cache/KV options on resident targets)."""
     per_model = overrides.for_model(installed.model)
     for dest, value in per_model.items():
         setattr(served, dest, copy.copy(value))
@@ -560,6 +560,32 @@ def _adapt_served_args(served, installed, family_info, overrides):
     served.served_model_name = list(model_aliases)
     if not model_aliases:
         served.announce_served_name = False
+    # Resident targets (e.g. NemoChonk-Nano-95B-A7B) enforce a fixed layout
+    # (server.serve_options.RESIDENT_OPTIONS) and at most 4 concurrent lanes;
+    # adapt inherited router flags automatically so switching works smoothly.
+    fam = families.named(family_name) if family_name else None
+    if fam is not None and fam.chat_format == families.TEKKEN:
+        adjusted = []
+        for flag, required in serve_options.RESIDENT_OPTIONS.items():
+            option = _OPTION_BY_FLAG.get(flag)
+            if option is None or not hasattr(served, option.dest):
+                continue
+            default = option.default()
+            current = getattr(served, option.dest)
+            if current not in (default, required):
+                target_val = default if required is None else required
+                setattr(served, option.dest, copy.copy(target_val))
+                adjusted.append(flag)
+        if adjusted:
+            diagnostics.print_line(
+                f"Note · {installed.model} is a resident target; "
+                f"adapted {', '.join(adjusted)}"
+            )
+        if getattr(served, "max_concurrent_requests", 1) > 4:
+            diagnostics.print_line(
+                f"Note · {installed.model} caps --max-concurrent-requests to 4"
+            )
+            served.max_concurrent_requests = 4
     if not family_info:
         return
     supported_kv = family_info.get("kv_formats") or ()
@@ -1285,6 +1311,7 @@ def _spawner(
             installed,
             families_by_name.get(family) if family else None,
             resolved_overrides,
+            family_name=family,
         )
         command, environment = launcher._server(served, link, record)
         if getattr(served, "persistent_cache", False) and cache_slots is not None:

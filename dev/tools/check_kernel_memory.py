@@ -164,6 +164,67 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "tile_count (fenced)",
         "the count is an earlier dispatch's, and what follows it atomics",
     ),
+    ("delta_carry", "history", "each thread rewrites its own column's taps"),
+    (
+        "delta_carry_qkv delta_conv_carry_qkv",
+        "hist_q, hist_k, hist_v",
+        "each thread rewrites its own column's taps",
+    ),
+    (
+        "delta_conv_carry_qkv_batch",
+        "*hist_addrs, *(hist_addrs + 1), *(hist_addrs + 2)",
+        "each thread rewrites its own lane and column's taps",
+    ),
+    (
+        "delta_product delta_product_gate",
+        "state",
+        "each thread rewrites its own rows and key columns of its head's state",
+    ),
+    (
+        "delta_product_gate_batch",
+        "*mem_addrs",
+        "each thread rewrites its own rows and key columns of its lane and head's state",
+    ),
+    (
+        "text_project_bf16_add_r* text_project_q8_add_r*",
+        "y",
+        "each thread adds to its own elements",
+    ),
+    ("clamped_squared_relu", "x", "each thread rewrites its own element"),
+    (
+        "latent_trellis_rotate_contract",
+        "hidden",
+        "each threadgroup rotates its own routed hidden row in place",
+    ),
+    ("shared_routed_sum", "shared", "each thread adds to its own element"),
+    (
+        "wide_write wide_write_read_norm wide_write_read_norm_pair",
+        "streams",
+        "each thread rewrites its own quads of its row's streams",
+    ),
+    (
+        "text_logits_row_filter",
+        "summaries",
+        "reads the row max that the dispatch before wrote and atomically counts candidates",
+    ),
+    (
+        "pixtral_rope",
+        "q, k",
+        "each thread rewrites the two values of its own pair",
+    ),
+    ("pixtral_swiglu", "gate", "each thread rewrites its own element"),
+    (
+        "sparse_select_thresh* sparse_select_refine_* sparse_select_gather*",
+        "scratch",
+        "a pass reads what the dispatch before it left of its row and writes its"
+        " own header, shard histogram, or atomically claimed candidate slots",
+    ),
+    (
+        "sparse_select_finalize*",
+        "positions",
+        "a threadgroup owns its row's positions, reading what the gather dispatch"
+        " before it wrote and sorting in place",
+    ),
 )
 
 NAME = re.compile(r'[%@](?:[\w.$-]+|"[^"]*")')

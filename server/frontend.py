@@ -19,7 +19,7 @@ from . import protocol as wire
 from . import request_fields
 from . import videos as video_input
 from .backend import Job, ReasoningRequest
-from .chat_format import REASONING_EFFORTS, named_effort
+from .chat_format import REASONING_EFFORTS, TEKKEN, named_effort
 from .chat_messages import media_urls, normalize_messages, template_messages
 from .chat_templates import (
     LATER_SYSTEM_UNSUPPORTED,
@@ -559,8 +559,14 @@ class Frontend:
         set between the format's tokens, and each video's to the tokens
         `widened` holds of it (_video_tokens)."""
         around = sum(map(len, self._image_tags()))
+        markers = (
+            sum(image.grid_height // 2 for image in prepared)
+            if self.chat_format == TEKKEN
+            else 0
+        )
         return (
             len(prompt_tokens)
+            + markers
             + sum(image.tokens - 1 + around for image in prepared)
             + sum(len(tokens) - 1 for tokens in widened)
         )
@@ -613,9 +619,17 @@ class Frontend:
             expanded.extend(prompt_tokens[cursor:position])
             if video is None:
                 expanded.extend(opening)
-                spans.append(self._span(len(expanded), prepared[image]))
+                prepared_image = prepared[image]
+                spans.append(self._span(len(expanded), prepared_image))
                 sources.append((image,))
-                expanded.extend([pad_id] * prepared[image].tokens)
+                if self.chat_format == TEKKEN:
+                    row = [pad_id] * (prepared_image.grid_width // 2) + [
+                        self.tokenizer.convert_tokens_to_ids("[IMG_BREAK]")
+                    ]
+                    expanded.extend(row * (prepared_image.grid_height // 2))
+                    expanded[-1] = self.tokenizer.convert_tokens_to_ids("[IMG_END]")
+                else:
+                    expanded.extend([pad_id] * prepared_image.tokens)
                 expanded.extend(closing)
             else:
                 tokens, starts = widened[video]
@@ -1065,6 +1079,25 @@ class Frontend:
         `decode_videos`, for its text alone; its generation prompt opens the
         model's answer where the request turns its reasoning off and is
         served so (`reasoning_off`, _reasoning_off)."""
+        if self.chat_format == TEKKEN:
+            images = self._prepare_images(
+                prompt.messages, deadline, check_context=check_context
+            )
+            self._prepare_videos(
+                prompt.messages,
+                deadline,
+                without_slot,
+                images,
+                check_context=check_context,
+                decode=decode_videos,
+            )
+            return self.chat_templates.render(
+                prompt,
+                deadline,
+                self.turn_openings,
+                add_generation_prompt,
+                images,
+            )
         chat_template = self.chat_templates.select(prompt.tools)
         messages, tools, source = prompt.messages, prompt.tools, chat_template.source
         # A later declaration is no system message the template must accept.
@@ -1473,14 +1506,20 @@ class Frontend:
         there."""
         chat_format = self.chat_format
         reasoning = [chat_format.think_end_id] if thinking else []
+        syntax = chat_format.call_syntax
+
+        def opening(name):
+            if syntax.name_close_id is not None:
+                ids = self._tokenize(name, add_special_tokens=False)["input_ids"]
+                return [chat_format.call_open_id, *ids, syntax.name_close_id]
+            return self._tokenize(
+                syntax.call_tag + syntax.function_opening(name),
+                add_special_tokens=False,
+            )["input_ids"]
+
         return [
             (
-                reasoning
-                + self._tokenize(
-                    chat_format.call_syntax.call_tag
-                    + chat_format.call_syntax.function_opening(name),
-                    add_special_tokens=False,
-                )["input_ids"],
+                reasoning + opening(name),
                 f"tool {name} has too many parameters to constrain",
             )
             for name in policy.schemas

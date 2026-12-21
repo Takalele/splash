@@ -782,8 +782,9 @@ void writeWarmup(json::Writer &w, const WarmupReport &warmup, uint32_t lanes) {
 
 } // namespace
 
-std::string runtimeStatusJson(const StatusStart &start, const StatusSample &sample) {
-  const EngineMemoryPlan &plan = start.plan;
+std::string runtimeStatusJson(const StatusSample &sample, const StatusStart *start) {
+  const auto *plan = start ? &start->plan.breakdown() : nullptr;
+  const uint32_t width = plan ? plan->maximumBatchWidth : 1;
   const EngineSnapshot &core = sample.engine;
   const metal::MetalMemoryStats &metalMemory = sample.metalMemory;
   const MemoryGovernorSnapshot &memoryGovernor = sample.memoryGovernor;
@@ -795,12 +796,10 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
       {currentBytes, metalMemory.peakAllocatedBytes,
        metalMemory.devicePeakAllocatedBytes});
   // Warning pressure sheds cache but permits serving; only the governor's
-  // critical verdict makes host pressure a readiness failure. A status exists
-  // only after warmup and the memory audit passed. The thermal state slows
-  // serving but never stops it, so it is reported and readiness ignores it.
+  // critical verdict makes host pressure a readiness failure.
   const bool hostSafe = memoryGovernor.pressure != MemoryPressure::Critical;
   const bool ready = sample.metalHealthy && hostSafe &&
-                     currentBytes <= plan.breakdown().hardBudgetBytes;
+                     currentBytes <= (plan ? plan->hardBudgetBytes : memoryGovernor.limitBytes);
 
   json::Writer w;
   w.object([&] {
@@ -831,10 +830,10 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     w.object("gpu_share", [&] {
       w.field("percent", core.gpuSharePercent).field("paused_ms", core.pausedMilliseconds);
     });
-    w.key("identity");
-    writeIdentity(w, start.cacheIdentity);
-    w.key("memory_plan");
-    writeJson(w, plan);
+    if (start) {
+      writeIdentity(w.key("identity"), start->cacheIdentity);
+      writeJson(w.key("memory_plan"), start->plan);
+    }
     w.object("memory_actual", [&] {
       w.field("allocated_bytes", metalMemory.allocatedBytes)
           .field("current_bytes", currentBytes)
@@ -842,17 +841,16 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     });
     w.key("memory_governor");
     writeMemoryGovernor(w, memoryGovernor);
-    w.key("memory_audit");
-    writeJson(w, start.memoryAudit);
+    if (start) writeJson(w.key("memory_audit"), start->memoryAudit);
     w.key("weights");
     writeWeights(w, sample.weights);
     w.key("streamed_table");
     writeStreamedTable(w, sample.streamedTable);
     w.key("streamed_experts");
     writeStreamedExperts(w, sample.streamedExperts);
-    if (sample.kvSpill) {
+    if (plan && sample.kvSpill) {
       w.key("kv_spill");
-      writeKvSpill(w, *sample.kvSpill, plan.breakdown().kvIndexPageBytes, core, resourceWait);
+      writeKvSpill(w, *sample.kvSpill, plan->kvIndexPageBytes, core, resourceWait);
     }
     w.key("ane_ffn");
     writeAneFfn(w, sample.aneFfn, executorTelemetry.aneFfnReruns);
@@ -878,7 +876,7 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     w.field("verify_rows", executorTelemetry.verifyBudget ? "auto" : "all");
     // Each measured lane count's residual, null before its first cycle.
     w.object("step_residual_ms", [&] {
-      for (const uint32_t lanes : model::ExecutionLimits::measuredLanes(plan.breakdown().maximumBatchWidth)) {
+      for (const uint32_t lanes : model::ExecutionLimits::measuredLanes(width)) {
         w.key("b" + std::to_string(lanes));
         if (const std::optional<double> residual = executorTelemetry.stepResidualMilliseconds[lanes - 1])
           w.value(*residual);
@@ -907,7 +905,7 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .field("rows_bytes", executorTelemetry.imageRowsBytes);
     });
     w.key("scheduler");
-    writeScheduler(w, core, plan.breakdown().maximumBatchWidth);
+    writeScheduler(w, core, width);
     w.key("active_requests");
     writeActiveRequests(w, core, sample.kvSpill.has_value());
     w.object("requests", [&] {
@@ -919,8 +917,7 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     });
     w.key("metrics");
     writeMetrics(w, sample.metrics, core);
-    w.key("warmup");
-    writeWarmup(w, start.warmup, plan.breakdown().maximumBatchWidth);
+    if (start) writeWarmup(w.key("warmup"), start->warmup, width);
     w.object("metal", [&] {
       w.field("healthy", sample.metalHealthy)
           .field("failure_reason", sample.metalFailureReason)

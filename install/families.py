@@ -26,8 +26,14 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, ChatFormat
-from server.images import INKLING_IMAGES, MUSE_IMAGES, QWEN_IMAGES, ImageFormat
+from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, TEKKEN, ChatFormat
+from server.images import (
+    INKLING_IMAGES,
+    MUSE_IMAGES,
+    PIXTRAL_IMAGES,
+    QWEN_IMAGES,
+    ImageFormat,
+)
 from server.videos import MUSE_VIDEO, VideoFormat
 
 from . import gguf, models
@@ -123,8 +129,9 @@ class ModelFamily:
     name: str
     # The repository of the DFlash2 draft released for the family, as its
     # release publishes it (config.json and BF16 safetensors). Installations
-    # follow its default branch as they follow the target's.
-    draft_repo: str
+    # follow its default branch as they follow the target's. None for a
+    # target that carries its own predictor.
+    draft_repo: str | None
     # How the family's model reasons and calls tools, and the tokens it
     # shares with the engine (server/chat_format.py).
     chat_format: ChatFormat
@@ -219,6 +226,16 @@ FAMILIES = (
         projector_type=gguf.INKLING_PROJECTOR,
         text_fallback=True,
     ),
+    ModelFamily(
+        "NemoChonk-Nano-95B-A7B",
+        None,
+        TEKKEN,
+        SamplingDefaults(temperature=0.0, top_p=1.0, top_k=0),
+        image_format=PIXTRAL_IMAGES,
+        projectors=("BF16", "F16"),
+        projector_type=gguf.PIXTRAL_PROJECTOR,
+        text_fallback=True,
+    ),
     # Its vision tower is a muse-glimmer-1.5 projector beside its GGUFs: its
     # publisher's holds the blocks' matrices in Q4_1 and Q8_0 (and so does
     # Unsloth's, though named Q4_K_M), and other publishers' are BF16, F16 or
@@ -279,8 +296,11 @@ def option_report(engine_facts):
             "loops": family.loops,
             "thinking_budget": family.chat_format.takes_thinking_budget,
         }
+        unusable = {flag for flag, fact in needs.items() if not facts[fact]}
+        if family.chat_format == TEKKEN:
+            unusable.update(serve_options.RESIDENT_OPTIONS)
         report[family.name] = {
-            "unusable": [flag for flag, fact in needs.items() if not facts[fact]],
+            "unusable": sorted(unusable),
             "former_drafts": list(family.former_drafts),
             "context_tokens": engine["context_tokens"],
             "max_context_tokens": engine["max_context_tokens"],
