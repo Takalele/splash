@@ -497,7 +497,8 @@ void Linear::addResidualProjection(metal::CommandGraph &graph, metal::MetalBuffe
 // A chunk's rows decide whether its plans run the pair as one, so that a plan
 // of some of its rows computes them as the chunk's does.
 bool Linear::pairs(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {
-  return (chunkRows ? chunkRows : rows) <= kMaximumDecodeTileRows && !ffn.gate->lora && !ffn.up->lora;
+  return (chunkRows ? chunkRows : rows) <= kMaximumDecodeTileRows && !ffn.gate->lora && !ffn.up->lora &&
+         !ffn.gate->isTrellis() && !ffn.up->isTrellis();
 }
 
 LinearInput Linear::swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {
@@ -519,7 +520,8 @@ uint64_t Linear::gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) co
   const uint32_t decodeTiles = calibration_.matmulLanes == MatmulLanes::Quads ? kMatrixGroupRows : kMaximumStagedRows;
   for (uint32_t rows = 1; rows <= maximumRows; ++rows) {
     const LinearEpilogue epilogue = rows <= kMaximumDecodeTileRows ? LinearEpilogue::GateUp : LinearEpilogue::UpWithGate;
-    storage = std::max({storage, rows > decodeTiles ? prefillStorageRows(rows) : stagedStorageRows(rows, true),
+    storage = std::max({storage, storageRows(rows, shape),
+                        rows > decodeTiles ? prefillStorageRows(rows) : stagedStorageRows(rows, true),
                         plan({{shape.outputSize, shape.inputSize}, rows, epilogue}).storageRows()});
   }
   return uint64_t{storage} * shape.outputSize * 2;
@@ -527,6 +529,15 @@ uint64_t Linear::gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) co
 
 void Linear::addGateUp(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &b,
                        uint32_t rows, uint32_t chunkRows, PreparedInput normalized) const {
+  if (ffn.gate->isTrellis() || ffn.up->isTrellis()) {
+    add(graph, {.input = b.normalized, .output = b.gateScratch, .scratch = b.scratch, .prepared = normalized},
+        *ffn.gate, plan(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows));
+    add(graph, {.input = b.normalized, .output = b.intermediate, .scratch = b.scratch}, *ffn.up,
+        plan(*ffn.up, rows, LinearEpilogue::None, nullptr, chunkRows));
+    const uint32_t count = rows * ffn.up->outputSize;
+    graph.add("trellis_swiglu_mul", {b.gateScratch, b.intermediate}, count, {(count + 255u) / 256u, 1, 1}, {256, 1, 1});
+    return;
+  }
   if (pairs(ffn, rows, chunkRows)) {
     add(graph,
         {.input = b.normalized, .output = b.intermediate, .gateScratch = b.gateScratch, .scratch = b.scratch,

@@ -317,6 +317,58 @@ int main(int argc, char **argv) {
           run({&q, &key, &value}, 5, &config, ops::FloatOutput::Float32, false,
               "fused q|k|v S" + std::to_string(splits) + " R5");
         }
+        // Four-segment fused projection (Muse-Glimmer q|gate|k|v): chunked across > kFusedSegments sharing one rotation.
+        const Matrix gate(backend, TrellisT3, 2048, 256, 15, &q.signs);
+        for (const uint32_t rows : {1u, 8u, 40u, 100u})
+          run({&q, &gate, &key, &value}, rows, nullptr, ops::FloatOutput::BFloat16, false,
+              "fused q|gate|k|v R" + std::to_string(rows));
+        for (uint32_t splits = 2; splits <= kMostSplits; splits *= 2) {
+          const ops::LinearConfig config{.tile = ops::LinearTile::GgufMatrix, .splits = splits};
+          run({&q, &gate, &key, &value}, 5, &config, ops::FloatOutput::BFloat16, false,
+              "fused q|gate|k|v S" + std::to_string(splits) + " R5");
+        }
+        // Dense Trellis SwiGLU FFN (Linear::addGateUp + trellis_swiglu_mul) across decode and prefill rows.
+        {
+          const Matrix fg(backend, TrellisT3, 1024, 512, 31);
+          const Matrix fu(backend, TrellisT3, 1024, 512, 32, &fg.signs);
+          const ops::Projection pGate(512, 1024, ops::BlockWeights{{fg.segment(0)}});
+          const ops::Projection pUp(512, 1024, ops::BlockWeights{{fu.segment(0)}});
+          const ops::SwiGluProjections ffn{&pGate, &pUp, &pUp};
+          const auto gateScratch = sharedBuffer(backend, 128 * 512 * 2);
+          for (const uint32_t rows : {1u, 8u, 80u}) {
+            uint32_t seed = 0x5151u ^ rows;
+            auto *x = static_cast<uint16_t *>(b.input.contents());
+            for (uint32_t i = 0; i < rows * 1024; ++i)
+              x[i] = floatToBf16(float(int32_t(next(seed) % 201) - 100) / 100.f);
+            CommandGraph g;
+            const ops::LinearScratch sc{.partials = b.partials, .counters = b.counters, .rotated = b.rotated};
+            const ops::PrefillFfnBuffers fb{
+                .normalized = b.input, .gateScratch = gateScratch, .intermediate = b.output, .scratch = sc};
+            linear.addGateUp(g, ffn, fb, rows, rows);
+            static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+            const auto *got = static_cast<const uint16_t *>(b.output.contents());
+            const auto *gBuf = static_cast<const uint16_t *>(gateScratch.contents());
+            for (uint32_t r = 0; r < rows; ++r) {
+              std::vector<double> slack, rss;
+              const auto rx = rotate(fg, x + size_t{r} * 1024, slack);
+              const auto refG = project(fg, rx, rss);
+              const auto refU = project(fu, rx, rss);
+              for (uint32_t c = 0; c < 512; ++c) {
+                const float gv = bf16ToFloat(gBuf[size_t{r} * 512 + c]);
+                const float expG = float(refG[c]);
+                require(std::abs(gv - expG) <= std::max(0.02f, 0.04f * std::abs(expG)), "trellis gate mismatch");
+                const float siluG = gv / (1.0f + std::exp(-gv));
+                const float exp = siluG * bf16ToFloat(floatToBf16(float(refU[c])));
+                const float actual = bf16ToFloat(got[size_t{r} * 512 + c]);
+                const float tol = std::max(0.02f, 0.02f * std::abs(siluG) + 0.04f * std::abs(exp));
+                if (std::abs(actual - exp) > tol)
+                  throw std::runtime_error("trellis swiglu mismatch rows=" + std::to_string(rows) +
+                                           " gv=" + std::to_string(gv) + " refU=" + std::to_string(refU[c]) +
+                                           " actual=" + std::to_string(actual) + " exp=" + std::to_string(exp));
+              }
+            }
+          }
+        }
         bool refused = false;
         try {
           const Matrix other(backend, TrellisT6, 2048, 128, 14);

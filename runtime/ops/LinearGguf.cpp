@@ -858,43 +858,46 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
   const std::string kernel = prefill ? "gguf_prefill_trellis_" + epilogue
                                      : std::string("gguf_matrix_trellis_") + (staged ? "s" : "") + epilogue + "_m" +
                                            std::to_string(trellisKernelRows(w.rows, staged));
-  SegmentOrder order;
+  std::vector<const QuantizedSegment *> order;
+  order.reserve(p.blocks().segments.size());
   for (const QuantizedSegment &s : p.blocks().segments) order.push_back(&s);
-  if (order.empty() || order.size() > kFusedSegments)
-    throw std::invalid_argument("an oQh projection takes one to three segments");
+  if (order.empty()) throw std::invalid_argument("an oQh projection takes at least one segment");
   std::stable_sort(order.begin(), order.end(), [](const QuantizedSegment *a, const QuantizedSegment *c) {
     return a->trellisCode > c->trellisCode;
   });
-  GgufTrellisParams params{w.rows, k, n, {}, {}, {}, splits, p.rotation.block,
-                           static_cast<uint32_t>(trellisSumsOffset(storage, k, elementBytes(plan.destination()))),
-                           static_cast<uint32_t>(trellisLowOffset(storage, k, elementBytes(plan.destination())))};
-  metal::BufferList bindings{b.input};
-  metal::InlineVector<uint32_t, kFusedSegments> codes;
-  uint32_t columns = 0;
-  for (size_t i = 0; i < kFusedSegments; ++i) {
-    const QuantizedSegment &s = *order[std::min(i, order.size() - 1)];
-    if (s.outputSize % TRELLIS_OUTPUT_BLOCK || s.columnOffset % TRELLIS_OUTPUT_BLOCK)
-      throw std::invalid_argument("an oQh segment takes whole output blocks");
-    if (i < order.size()) {
-      params.cols[i] = s.outputSize;
-      params.code[i] = s.trellisCode;
-      params.offset[i] = s.columnOffset;
-      columns += s.outputSize;
-      codes.push_back(s.trellisCode);
+  for (size_t base = 0; base < order.size(); base += kFusedSegments) {
+    const size_t chunk = std::min<size_t>(kFusedSegments, order.size() - base);
+    GgufTrellisParams params{w.rows, k, n, {}, {}, {}, splits, p.rotation.block,
+                             static_cast<uint32_t>(trellisSumsOffset(storage, k, elementBytes(plan.destination()))),
+                             static_cast<uint32_t>(trellisLowOffset(storage, k, elementBytes(plan.destination())))};
+    metal::BufferList bindings{b.input};
+    metal::InlineVector<uint32_t, kFusedSegments> codes;
+    uint32_t columns = 0;
+    for (size_t i = 0; i < kFusedSegments; ++i) {
+      const QuantizedSegment &s = *order[base + std::min(i, chunk - 1)];
+      if (s.outputSize % TRELLIS_OUTPUT_BLOCK || s.columnOffset % TRELLIS_OUTPUT_BLOCK)
+        throw std::invalid_argument("an oQh segment takes whole output blocks");
+      if (i < chunk) {
+        params.cols[i] = s.outputSize;
+        params.code[i] = s.trellisCode;
+        params.offset[i] = s.columnOffset;
+        columns += s.outputSize;
+        codes.push_back(s.trellisCode);
+      }
+      bindings.insert(bindings.end(), {s.plane0, s.plane1, s.meta});
     }
-    bindings.insert(bindings.end(), {s.plane0, s.plane1, s.meta});
+    bindings.insert(bindings.end(), {b.output, residual ? b.residual : b.input});
+    if (prefill)
+      graph.add(kernel, std::move(bindings), params,
+                {(w.rows + TRELLIS_PREFILL_ROWS - 1) / TRELLIS_PREFILL_ROWS, columns / TRELLIS_OUTPUT_BLOCK, 1},
+                {TRELLIS_PREFILL_THREADS, 1, 1});
+    else {
+      bindings.insert(bindings.end(), {partials, counters});
+      graph.add(kernel, std::move(bindings), params, {columns / TRELLIS_OUTPUT_BLOCK, splits, 1},
+                {trellis_tile_threads(staged), 1, 1});
+    }
+    specializeFormats(graph, codes);
   }
-  bindings.insert(bindings.end(), {b.output, residual ? b.residual : b.input});
-  if (prefill)
-    graph.add(kernel, std::move(bindings), params,
-              {(w.rows + TRELLIS_PREFILL_ROWS - 1) / TRELLIS_PREFILL_ROWS, columns / TRELLIS_OUTPUT_BLOCK, 1},
-              {TRELLIS_PREFILL_THREADS, 1, 1});
-  else {
-    bindings.insert(bindings.end(), {partials, counters});
-    graph.add(kernel, std::move(bindings), params, {columns / TRELLIS_OUTPUT_BLOCK, splits, 1},
-              {trellis_tile_threads(staged), 1, 1});
-  }
-  specializeFormats(graph, codes);
 }
 
 // One dispatch per tensor, each threadgroup GGUF_COLUMN_COLUMNS of the

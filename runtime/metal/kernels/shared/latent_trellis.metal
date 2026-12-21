@@ -160,6 +160,14 @@ kernel void text_project_bf16_strided(device const bfloat *x [[buffer(0)]], devi
   if (!lane) y[ulong(g.y) * p.out_stride + p.out_offset + col] = bfloat(s);
 }
 
+// Elementwise SwiGLU activation for dense Trellis FFN: up[i] = silu(gate[i]) * up[i].
+kernel void trellis_swiglu_mul(device const bfloat *gate [[buffer(0)]], device bfloat *up [[buffer(1)]],
+                               constant uint &count [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+  if (gid >= count) return;
+  const float g = float(gate[gid]);
+  up[gid] = bfloat((g / (1.0f + exp(-g))) * float(up[gid]));
+}
+
 namespace latent_trellis {
 
 inline float q8_dot_block(device const uint4 *xq, uint4 w_lo, uint4 w_hi) {

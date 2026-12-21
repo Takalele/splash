@@ -1081,20 +1081,40 @@ bool oqhModule(std::string_view path, const Qwen4ExpLayout &layout) {
   return path == ".linear_attn.in_proj_qkv" || path == ".linear_attn.in_proj_z" || path == ".linear_attn.out_proj";
 }
 
+bool oqhModule(std::string_view path, const MuseGlimmerLayout &layout) {
+  if (path.starts_with("language_model.model.layers."))
+    path.remove_prefix(sizeof("language_model.model.layers.") - 1);
+  else if (path.starts_with("model.language_model.layers."))
+    path.remove_prefix(sizeof("model.language_model.layers.") - 1);
+  else if (path.starts_with("model.layers."))
+    path.remove_prefix(sizeof("model.layers.") - 1);
+  else
+    return false;
+  uint32_t layer = 0;
+  const auto [end, error] = std::from_chars(path.data(), path.data() + path.size(), layer);
+  if (error != std::errc{} || layer >= layout.layers || (end - path.data() > 1 && path.front() == '0')) return false;
+  path.remove_prefix(end - path.data());
+  return path == ".self_attn.q_proj" || path == ".self_attn.gate_proj" || path == ".self_attn.k_proj" ||
+         path == ".self_attn.v_proj" || path == ".self_attn.o_proj" || path == ".mlp.gate_proj" ||
+         path == ".mlp.up_proj" || path == ".mlp.down_proj";
+}
+
 OqhManifest readOqh(NSDictionary *config, const TargetLayout &target) {
   if (!config[@"omlx_oqh"]) return {};
   NSDictionary *block = requireObject(config, @"omlx_oqh", "omlx_oqh");
   if (requireWhole(block[@"version"], "omlx_oqh version") != 2)
     throw std::invalid_argument("unsupported oQh version; Splash reads omlx_oqh version 2");
-  const auto *layout = std::get_if<Qwen4ExpLayout>(&target);
-  if (!layout || *layout != kQwen4_35BLayout)
-    throw std::invalid_argument("oQh version 2 requires Qwen4-35B-A3B");
+  const auto *qwen4 = std::get_if<Qwen4ExpLayout>(&target);
+  const auto *muse = std::get_if<MuseGlimmerLayout>(&target);
+  if ((!qwen4 || *qwen4 != kQwen4_35BLayout) && !muse)
+    throw std::invalid_argument("oQh version 2 requires Qwen4-35B-A3B or Muse-Glimmer-1.5-30B");
   NSDictionary *tensors = requireObject(block, @"tensors", "omlx_oqh tensors");
   if (!tensors.count) throw std::invalid_argument("omlx_oqh tensors must not be empty");
   OqhManifest result;
   for (NSString *key in tensors) {
     const std::string path = key.UTF8String;
-    if (path.size() != [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding] || !oqhModule(path, *layout))
+    const bool allowed = muse ? oqhModule(path, *muse) : oqhModule(path, *qwen4);
+    if (path.size() != [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding] || !allowed)
       throw std::invalid_argument("unsupported oQh module: " + path);
     NSDictionary *entry = requireObject(tensors, key, path);
     const auto code = requireString(entry, @"code", path + " oQh code");

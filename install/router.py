@@ -851,7 +851,14 @@ class Models:
         # What a server of an earlier start left.
         for path in (self.record, Path(self.socket_path)):
             path.unlink(missing_ok=True)
-        process = self._spawn(installed, self.socket_path, self.record)
+        try:
+            process = self._spawn(installed, self.socket_path, self.record)
+        except (launcher.LauncherError, model_artifacts.ModelError) as error:
+            failure = {
+                "kind": getattr(error, "kind", serve_record.INSTALL),
+                "message": str(error),
+            }
+            raise SwitchFailed(failure) from None
         with self._condition:
             self._process = process
         warmup = None

@@ -586,6 +586,20 @@ private:
   // rows, laid out as a GGUF's gathered rows are
   // (gguf::ImageBuilder::gatheredPlanes).
   void sectionProjection(const std::vector<SectionSource> &sources, uint64_t rows, uint64_t columns) {
+    const bool anyTrellis = std::any_of(sources.begin(), sources.end(),
+                                        [&](const SectionSource &s) { return checkpoint_.oqh(s.name) != nullptr; });
+    if (anyTrellis) {
+      uint64_t gathered = 0;
+      for (const SectionSource &source : sources) {
+        const uint64_t count = sources.size() == 1 ? rows : source.rows;
+        if (!trellis(Source{source.name, source.first, 0}, count, columns))
+          throw WeightStoreError("incomplete oQh projection group: " + source.name);
+        gathered += count;
+      }
+      if (gathered != rows)
+        throw WeightStoreError("source tensor type or shape does not match: " + sources.front().name);
+      return;
+    }
     std::vector<TensorRows> parts;
     uint64_t gathered = 0;
     for (const SectionSource &source : sources) {

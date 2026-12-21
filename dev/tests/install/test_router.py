@@ -834,6 +834,53 @@ class LauncherTest(unittest.TestCase):
             self.assertFalse(any(a.startswith("--cache-dir") for a in cmd))
             self.assertNotIn("--cache-model-slots", cmd)
 
+    def test_switch_launcher_error_rolls_back(self):
+        from install import launcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a = router.Installed("a/one", root / "a")
+            b = router.Installed("b/bad", root / "b")
+            started = []
+
+            def spawn(installed, socket_path, record_path):
+                if installed.model == "b/bad":
+                    raise launcher.LauncherError("unsupported checkpoint format")
+                started.append(installed.model)
+                proc = mock.Mock()
+                proc.pid = 100 + len(started)
+                proc.poll.return_value = None
+                Path(record_path).write_text(
+                    json.dumps(
+                        {
+                            "pid": proc.pid,
+                            "phase": "ready",
+                            "model": installed.model,
+                            "endpoint": f"unix:{socket_path}",
+                            "max_context_tokens": 65536,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return proc
+
+            models = router.Models(
+                spawn,
+                lambda: [a, b],
+                root / "m.sock",
+                root / "m.json",
+                root / "own.json",
+            )
+            models.start(a)
+            self.assertEqual(started, ["a/one"])
+            with self.assertRaises(router.SwitchFailed) as caught:
+                models.acquire("b/bad")
+            self.assertIn("unsupported checkpoint format", str(caught.exception))
+            # Rolled back cleanly to a/one instead of crashing the request handler.
+            self.assertEqual(started, ["a/one", "a/one"])
+            self.assertEqual(models.loaded, a)
+            models.close()
+
 
 if __name__ == "__main__":
     unittest.main()

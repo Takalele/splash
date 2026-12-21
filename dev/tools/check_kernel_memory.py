@@ -213,6 +213,7 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "each thread rewrites the two values of its own pair",
     ),
     ("pixtral_swiglu", "gate", "each thread rewrites its own element"),
+    ("trellis_swiglu_mul", "up", "each thread rewrites its own element"),
     (
         "sparse_select_thresh* sparse_select_refine_* sparse_select_gather*",
         "scratch",
