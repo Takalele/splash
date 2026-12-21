@@ -785,6 +785,55 @@ class LauncherTest(unittest.TestCase):
             with self.subTest(argv=bad), self.assertRaises(launcher.ArgumentRefusal):
                 launcher.parse_args(bad)
 
+    def test_spawn_adapts_resident_nemochonk_options(self):
+        from install import launcher
+
+        args = launcher.parse_args(
+            [
+                "serve",
+                "--model",
+                "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
+                "--switch-models",
+                "--kv-format",
+                "nvfp4",
+                "--max-concurrent-requests",
+                "8",
+                "--persistent-cache",
+                "--cache-dir",
+                "/tmp/splash-cache",
+                "--max-cache-disk",
+                "128G",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nemo = root / "nemochonk"
+            nemo.mkdir()
+            (nemo / "model.json").write_text(
+                json.dumps({"family": "NemoChonk-Nano-95B-A7B"}), encoding="utf-8"
+            )
+            commands = []
+
+            def fake_popen(command, **_kwargs):
+                commands.append(list(command))
+                return mock.Mock()
+
+            spawn = router._spawner(args, cache_slots=lambda _installed: 2)
+            with mock.patch("subprocess.Popen", side_effect=fake_popen):
+                spawn(
+                    router.Installed("NemoChonk-oQ3h", nemo),
+                    "/tmp/s.sock",
+                    Path("/tmp/r.json"),
+                )
+            cmd = commands[0]
+            self.assertIn("--kv-format=bf16", cmd)
+            self.assertIn("--max-cache-disk=0", cmd)
+            # 4 is the default --max-concurrent-requests, so serve_argv omits it.
+            self.assertFalse(any(a.startswith("--max-concurrent-requests") for a in cmd))
+            self.assertNotIn("--persistent-cache", cmd)
+            self.assertFalse(any(a.startswith("--cache-dir") for a in cmd))
+            self.assertNotIn("--cache-model-slots", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()
