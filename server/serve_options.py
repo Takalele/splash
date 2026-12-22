@@ -1033,6 +1033,18 @@ SERVE_OPTIONS = (
         needs="reasoning_switch",
     ),
     ServeOption(
+        "--cache-preserving-reasoning",
+        "api",
+        dict(
+            action="store_true",
+            default=False,
+            help="keep the system prompt's reasoning effort fixed so changing "
+            "reasoning_effort mid-conversation preserves the prefix KV cache; "
+            "per-turn effort changes are appended as a late system hint instead",
+        ),
+        needs="reasoning_switch",
+    ),
+    ServeOption(
         "--thinking-token-budget",
         "api",
         dict(

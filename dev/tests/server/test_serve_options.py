@@ -106,6 +106,10 @@ OPTIONS = {
         {**{effort: effort for effort in REASONING_EFFORTS}, "off": "none"},
         ("", "turbo", "XHIGH"),
     ),
+    "--cache-preserving-reasoning": (
+        [(["--cache-preserving-reasoning"], True)],
+        [["--cache-preserving-reasoning=yes"]],
+    ),
     "--thinking-token-budget": values(
         "--thinking-token-budget", {"0": 0, "4096": 4096}, ("-1", "1.5", "many")
     ),

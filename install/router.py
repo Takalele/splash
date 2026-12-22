@@ -674,12 +674,14 @@ class Models:
         announce_served_name=False,
         family_report=None,
         default_model=None,
+        reload_overrides=None,
     ):
         self._spawn = spawn
         self._catalog = catalog
         self.socket_path = str(socket_path)
         self.record = Path(record)
         self.default_model = default_model
+        self._reload_overrides = reload_overrides
         # The router's own, which the app follows.
         self._own_record = own_record
         self.max_context = _positive_int(max_context)
@@ -691,6 +693,7 @@ class Models:
         self._process = None
         # The model loaded, or loading; None before the first start.
         self.loaded = None
+        self._loaded_signature = None
         # The model a switch under way starts; None while none is.
         self.target = None
         self.ready = False
@@ -745,6 +748,42 @@ class Models:
             return bool(per_model["announce_served_name"])
         return self.announce_served_name
 
+    def _model_signature(self, installed):
+        """Stable fingerprint of the effective per-model settings for `installed`."""
+        per = self.overrides.for_model(installed.model)
+        aliases = self.aliases.for_model(installed.model)
+        return (
+            installed.model,
+            str(installed.link),
+            bool(installed.language_only),
+            bool(installed.local_source),
+            aliases,
+            self.announces_alias(installed),
+            tuple((key, repr(per[key])) for key in sorted(per)),
+            str(self.overrides.models_dir_for(installed.model) or ""),
+            str(self.overrides.local_dir_for(installed.model) or ""),
+        )
+
+    def maybe_reload(self):
+        """Hot-reload --switch-config if it changed on disk."""
+        if self._reload_overrides is None:
+            return False
+        updated = self._reload_overrides()
+        if updated is None:
+            return False
+        with self._condition:
+            old = self.overrides
+            for model_id in set(old.options) | set(updated.options):
+                if old.for_model(model_id).get("max_context") != updated.for_model(
+                    model_id
+                ).get("max_context"):
+                    self._known_contexts.pop(model_id, None)
+                    for alias in old.aliases.for_model(model_id):
+                        self._known_contexts.pop(alias, None)
+            self.overrides = updated
+            self.aliases = updated.aliases
+        return True
+
     def installed(self):
         return self._catalog()
 
@@ -764,20 +803,33 @@ class Models:
 
     def acquire(self, name):
         """Hold the loaded server for a request that names `name`, switching
-        to the model it names first where that is another installed one.
+        to the model it names first where that is another installed one (or
+        reloading the active model if its settings in --switch-config changed).
         SwitchFailed where the switch fails."""
+        self.maybe_reload()
         wanted = self.find(name)
         with self._condition:
             while True:
                 if self.closed:
                     raise SwitchFailed(_stopping())
                 if self.target is None:
-                    if self.ready and wanted in (None, self.loaded):
+                    # Another model, or the loaded one again where its
+                    # server ended or its hot-reloaded config changed, or
+                    # the default model on lazy start.
+                    goal = wanted or (
+                        self.find(self.loaded.model) or self.loaded
+                        if self.loaded is not None
+                        else self.default_model
+                    )
+                    if (
+                        self.ready
+                        and self.loaded is not None
+                        and goal is not None
+                        and goal.model == self.loaded.model
+                        and self._model_signature(goal) == self._loaded_signature
+                    ):
                         self._active += 1
                         return
-                    # Another model, or the loaded one again where its
-                    # server ended, or the default model on lazy start.
-                    goal = wanted or self.loaded or self.default_model
                     if goal is None:
                         raise SwitchFailed(
                             serve_record.failure(
@@ -824,7 +876,7 @@ class Models:
                 return
             except SwitchFailed as error:
                 failure = error
-            if fallback is None or fallback == installed:
+            if fallback is None or fallback.model == installed.model:
                 raise failure
             diagnostics.print_line(
                 f"Switch to {installed.model} failed: {failure}; "
@@ -857,7 +909,9 @@ class Models:
 
     def _launch(self, installed):
         with self._condition:
+            signature = self._model_signature(installed)
             self.loaded = installed
+            self._loaded_signature = None
             self.ready = False
         diagnostics.print_line(f"Loading · {installed.model}")
         serve_record.entered(self._own_record, "loading")
@@ -907,6 +961,7 @@ class Models:
             time.sleep(POLL_SECONDS)
         with self._condition:
             self.ready = True
+            self._loaded_signature = signature
             self.served.add(installed.model)
         serve_record.ready(self._own_record)
         diagnostics.print_line(f"Ready · {installed.model}")
@@ -1085,6 +1140,7 @@ class RouterHandler(BaseHTTPRequestHandler):
         installed model, which a request may name to load it. The loaded
         server's answer is passed on where it refuses, as for an API key it
         does not take."""
+        self.models.maybe_reload()
         if not self.models.wait_ready():
             loaded = []
         else:
@@ -1302,6 +1358,7 @@ def _spawner(
     cache_slots=None,
     aliases=None,
     overrides=None,
+    get_overrides=None,
     family_report=None,
 ):
     """Start the server of a model as `splash serve --model` runs it, its
@@ -1326,6 +1383,7 @@ def _spawner(
     families_by_name = family_report or {}
 
     def spawn(installed, socket_path, record):
+        active_overrides = get_overrides() if get_overrides is not None else resolved_overrides
         served = copy.copy(args)
         served.model = installed.model
         served.language_only = installed.language_only
@@ -1335,7 +1393,7 @@ def _spawner(
             import contextlib
 
             served.model_dir = installed.link
-            target_root = resolved_overrides.models_dir_for(installed.model) or getattr(
+            target_root = active_overrides.models_dir_for(installed.model) or getattr(
                 args, "models_dir", None
             ) or paths.MODELS
             with contextlib.ExitStack() as locks:
@@ -1347,7 +1405,7 @@ def _spawner(
             served,
             installed,
             families_by_name.get(family) if family else None,
-            resolved_overrides,
+            active_overrides,
             family_name=family,
         )
         command, environment = launcher._server(served, link, record)
@@ -1403,25 +1461,75 @@ def route(args, first_link, record, *, spawn=None, catalog=None):
     if app := os.environ.get("SPLASH_APP_PID"):
         _watch(int(app))
     models_root = paths.MODELS
+    config_path = getattr(args, "switch_config", None)
+    extra_dirs = (
+        (args.models_dir,) if getattr(args, "models_dir", None) is not None else ()
+    )
     overrides = ModelOverrides.load(
         args.model,
         getattr(args, "served_model_name", ()),
-        config_path=getattr(args, "switch_config", None),
+        config_path=config_path,
         cli_options=getattr(args, "model_option", ()),
-        extra_models_dirs=(
-            (args.models_dir,) if getattr(args, "models_dir", None) is not None else ()
-        ),
+        extra_models_dirs=extra_dirs,
     )
-    scan_roots = (models_root, *overrides.models_dirs)
+    reload_lock = threading.Lock()
+    config_state = {"stamp": None, "raw": None}
+    if config_path is not None:
+        try:
+            st = Path(config_path).stat()
+            config_state["stamp"] = (st.st_mtime_ns, st.st_size)
+            config_state["raw"] = Path(config_path).read_bytes()
+        except OSError:
+            pass
+
+    def reload_overrides():
+        if config_path is None:
+            return None
+        with reload_lock:
+            try:
+                path = Path(config_path)
+                st = path.stat()
+                stamp = (st.st_mtime_ns, st.st_size)
+                if stamp == config_state["stamp"]:
+                    return None
+                raw = path.read_bytes()
+                if raw == config_state["raw"]:
+                    config_state["stamp"] = stamp
+                    return None
+                updated = ModelOverrides.load(
+                    args.model,
+                    getattr(args, "served_model_name", ()),
+                    config_path=path,
+                    cli_options=getattr(args, "model_option", ()),
+                    extra_models_dirs=extra_dirs,
+                )
+            except (OSError, ValueError) as error:
+                config_state["stamp"] = (
+                    (st.st_mtime_ns, st.st_size) if "st" in locals() else None
+                )
+                diagnostics.print_status(
+                    f"Warning · cannot reload {config_path}: {error}; keeping previous config",
+                    error=True,
+                )
+                return None
+            config_state["stamp"] = stamp
+            config_state["raw"] = raw
+            diagnostics.print_status(f"Config reloaded · {path}")
+            return updated
+
+    def current_overrides():
+        return models.overrides if models is not None else overrides
 
     def every():
         if getattr(args, "switch_models", True) is False:
             return [first]
+        active = current_overrides()
+        scan_roots = (models_root, *active.models_dirs)
         found = (
             installed_models_in(
                 scan_roots,
-                preferred_roots=overrides.per_model_models_dir,
-                local_models=overrides.per_model_local_dir,
+                preferred_roots=active.per_model_models_dir,
+                local_models=active.per_model_local_dir,
             )
             if catalog is None
             else catalog()
@@ -1450,6 +1558,7 @@ def route(args, first_link, record, *, spawn=None, catalog=None):
             args,
             cache_slots=cache_slots,
             overrides=overrides,
+            get_overrides=current_overrides,
             family_report=family_report,
         ),
         every,
@@ -1461,6 +1570,7 @@ def route(args, first_link, record, *, spawn=None, catalog=None):
         announce_served_name=getattr(args, "announce_served_name", False),
         family_report=family_report,
         default_model=first,
+        reload_overrides=reload_overrides if config_path is not None else None,
     )
     server = None
     lazy = bool(getattr(args, "lazy_load", False))

@@ -80,7 +80,7 @@ from .output import (
     unmark,
     validate_response_content,
 )
-from .protocol import LEAST_GPU_SHARE_PERCENT, MAX_IMAGE_SPANS
+from .protocol import LEAST_GPU_SHARE_PERCENT, MAX_IMAGE_SPANS, RequestFlag
 from .thinking import ThinkingCodec, ThinkingKeyError, load_thinking_key
 from .tokenization import load_tokenizer
 
@@ -949,7 +949,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             elif kind == "progress":
                 self._prefill_progress = value
                 if on_progress is not None and (
-                    job.flags & wire.RequestFlag.RETURN_PROGRESS
+                    job.flags & RequestFlag.RETURN_PROGRESS
                 ):
                     on_progress(value)
             elif kind == "done":
@@ -1807,6 +1807,7 @@ def main():
             default_thinking_token_budget=args.thinking_token_budget,
             strict_thinking=args.strict_thinking,
             cache_min_tokens=args.cache_min_tokens,
+            cache_preserving_reasoning=args.cache_preserving_reasoning,
         )
         server.app = app
         server.server_activate()

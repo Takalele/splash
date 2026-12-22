@@ -171,14 +171,27 @@ class Tekken:
     def status(self):
         return {"name": self.describe()}
 
-    def render(self, prompt, deadline, turn_openings, add_generation_prompt, images):
+    def render(
+        self,
+        prompt,
+        deadline,
+        turn_openings,
+        add_generation_prompt,
+        images,
+        *,
+        cache_preserving_effort=None,
+    ):
         effort = prompt.template_effort or prompt.reasoning_effort or "none"
         thinking = (
             effort != "none"
             if prompt.enable_thinking is None
             else prompt.enable_thinking
         )
-        level = self.effort_names.get(effort, "low") if thinking else "low"
+        requested_level = self.effort_names.get(effort, "low") if thinking else "low"
+        if cache_preserving_effort is not None:
+            level = self.effort_names.get(cache_preserving_effort, "high")
+        else:
+            level = requested_level
         remaining_request_time(deadline)
         try:
             messages = []
@@ -207,6 +220,17 @@ class Tekken:
                         calls.append({**call, "function": function})
                     message["tool_calls"] = calls
                 messages.append(message)
+            if (
+                cache_preserving_effort is not None
+                and thinking
+                and requested_level != level
+            ):
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": f"Use {effort} reasoning effort for this turn.",
+                    }
+                )
             request = ChatCompletionRequest.from_openai(
                 messages, tools=prompt.tools or None, reasoning_effort=level
             )

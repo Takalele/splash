@@ -275,6 +275,7 @@ class Frontend:
         sampling_defaults=None,
         strict_thinking="off",
         cache_min_tokens=0,
+        cache_preserving_reasoning=False,
     ):
         # What the engine serves, from its Ready (backend.runtime.capabilities):
         # the context follows the latest engine (max_context); its lanes are
@@ -335,6 +336,7 @@ class Frontend:
             raise ValueError("invalid default_thinking_token_budget")
         self.default_thinking_token_budget = default_thinking_token_budget
         self.cache_min_tokens = cache_min_tokens
+        self.cache_preserving_reasoning = bool(cache_preserving_reasoning)
         # Which thinking requests end their thinking only at its close, never
         # at a stop token (--strict-thinking): auto, those that may call a
         # tool; on, every one; off, none.
@@ -1115,6 +1117,11 @@ class Frontend:
                 self.turn_openings,
                 add_generation_prompt,
                 images,
+                cache_preserving_effort=(
+                    self.default_reasoning_effort or "high"
+                    if self.cache_preserving_reasoning
+                    else None
+                ),
             )
         chat_template = self.chat_templates.select(prompt.tools)
         messages, tools, source = prompt.messages, prompt.tools, chat_template.source
@@ -1133,8 +1140,35 @@ class Frontend:
             else:
                 tools = prompt.head_tools
                 source = chat_template.declaring_source
+        effective_effort = prompt.reasoning_effort
+        if (
+            self.cache_preserving_reasoning
+            and chat_template.reads_effort
+            and not self.chat_format.prompt_switches_reasoning
+        ):
+            # Keep the initial system prompt's reasoning effort constant so
+            # mid-conversation effort changes do not invalidate the KV prefix;
+            # append a late system hint at the end when the turn's effort differs.
+            base_effort = self.default_reasoning_effort or "high"
+            requested_effort = prompt.template_effort or prompt.reasoning_effort
+            effective_effort = base_effort
+            if requested_effort is not None and requested_effort != base_effort:
+                if "reasoning strength:" in source.lower():
+                    strength = {
+                        "none": 0,
+                        "minimal": 8,
+                        "low": 8,
+                        "medium": 32,
+                        "high": 256,
+                        "xhigh": 512,
+                        "max": 512,
+                    }.get(requested_effort, 256)
+                    hint = f"Reasoning strength: {strength}."
+                else:
+                    hint = f"Reasoning effort: {requested_effort}."
+                messages = [*messages, {"role": "system", "content": hint}]
         options = template_options(
-            reasoning_effort=prompt.reasoning_effort,
+            reasoning_effort=effective_effort,
             preserve_thinking=prompt.preserve_thinking,
             tools=tools,
             add_generation_prompt=add_generation_prompt,
@@ -1144,6 +1178,12 @@ class Frontend:
             # The template tells the model of the format its answer is held to.
             options["response_format"] = prompt.response_format
         options |= prompt.template_kwargs
+        if (
+            self.cache_preserving_reasoning
+            and chat_template.reads_effort
+            and not self.chat_format.prompt_switches_reasoning
+        ):
+            options["reasoning_effort"] = effective_effort
         with self.latencies.measure("images"):
             images = self._prepare_images(
                 messages, deadline, check_context=check_context

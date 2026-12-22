@@ -73,6 +73,7 @@ UNUSABLE = {
         "--max-image-pixels",
         "--reasoning-effort",
         "--default-reasoning-effort",
+        "--cache-preserving-reasoning",
         "--strict-thinking",
         "--loop-adapter",
     },

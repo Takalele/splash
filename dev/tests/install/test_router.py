@@ -916,6 +916,128 @@ class LauncherTest(unittest.TestCase):
         handler._error(503, "cannot load model", "model_load_failed")
         handler.wfile.write.assert_not_called()
 
+    def test_hot_reload_updates_aliases_and_restarts_changed_active_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a = router.Installed("a/one", root / "a")
+            b = router.Installed("b/two", root / "b")
+            cfg = root / "models.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "models": {
+                            "a/one": {"served-model-name": "One", "decode-gap": 500},
+                            "b/two": {"served-model-name": "Two", "decode-gap": 500},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            current = [router.ModelOverrides.load("a/one", (), config_path=cfg)]
+            last_raw = [cfg.read_bytes()]
+
+            def reload_cb():
+                raw = cfg.read_bytes()
+                if raw == last_raw[0]:
+                    return None
+                try:
+                    updated = router.ModelOverrides.load("a/one", (), config_path=cfg)
+                except ValueError:
+                    return None
+                last_raw[0] = raw
+                current[0] = updated
+                return updated
+
+            launches = []
+
+            def spawn(installed, socket_path, record_path):
+                launches.append(
+                    (
+                        installed.model,
+                        dict(current[0].for_model(installed.model)),
+                    )
+                )
+                proc = mock.Mock()
+                proc.pid = 200 + len(launches)
+                proc.poll.return_value = None
+                Path(record_path).write_text(
+                    json.dumps(
+                        {
+                            "pid": proc.pid,
+                            "phase": "ready",
+                            "model": installed.model,
+                            "endpoint": f"unix:{socket_path}",
+                            "max_context_tokens": 65536,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return proc
+
+            models = router.Models(
+                spawn,
+                lambda: [a, b],
+                root / "m.sock",
+                root / "m.json",
+                root / "own.json",
+                overrides=current[0],
+                reload_overrides=reload_cb,
+            )
+            models.start(a)
+            self.assertEqual(len(launches), 1)
+            self.assertEqual(launches[-1][1]["decode_gap"], 500)
+
+            # 1. Editing only b/two must NOT restart active a/one.
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "models": {
+                            "a/one": {"served-model-name": "One", "decode-gap": 500},
+                            "b/two": {
+                                "served-model-name": "TwoNew",
+                                "decode-gap": 5000,
+                                "cache-preserving-reasoning": True,
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            models.acquire("One")
+            models.release()
+            self.assertEqual(len(launches), 1)
+            self.assertEqual(models.find("TwoNew"), b)
+
+            # 2. Invalid JSON keeps previous config without crashing.
+            cfg.write_text("{broken json", encoding="utf-8")
+            models.acquire("One")
+            models.release()
+            self.assertEqual(len(launches), 1)
+
+            # 3. Editing active a/one reloads it on the next request.
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "models": {
+                            "a/one": {
+                                "served-model-name": "One",
+                                "decode-gap": 5000,
+                                "cache-preserving-reasoning": True,
+                            },
+                            "b/two": {"served-model-name": "TwoNew", "decode-gap": 5000},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            models.acquire("One")
+            models.release()
+            self.assertEqual(len(launches), 2)
+            self.assertEqual(launches[-1][0], "a/one")
+            self.assertEqual(launches[-1][1]["decode_gap"], 5000)
+            self.assertTrue(launches[-1][1]["cache_preserving_reasoning"])
+            models.close()
+
 
 if __name__ == "__main__":
     unittest.main()
