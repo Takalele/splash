@@ -2359,7 +2359,7 @@ void trellisRoutedExperts(MetalBackend &backend) {
         g.add("gguf_rotate_bits_b256", {(staged && rows >= 2u) ? groupedXBuf : xBuf, expSignsBuf, rotBuf},
               TrellisRotationParams{LATENT_WIDTH, sumsOff, 0u}, {LATENT_WIDTH / expRot, rotRows, 1},
               {trellis_rotation_threads(expRot), 1, 1});
-        const LatentTrellisParams ep{code, rows, sumsOff, expRot};
+        const LatentTrellisParams ep{code, rows, sumsOff, expRot, 0u, 0u};
         const char *expK = staged ? "latent_trellis_expand_s32" : "latent_trellis_expand_w32";
         if (rows == 1u)
           g.add(expK, {rotBuf, expTilesBuf, expSignsBuf, expScalesBuf, routesBuf, groupedBuf, tileDescsBuf,
@@ -2374,7 +2374,7 @@ void trellisRoutedExperts(MetalBackend &backend) {
 
         g.add("latent_trellis_rotate_contract", {hiddenBuf, conSignsBuf, routesBuf, groupedBuf, contractSumsBuf}, rows,
               {1, count, 1}, {trellis_rotation_threads(LATENT_HIDDEN), 1, 1});
-        const LatentTrellisParams cp{code, rows, 0u, conRot};
+        const LatentTrellisParams cp{code, rows, 0u, conRot, 0u, 0u};
         const char *conK = staged ? "latent_trellis_contract_s32" : "latent_trellis_contract_w32";
         if (rows == 1u)
           g.add(conK, {hiddenBuf, conTilesBuf, conSignsBuf, conScalesBuf, routesBuf, groupedBuf, tileDescsBuf,
@@ -2400,6 +2400,312 @@ void trellisRoutedExperts(MetalBackend &backend) {
       }
     }
   }
+}
+
+void sparseQ4KvAttention(MetalBackend &backend) {
+  // Verify sparse_quantize_q4 / _batch and sparse_mqa_q4 / _split / _batch
+  // against exact BF16 attention on realistic random K, V, Q values across
+  // non-split, split-K, and multi-lane batched paths.
+  constexpr uint32_t seqLen = 512u; // > SPARSE_MQA_SPLIT_KEYS (256) so split-K triggers!
+  constexpr uint32_t page = SPLASH_TARGET_KV_BLOCK_TOKENS;
+  constexpr uint32_t pagesPerLane = (seqLen + page - 1u) / page;
+  constexpr uint32_t lanes = 2u;
+  constexpr uint32_t totalPages = lanes * pagesPerLane;
+  constexpr uint32_t totalPos = totalPages * page;
+  constexpr uint32_t width = SPARSE_MQA_WIDTH;
+  constexpr uint32_t query = SPARSE_QUERY_HEADS * width;
+
+  std::mt19937 rng(0x51344b56u);
+  auto randVal = [&]() -> uint16_t { return roundBfloat16(float(int(rng() % 201) - 100) / 100.0f); };
+
+  const auto kIn = sharedBuffer(backend, size_t{lanes} * seqLen * width * 2u);
+  const auto vIn = sharedBuffer(backend, size_t{lanes} * seqLen * width * 2u);
+  for (size_t i = 0; i < size_t{lanes} * seqLen * width; ++i) {
+    bits(kIn)[i] = randVal();
+    bits(vIn)[i] = randVal();
+  }
+
+  // Reversed page tables per lane to exercise non-identity paging.
+  std::vector<MetalBuffer> lanePages;
+  for (uint32_t l = 0; l < lanes; ++l) {
+    auto pt = sharedBuffer(backend, pagesPerLane * 4u);
+    auto *p = static_cast<uint32_t *>(pt.contents());
+    for (uint32_t i = 0; i < pagesPerLane; ++i) p[i] = l * pagesPerLane + (pagesPerLane - 1u - i);
+    lanePages.push_back(std::move(pt));
+  }
+
+  // Allocate BF16 and Q4 caches.
+  const auto kBf16 = zeros(backend, size_t{totalPos} * width * 2u);
+  const auto vBf16 = zeros(backend, size_t{totalPos} * width * 2u);
+  const auto kQ4 = zeros(backend, size_t{totalPos} * (width / 2u));
+  const auto ksQ4 = zeros(backend, size_t{totalPos} * (width / 32u) * 4u);
+  const auto vQ4 = zeros(backend, size_t{totalPos} * (width / 2u));
+  const auto vsQ4 = zeros(backend, size_t{totalPos} * (width / 32u) * 4u);
+
+  // Fill lane 0 via single-lane kernels, lane 1 first (seqLen-1) via single-lane and last token via batched kernel.
+  {
+    CommandGraph g;
+    for (uint32_t l = 0; l < lanes; ++l) {
+      const uint32_t n = (l == 0) ? seqLen : (seqLen - 1u);
+      auto kView = backend.view(kIn, size_t{l} * seqLen * width * 2u, size_t{n} * width * 2u);
+      auto vView = backend.view(vIn, size_t{l} * seqLen * width * 2u, size_t{n} * width * 2u);
+      g.add("sparse_store", {kView, kBf16, lanePages[l]}, SparseRows{0u, n, width, 1u, 0u}, {n * width / 256u, 1, 1});
+      g.add("sparse_store", {vView, vBf16, lanePages[l]}, SparseRows{0u, n, width, 1u, 0u}, {n * width / 256u, 1, 1});
+      g.add("sparse_quantize_q4", {kView, kQ4, ksQ4, lanePages[l]}, SparseRows{0u, n, width, 1u, 0u},
+            {n * (width / 32u), 1, 1}, {32, 1, 1});
+      g.add("sparse_quantize_q4", {vView, vQ4, vsQ4, lanePages[l]}, SparseRows{0u, n, width, 1u, 0u},
+            {n * (width / 32u), 1, 1}, {32, 1, 1});
+    }
+    // Write last token of lane 1 with sparse_quantize_q4_batch & sparse_store_batch.
+    auto ptList = std::make_shared<std::vector<MetalBuffer>>(lanePages);
+    SparseBatchRows bm{1u, width, 1u, 0u, {}};
+    bm.row[0] = {seqLen - 1u, 1u, 0u, 0u};
+    auto kLast = backend.view(kIn, (size_t{1} * seqLen + seqLen - 1u) * width * 2u, width * 2u);
+    auto vLast = backend.view(vIn, (size_t{1} * seqLen + seqLen - 1u) * width * 2u, width * 2u);
+    g.add("sparse_store_batch", {kLast, kBf16}, bm, {width / 256u, 1, 1});
+    g.addresses(ptList);
+    g.add("sparse_store_batch", {vLast, vBf16}, bm, {width / 256u, 1, 1});
+    g.addresses(ptList);
+    g.add("sparse_quantize_q4_batch", {kLast, kQ4, ksQ4}, bm, {width / 32u, 1, 1}, {32, 1, 1});
+    g.addresses(ptList);
+    g.add("sparse_quantize_q4_batch", {vLast, vQ4, vsQ4}, bm, {width / 32u, 1, 1}, {32, 1, 1});
+    g.addresses(ptList);
+    static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+  }
+
+  // Test single-lane non-split + split-K and multi-lane batched non-split + split-K.
+  constexpr uint32_t qRows = 2u;
+  const auto q = sharedBuffer(backend, size_t{qRows} * query * 2u);
+  for (size_t i = 0; i < size_t{qRows} * query; ++i) bits(q)[i] = randVal();
+  const auto dummyPos = zeros(backend, size_t{qRows} * SPARSE_KEYS * 4u);
+  const auto outBf16 = sharedBuffer(backend, size_t{qRows} * query * 2u);
+  const auto outQ4 = sharedBuffer(backend, size_t{qRows} * query * 2u);
+  const auto outQ4Split = sharedBuffer(backend, size_t{qRows} * query * 2u);
+  const auto partials = sharedBuffer(backend, size_t{qRows} * 4u * query * 4u);
+  const auto meta = sharedBuffer(backend, size_t{qRows} * 4u * SPARSE_QUERY_HEADS * 8u);
+
+  auto checkClose = [&](const MetalBuffer &refBuf, const MetalBuffer &gotBuf, uint32_t rows, float maxTol,
+                        const char *label) {
+    double maxDiff = 0.0;
+    for (size_t i = 0; i < size_t{rows} * query; ++i) {
+      const float r = widenBfloat16(bits(refBuf)[i]);
+      const float g = widenBfloat16(bits(gotBuf)[i]);
+      require(std::isfinite(g), label);
+      maxDiff = std::max(maxDiff, std::abs(double(g) - double(r)));
+    }
+    if (maxDiff > maxTol)
+      throw std::runtime_error(std::string(label) + ": maxDiff=" + std::to_string(maxDiff) + " > " +
+                               std::to_string(maxTol));
+  };
+
+  // Single-lane (lane 0, pos = seqLen - 2, rows = 2 -> end = seqLen = 512).
+  {
+    const SparseRows sr{seqLen - qRows, qRows, seqLen, 1u, 0u};
+    const SparseRows srs{seqLen - qRows, qRows, seqLen, 2u, 0u};
+    CommandGraph g;
+    g.add("sparse_mqa_bf16", {q, kBf16, vBf16, dummyPos, outBf16, lanePages[0]}, sr, {1, qRows, 1}, {128, 1, 1});
+    g.add("sparse_mqa_q4", {q, kQ4, ksQ4, vQ4, vsQ4, dummyPos, outQ4, lanePages[0]}, sr, {1, qRows, 1}, {128, 1, 1});
+    g.add("sparse_mqa_split_q4", {q, kQ4, ksQ4, vQ4, vsQ4, dummyPos, partials, meta, lanePages[0]}, srs, {2, qRows, 1},
+          {128, 1, 1});
+    g.add("sparse_mqa_reduce", {partials, meta, outQ4Split}, srs, {SPARSE_QUERY_HEADS, qRows, 1}, {width, 1, 1});
+    static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+    checkClose(outBf16, outQ4, qRows, 0.08f, "sparse_mqa_q4 vs bf16");
+    checkClose(outQ4, outQ4Split, qRows, 0.02f, "sparse_mqa_split_q4 vs single-split q4");
+  }
+
+  // Multi-lane batched (row 0 on lane 0 at pos 511, row 1 on lane 1 at pos 511).
+  {
+    auto ptList = std::make_shared<std::vector<MetalBuffer>>(lanePages);
+    SparseBatchRows bm{qRows, 0u, 1u, 0u, {}};
+    bm.row[0] = {seqLen - 1u, 0u, 0u, 0u};
+    bm.row[1] = {seqLen - 1u, 1u, 1u, 0u};
+    SparseBatchRows bms = bm;
+    bms.splits = 2u;
+    CommandGraph g;
+    g.add("sparse_mqa_bf16_batch", {q, kBf16, vBf16, dummyPos, outBf16}, bm, {1, qRows, 1}, {128, 1, 1});
+    g.addresses(ptList);
+    g.add("sparse_mqa_q4_batch", {q, kQ4, ksQ4, vQ4, vsQ4, dummyPos, outQ4}, bm, {1, qRows, 1}, {128, 1, 1});
+    g.addresses(ptList);
+    g.add("sparse_mqa_split_q4_batch", {q, kQ4, ksQ4, vQ4, vsQ4, dummyPos, partials, meta}, bms, {2, qRows, 1},
+          {128, 1, 1});
+    g.addresses(ptList);
+    g.add("sparse_mqa_reduce", {partials, meta, outQ4Split}, SparseRows{0u, qRows, 0u, 2u, 0u},
+          {SPARSE_QUERY_HEADS, qRows, 1}, {width, 1, 1});
+    static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+    checkClose(outBf16, outQ4, qRows, 0.08f, "sparse_mqa_q4_batch vs bf16_batch");
+    checkClose(outQ4, outQ4Split, qRows, 0.02f, "sparse_mqa_split_q4_batch vs q4_batch");
+  }
+}
+
+void trellisStreamedExperts(MetalBackend &backend) {
+  // Verify bit-exact parity between streamed Trellis routed experts (LatentExpertStore
+  // reading raw FITQ tq_words from disk and unpacking on the fly) and resident Trellis
+  // routed experts across rows = 1 (2-way split decode) and rows = 19 (multi-row grouped).
+  namespace fs = std::filesystem;
+  const fs::path file = fs::temp_directory_path() / ("splash-trellis-stream-" + std::to_string(getpid()) + ".bin");
+  struct Guard {
+    fs::path p;
+    ~Guard() { std::error_code ec; fs::remove(p, ec); }
+  } guard{file};
+
+  constexpr uint32_t code = TrellisT2p5;
+  constexpr uint32_t uniqueExperts = 8u;
+  constexpr uint32_t expRot = 256u, conRot = 4096u;
+  const uint64_t expTileWords = uint64_t{LATENT_HIDDEN} * LATENT_WIDTH / 256u * code;
+  const uint64_t conTileWords = uint64_t{LATENT_WIDTH} * LATENT_HIDDEN / 256u * code;
+  const uint64_t expBytes = expTileWords * sizeof(uint32_t);
+  const uint64_t conBytes = conTileWords * sizeof(uint32_t);
+  const uint64_t slotStride = (expBytes + conBytes + 15u) & ~uint64_t{15u};
+  const uint32_t expSignU32 = (LATENT_WIDTH + LATENT_HIDDEN) / 32u;
+  const uint32_t conSignU32 = (LATENT_HIDDEN + LATENT_WIDTH) / 32u;
+
+  std::mt19937 rng(0x74727374u);
+
+  // Resident full 512-expert buffers (experts 8..511 mirror e % 8).
+  const auto expTilesRes = sharedBuffer(backend, uniqueExperts * expBytes);
+  const auto conTilesRes = sharedBuffer(backend, uniqueExperts * conBytes);
+  const auto expSignsBuf = sharedBuffer(backend, LATENT_EXPERTS * expSignU32 * 4u);
+  const auto expScalesBuf = sharedBuffer(backend, LATENT_EXPERTS * LATENT_HIDDEN * 4u);
+  const auto conSignsBuf = sharedBuffer(backend, LATENT_EXPERTS * conSignU32 * 4u);
+  const auto conScalesBuf = sharedBuffer(backend, LATENT_EXPERTS * LATENT_WIDTH * 4u);
+
+  std::vector<uint32_t> sharedExpIn(LATENT_WIDTH / 32u);
+  for (auto &s : sharedExpIn) s = rng();
+
+  // Write raw striped FITQ tq_words for uniqueExperts into temp file: [w1_0..7, w2_0..7].
+  {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    std::vector<uint32_t> rawW1(uniqueExperts * expTileWords);
+    std::vector<uint32_t> rawW2(uniqueExperts * conTileWords);
+    for (uint32_t e = 0; e < uniqueExperts; ++e) {
+      std::vector<uint32_t> eFitq(expTileWords), cFitq(conTileWords);
+      for (auto &w : eFitq) w = rng();
+      for (auto &w : cFitq) w = rng();
+      // Pack into striped oQh v2 on-disk format by reversing unpack or directly generating striped words:
+      // Actually we can fill random raw striped words on disk and run unpackTrellisWordsInPlace on the resident copy!
+      std::memcpy(rawW1.data() + e * expTileWords, eFitq.data(), expBytes);
+      std::memcpy(rawW2.data() + e * conTileWords, cFitq.data(), conBytes);
+      std::memcpy(static_cast<uint8_t *>(expTilesRes.contents()) + e * expBytes, eFitq.data(), expBytes);
+      std::memcpy(static_cast<uint8_t *>(conTilesRes.contents()) + e * conBytes, cFitq.data(), conBytes);
+      splash::model::unpackTrellisWordsInPlace(static_cast<uint32_t *>(expTilesRes.contents()) + e * expTileWords,
+                                               LATENT_WIDTH, LATENT_HIDDEN / 16u, code);
+      splash::model::unpackTrellisWordsInPlace(static_cast<uint32_t *>(conTilesRes.contents()) + e * conTileWords,
+                                               LATENT_HIDDEN, LATENT_WIDTH / 16u, code);
+    }
+    out.write(reinterpret_cast<const char *>(rawW1.data()), static_cast<std::streamsize>(rawW1.size() * 4u));
+    out.write(reinterpret_cast<const char *>(rawW2.data()), static_cast<std::streamsize>(rawW2.size() * 4u));
+  }
+
+  for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) {
+    auto *es = static_cast<uint32_t *>(expSignsBuf.contents()) + e * expSignU32;
+    std::copy(sharedExpIn.begin(), sharedExpIn.end(), es);
+    for (uint32_t i = LATENT_WIDTH / 32u; i < expSignU32; ++i) es[i] = rng();
+    auto *cs = static_cast<uint32_t *>(conSignsBuf.contents()) + e * conSignU32;
+    for (uint32_t i = 0; i < conSignU32; ++i) cs[i] = rng();
+    auto *esc = static_cast<float *>(expScalesBuf.contents()) + e * LATENT_HIDDEN;
+    for (uint32_t i = 0; i < LATENT_HIDDEN; ++i) esc[i] = (8.0f + float(rng() % 24)) / 32768.0f;
+    auto *csc = static_cast<float *>(conScalesBuf.contents()) + e * LATENT_WIDTH;
+    for (uint32_t i = 0; i < LATENT_WIDTH; ++i) csc[i] = (8.0f + float(rng() % 24)) / 32768.0f;
+  }
+
+  auto weightSrc = std::make_shared<splash::model::WeightSource>(file);
+  std::vector<std::vector<splash::model::LatentExpertSource>> layers(1);
+  layers[0].resize(LATENT_EXPERTS);
+  const uint64_t w2Base = uniqueExperts * expBytes;
+  for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) {
+    const uint32_t u = e % uniqueExperts;
+    layers[0][e].trellisW1 = {weightSrc.get(), uint64_t{u} * expBytes, expBytes, code};
+    layers[0][e].trellisW2 = {weightSrc.get(), w2Base + uint64_t{u} * conBytes, conBytes, code};
+  }
+  splash::model::LatentExpertStoreOptions opts;
+  opts.memoryBytes = splash::model::LatentExpertStore::minimumBytes(1u, slotStride);
+  opts.floorBytes = opts.memoryBytes;
+  splash::model::LatentExpertStore store(backend, std::move(layers), weightSrc, std::move(opts));
+  require(store.slotStride() == slotStride, "unexpected Trellis LatentExpertStore slotStride");
+
+  for (const uint32_t rows : {1u, 19u}) {
+    const uint32_t count = rows * LATENT_ROUTES;
+    const auto xBuf = sharedBuffer(backend, size_t{rows} * LATENT_WIDTH * 2u);
+    const auto routesBuf = sharedBuffer(backend, count * 4u);
+    const auto groupedBuf = sharedBuffer(backend, count * 4u);
+    const auto tileDescsBuf = sharedBuffer(backend, (2u + count / 32u + LATENT_EXPERTS) * 16u);
+    const auto groupedXBuf = sharedBuffer(backend, size_t{count} * LATENT_WIDTH * 2u);
+    const auto contractSumsBuf = sharedBuffer(backend, size_t{count} * 4u);
+    const auto hiddenRes = sharedBuffer(backend, size_t{count} * LATENT_HIDDEN * 2u);
+    const auto outRes = sharedBuffer(backend, size_t{count} * LATENT_WIDTH * 2u);
+    const auto hiddenStr = sharedBuffer(backend, size_t{count} * LATENT_HIDDEN * 2u);
+    const auto outStr = sharedBuffer(backend, size_t{count} * LATENT_WIDTH * 2u);
+
+    for (size_t i = 0; i < size_t{rows} * LATENT_WIDTH; ++i)
+      bits(xBuf)[i] = roundBfloat16(float(int(rng() % 65) - 32) / 32.0f);
+    auto *rIds = static_cast<uint32_t *>(routesBuf.contents());
+    for (uint32_t i = 0; i < count; ++i) rIds[i] = rng() % uniqueExperts;
+
+    const bool staged = backend.capabilities().gpuClass() == splash::GpuClass::Apple9;
+    const uint32_t threads = staged ? 256u : 128u;
+    const uint32_t maxTiles = count / 32u + LATENT_EXPERTS;
+    const uint32_t rotRows = (staged && rows >= 2u) ? count : rows;
+    const uint32_t sumsOff = uint32_t((size_t{rotRows} * LATENT_WIDTH * 2u + 15u) & ~size_t{15u});
+    const uint64_t rotBytes = sumsOff + size_t{rotRows} * (LATENT_WIDTH / expRot) * 4u;
+    const auto rotBuf = sharedBuffer(backend, rotBytes);
+
+    struct GroupParams {
+      uint32_t count, maxRows, expandGridX, contractGridX;
+    };
+    auto run = [&](bool streamed, const MetalBuffer &hOut, const MetalBuffer &yOut) {
+      CommandGraph g;
+      if (rows >= 2u) {
+        g.add("latent_group", {routesBuf, groupedBuf, tileDescsBuf},
+              GroupParams{count, 32u, LATENT_HIDDEN / TRELLIS_OUTPUT_BLOCK, LATENT_WIDTH / TRELLIS_OUTPUT_BLOCK},
+              {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+      }
+      if (streamed) store.addLoad(g, 0u, rows, rows > 1u, routesBuf, tileDescsBuf);
+      if (staged && rows >= 2u) g.add("latent_gather_x", {xBuf, groupedBuf, groupedXBuf}, {count, 1, 1}, {128, 1, 1});
+      g.add("gguf_rotate_bits_b256", {(staged && rows >= 2u) ? groupedXBuf : xBuf, expSignsBuf, rotBuf},
+            TrellisRotationParams{LATENT_WIDTH, sumsOff, 0u}, {LATENT_WIDTH / expRot, rotRows, 1},
+            {trellis_rotation_threads(expRot), 1, 1});
+      const auto slots = store.slotTable(0u);
+      const auto chunks = store.liveChunks();
+      const LatentTrellisParams ep{code, rows, sumsOff, expRot, streamed ? uint32_t(slotStride) : 0u, 0u};
+      const char *expK = staged ? (streamed ? "latent_trellis_expand_s32_stream" : "latent_trellis_expand_s32")
+                                : (streamed ? "latent_trellis_expand_w32_stream" : "latent_trellis_expand_w32");
+      if (rows == 1u)
+        g.add(expK, {rotBuf, streamed ? slots : expTilesRes, expSignsBuf, expScalesBuf, routesBuf, groupedBuf,
+                     tileDescsBuf, contractSumsBuf, hOut},
+              ep, {LATENT_HIDDEN / TRELLIS_OUTPUT_BLOCK, LATENT_ROUTES, 1}, {threads, 1, 1});
+      else
+        g.add(expK, {rotBuf, streamed ? slots : expTilesRes, expSignsBuf, expScalesBuf, routesBuf, groupedBuf,
+                     tileDescsBuf, contractSumsBuf, hOut},
+              ep, {LATENT_HIDDEN / TRELLIS_OUTPUT_BLOCK, maxTiles, 1}, splash::metal::IndirectGrid{tileDescsBuf, 0},
+              {threads, 1, 1});
+      if (streamed) g.addresses(chunks);
+      g.specialize({{GGUF_CONSTANT_FORMAT0, code}, {GGUF_CONSTANT_FORMAT1, code}, {GGUF_CONSTANT_FORMAT2, code}});
+
+      g.add("latent_trellis_rotate_contract", {hOut, conSignsBuf, routesBuf, groupedBuf, contractSumsBuf}, rows,
+            {1, count, 1}, {trellis_rotation_threads(LATENT_HIDDEN), 1, 1});
+      const LatentTrellisParams cp{code, rows, 0u, conRot, streamed ? uint32_t(slotStride) : 0u, uint32_t(expBytes)};
+      const char *conK = staged ? (streamed ? "latent_trellis_contract_s32_stream" : "latent_trellis_contract_s32")
+                                : (streamed ? "latent_trellis_contract_w32_stream" : "latent_trellis_contract_w32");
+      if (rows == 1u)
+        g.add(conK, {hOut, streamed ? slots : conTilesRes, conSignsBuf, conScalesBuf, routesBuf, groupedBuf,
+                     tileDescsBuf, contractSumsBuf, yOut},
+              cp, {LATENT_WIDTH / TRELLIS_OUTPUT_BLOCK, LATENT_ROUTES, 1}, {threads, 1, 1});
+      else
+        g.add(conK, {hOut, streamed ? slots : conTilesRes, conSignsBuf, conScalesBuf, routesBuf, groupedBuf,
+                     tileDescsBuf, contractSumsBuf, yOut},
+              cp, {LATENT_WIDTH / TRELLIS_OUTPUT_BLOCK, maxTiles, 1}, splash::metal::IndirectGrid{tileDescsBuf, 16},
+              {threads, 1, 1});
+      if (streamed) g.addresses(chunks);
+      g.specialize({{GGUF_CONSTANT_FORMAT0, code}, {GGUF_CONSTANT_FORMAT1, code}, {GGUF_CONSTANT_FORMAT2, code}});
+      static_cast<void>(backend.submitCommandAsync(g.command()).wait());
+    };
+
+    run(false, hiddenRes, outRes);
+    run(true, hiddenStr, outStr);
+    require(std::memcmp(outRes.contents(), outStr.contents(), size_t{count} * LATENT_WIDTH * 2u) == 0,
+            "streamed Trellis routed expert output differs from resident Trellis");
+  }
+  require(store.readBytes() > 0, "streamed Trellis expert store did not read from disk");
 }
 
 void omlxSyntheticInspection() {
@@ -2611,11 +2917,23 @@ void omlxSyntheticInspection() {
   require(splash::model::NemoChonk::isResidentRoot(dir), "isResidentRoot rejected oMLX mistral_large5");
   splash::model::NemoChonk::inspectOmlx(dir, false);
   splash::model::NemoChonk::inspectOmlx(dir, true);
-  const auto bytesOpt = splash::model::NemoChonk::omlxWeightBytes(dir, false);
-  require(bytesOpt.has_value(), "omlxWeightBytes returned nullopt");
-  const uint64_t bytes = *bytesOpt;
+  const auto statsOpt = splash::model::NemoChonk::omlxWeightStats(dir, false);
+  require(statsOpt.has_value(), "omlxWeightStats returned nullopt");
+  const uint64_t bytes = statsOpt->totalBytes;
   require(bytes > (35ULL << 30) && bytes < (48ULL << 30), "unexpected oQ3h resident weight byte estimate");
-  std::cout << "synthetic oMLX oQ3h inspection passed (" << (bytes >> 20) << " MiB resident)\n";
+  require(statsOpt->expertLayers == 28u, "expected 28 Trellis MoE layers in synthetic oQ3h");
+  const uint64_t expectedSlot =
+      2u * uint64_t{LATENT_HIDDEN / 16u} * (LATENT_WIDTH / 16u) * TrellisT3p5 * sizeof(uint32_t);
+  require(statsOpt->slotStride == expectedSlot, "unexpected oQ3h Trellis expert slotStride");
+  require(statsOpt->expertWordsBytes == 28ULL * LATENT_EXPERTS * expectedSlot,
+          "unexpected oQ3h expertWordsBytes");
+  require(splash::model::NemoChonk::pageBytes(splash::kv::Format::Q4) <
+              splash::model::NemoChonk::pageBytes(splash::kv::Format::Int8) &&
+          splash::model::NemoChonk::pageBytes(splash::kv::Format::Int8) <
+              splash::model::NemoChonk::pageBytes(splash::kv::Format::BFloat16),
+          "unexpected NemoChonk KV page byte ordering across Q4/Int8/BF16");
+  std::cout << "synthetic oMLX oQ3h inspection passed (" << (bytes >> 20) << " MiB resident, "
+            << (statsOpt->expertWordsBytes >> 20) << " MiB streamable experts)\n";
 }
 
 } // namespace
@@ -2643,6 +2961,8 @@ int main(int argc, char **argv) {
     attentionSplitBoundaryParity(backend);
     trellisTrunkAndStrided(backend);
     trellisRoutedExperts(backend);
+    sparseQ4KvAttention(backend);
+    trellisStreamedExperts(backend);
     omlxSyntheticInspection();
     if (argc == 5) {
       verifyExternalDFlash(backend, argv[2], argv[4]);

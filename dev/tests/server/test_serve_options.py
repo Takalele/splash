@@ -396,6 +396,8 @@ class ServeOptionsTests(unittest.TestCase):
                 "65",
                 "--weights",
                 "auto",
+                "--kv-format",
+                "q4_gs32_zpf16",
                 "--expert-memory",
                 "28G",
             ]
@@ -405,7 +407,7 @@ class ServeOptionsTests(unittest.TestCase):
         self.assertEqual(command[3:6], ["1048576", "auto", "0"])
         for flag, value in (
             ("--max-concurrent-requests", "2"),
-            ("--kv-format", "bf16"),
+            ("--kv-format", "q4_gs32_zpf16"),
             ("--expert-memory", str(28 << 30)),
             ("--gpu-share", "65"),
             ("--weights", "auto"),

@@ -560,21 +560,22 @@ struct ResidentDecoder::Sequence final {
 };
 
 uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk,
-                                        uint64_t expertMemoryBytes, bool externalDraft, bool vision) {
-  return NemoChonk::requiredBytes(context, lanes, quantizeTrunk, expertMemoryBytes, externalDraft, vision);
+                                        uint64_t expertMemoryBytes, bool externalDraft, bool vision,
+                                        kv::Format kvFormat) {
+  return NemoChonk::requiredBytes(context, lanes, quantizeTrunk, expertMemoryBytes, externalDraft, vision, kvFormat);
 }
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                                  uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk,
                                  NemoExpertStreaming expertStreaming,
-                                 std::optional<std::filesystem::path> draftDirectory)
+                                 std::optional<std::filesystem::path> draftDirectory, kv::Format kvFormat)
     : lanes_(lanes),
       commandRows_(std::clamp(context, 32u, expertStreaming.memoryBytes ? kStreamedRows : kRows)),
       pages_(NemoChonk::poolPageCount(context, lanes)),
       maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
       liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
       model_(backend, directory, context, commandRows_, imagePatches, lanes, quantizeTrunk, expertStreaming,
-             std::move(draftDirectory)),
+             std::move(draftDirectory), kvFormat),
       laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
 }
@@ -582,7 +583,7 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
 ResidentDecoder::~ResidentDecoder() = default;
 
 uint64_t ResidentDecoder::bytesPerPage(kv::PageForm form) const noexcept {
-  return form == kv::PageForm::Full ? NemoChonk::pageBytes() : 0;
+  return form == kv::PageForm::Full ? NemoChonk::pageBytes(model_.kvFormat()) : 0;
 }
 
 metal::AllocationResult ResidentDecoder::allocateExtent(uint32_t extent, kv::PageForm form) {

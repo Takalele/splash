@@ -137,4 +137,6 @@ struct LatentTrellisParams {
   uint32_t rows;
   uint32_t sums_offset;
   uint32_t block;
+  uint32_t slot_stride;
+  uint32_t tile_offset;
 };

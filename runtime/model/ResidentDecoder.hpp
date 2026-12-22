@@ -21,22 +21,32 @@ public:
   static constexpr uint32_t imagePatchPixels = NemoChonk::imagePatchPixels;
   using ExpertStreaming = NemoExpertStreaming;
   static bool trunkIsQ8(const std::filesystem::path &directory) { return NemoChonk::trunkIsQ8(directory); }
+  static std::optional<OmlxWeightStats> omlxWeightStats(const std::filesystem::path &directory,
+                                                        bool externalDraft = false, bool vision = false) {
+    return NemoChonk::omlxWeightStats(directory, externalDraft, vision);
+  }
   static std::optional<uint64_t> omlxWeightBytes(const std::filesystem::path &directory, bool externalDraft = false,
                                                  bool vision = false) {
     return NemoChonk::omlxWeightBytes(directory, externalDraft, vision);
   }
   static uint64_t minimumExpertMemoryBytes() noexcept { return NemoChonk::minimumExpertMemoryBytes(); }
+  static uint64_t minimumExpertMemoryBytes(uint32_t layers, uint64_t slotStride) noexcept {
+    return NemoChonk::minimumExpertMemoryBytes(layers, slotStride);
+  }
   static uint64_t totalExpertMemoryBytes() noexcept { return NemoChonk::totalExpertMemoryBytes(); }
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                 bool externalDraft = false, bool vision = false) {
-    return NemoChonk::nonExpertBytes(context, lanes, quantizeTrunk, externalDraft, vision);
+                                 bool externalDraft = false, bool vision = false,
+                                 kv::Format kvFormat = kv::Format::Int8) {
+    return NemoChonk::nonExpertBytes(context, lanes, quantizeTrunk, externalDraft, vision, kvFormat);
   }
   static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                uint64_t expertMemoryBytes = 0, bool externalDraft = false, bool vision = false);
+                                uint64_t expertMemoryBytes = 0, bool externalDraft = false, bool vision = false,
+                                kv::Format kvFormat = kv::Format::Int8);
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                   uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false,
                   NemoExpertStreaming expertStreaming = {},
-                  std::optional<std::filesystem::path> draftDirectory = std::nullopt);
+                  std::optional<std::filesystem::path> draftDirectory = std::nullopt,
+                  kv::Format kvFormat = kv::Format::Int8);
   ~ResidentDecoder() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;

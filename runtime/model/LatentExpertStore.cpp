@@ -1,5 +1,7 @@
 #include "model/LatentExpertStore.hpp"
 
+#include "metal/abi/Trellis.h"
+#include "metal/kernels/common/trellis.h"
 #include "model/SlotRecycler.hpp"
 #include "ops/PagedKv.hpp"
 
@@ -84,6 +86,7 @@ AlignedRead planAlignedRead(const WeightSource &file, uint64_t dataOffset, uint6
 struct PlannedSource final {
   LatentExpertSource raw;
   bool isGguf = false;
+  bool isTrellis = false;
   bool contiguous = false;
   const WeightSource *cachedContiguousFile = nullptr;
   uint64_t fileOffset = 0;
@@ -93,9 +96,40 @@ struct PlannedSource final {
   AlignedRead ggufW1{};
   AlignedRead ggufW2{};
   std::array<AlignedRead, kPartsPerExpert> ggufParts{};
+  AlignedRead trellisW1{};
+  AlignedRead trellisW2{};
 };
 
+template <uint32_t Code>
+void orderTrellisTilesStore(uint32_t *data, uint32_t columns, uint64_t tileRows) noexcept {
+  constexpr uint32_t width = 32;
+  constexpr uint32_t stride = TRELLIS_TILE_STRIDE;
+  std::array<uint32_t, width * Code> stripe;
+  for (uint64_t row = 0; row < tileRows; ++row) {
+    for (uint32_t col = 0; col < columns / 16u; col += width) {
+      const uint32_t count = std::min(width, columns / 16u - col);
+      std::memcpy(stripe.data(), data, count * Code * sizeof(uint32_t));
+      for (uint32_t tile = 0; tile < count; tile += stride)
+        for (uint32_t j = 0; j < stride; ++j)
+          trellis_unpack_tile(data + tile * Code + j, stripe.data() + 4 * (tile + j), Code, 4 * count, stride);
+      data += count * Code;
+    }
+  }
+}
+
 PlannedSource planSource(const LatentExpertSource &src) {
+  if (src.trellisW1.file || src.trellisW2.file) {
+    const uint64_t expW1 = uint64_t{LATENT_HIDDEN / 16u} * (LATENT_WIDTH / 16u) * src.trellisW1.code * sizeof(uint32_t);
+    const uint64_t expW2 = uint64_t{LATENT_WIDTH / 16u} * (LATENT_HIDDEN / 16u) * src.trellisW2.code * sizeof(uint32_t);
+    if (!src.trellisW1.file || !src.trellisW2.file || !trellis_words(src.trellisW1.code) ||
+        !trellis_words(src.trellisW2.code) || src.trellisW1.bytes != expW1 || src.trellisW2.bytes != expW2)
+      throw std::invalid_argument("missing or invalid streamed Trellis latent expert source");
+    PlannedSource p{src};
+    p.isTrellis = true;
+    p.trellisW1 = planAlignedRead(*src.trellisW1.file, src.trellisW1.offset, src.trellisW1.bytes);
+    p.trellisW2 = planAlignedRead(*src.trellisW2.file, src.trellisW2.offset, src.trellisW2.bytes);
+    return p;
+  }
   if (!src.w1Codes) {
     if (!src.ggufW1.file || !src.ggufW2.file || src.ggufW1.bytes != kGgufExpertMatrixBytes ||
         src.ggufW2.bytes != kGgufExpertMatrixBytes)
@@ -148,7 +182,25 @@ uint64_t readGgufPartIntoSlot(const PlannedSource &src, uint32_t part, uint8_t *
   return ar.readLen;
 }
 
+uint64_t readTrellisPartIntoSlot(const PlannedSource &src, uint32_t part, uint8_t *slotPtr, bool useCache) {
+  thread_local std::vector<uint8_t> raw;
+  const AlignedRead &ar = part == 0u ? src.trellisW1 : src.trellisW2;
+  const TrellisExpertSlice &slice = part == 0u ? src.raw.trellisW1 : src.raw.trellisW2;
+  if (raw.size() < ar.readLen) raw.resize(ar.readLen);
+  const WeightSource *file = (useCache && ar.cachedFile) ? ar.cachedFile : ar.file;
+  file->readFile(ar.alignedStart, {raw.data(), ar.readLen});
+  uint8_t *dst = part == 0u ? slotPtr : (slotPtr + src.raw.trellisW1.bytes);
+  std::memcpy(dst, raw.data() + ar.inPage, slice.bytes);
+  const uint32_t cols = part == 0u ? LATENT_WIDTH : LATENT_HIDDEN;
+  const uint64_t tileRows = (part == 0u ? LATENT_HIDDEN : LATENT_WIDTH) / 16u;
+  unpackTrellisWordsInPlace(reinterpret_cast<uint32_t *>(dst), cols, tileRows, slice.code);
+  return ar.readLen;
+}
+
 uint64_t readExpertIntoSlot(const PlannedSource &src, uint8_t *slotPtr, bool useCache = false) {
+  if (src.isTrellis) {
+    return readTrellisPartIntoSlot(src, 0u, slotPtr, useCache) + readTrellisPartIntoSlot(src, 1u, slotPtr, useCache);
+  }
   if (src.isGguf) {
     thread_local std::vector<uint8_t> raw(kGgufExpertMatrixBytes + 2 * kHostPageBytes);
     const WeightSource *f1 = (useCache && src.ggufW1.cachedFile) ? src.ggufW1.cachedFile : src.ggufW1.file;
@@ -179,17 +231,20 @@ struct ChunkPlan final {
   uint32_t capSlots = 0;
   uint32_t floorSlots = 0;
   uint32_t floorChunks = 0;
+  uint64_t slotBytes = LATENT_EXPERT_SLOT_BYTES;
+  uint64_t slotStride = LATENT_EXPERT_SLOT_STRIDE;
 };
 
-ChunkPlan buildChunkPlan(uint32_t numLayers, const LatentExpertStoreOptions &opt, uint64_t maxBufferBytes) {
+ChunkPlan buildChunkPlan(uint32_t numLayers, const LatentExpertStoreOptions &opt, uint64_t maxBufferBytes,
+                         uint64_t slotBytes, uint64_t slotStride) {
   const uint64_t tables = slotTableBytesFor(numLayers);
   const uint32_t totalExperts = numLayers * LATENT_EXPERTS;
-  const uint64_t minBytes = LatentExpertStore::minimumBytes(numLayers);
+  const uint64_t minBytes = LatentExpertStore::minimumBytes(numLayers, slotStride);
   if (opt.memoryBytes < minBytes)
     throw std::invalid_argument("expert memory (" + std::to_string(opt.memoryBytes >> 20) +
                                 " MiB) is below minimum (" + std::to_string(minBytes >> 20) + " MiB)");
   const uint32_t capSlots =
-      std::min<uint32_t>(totalExperts, static_cast<uint32_t>((opt.memoryBytes - tables) / LATENT_EXPERT_SLOT_STRIDE));
+      std::min<uint32_t>(totalExperts, static_cast<uint32_t>((opt.memoryBytes - tables) / slotStride));
   if (capSlots < LATENT_EXPERTS)
     throw std::invalid_argument("expert memory does not hold one full layer of routed experts");
 
@@ -197,20 +252,22 @@ ChunkPlan buildChunkPlan(uint32_t numLayers, const LatentExpertStoreOptions &opt
   if (opt.floorBytes > 0) {
     if (opt.floorBytes < minBytes || opt.floorBytes > opt.memoryBytes)
       throw std::invalid_argument("expert floor bytes outside [minimumBytes, memoryBytes]");
-    floorSlots = std::clamp<uint32_t>(static_cast<uint32_t>((opt.floorBytes - tables) / LATENT_EXPERT_SLOT_STRIDE),
-                                      LATENT_EXPERTS, capSlots);
+    floorSlots = std::clamp<uint32_t>(static_cast<uint32_t>((opt.floorBytes - tables) / slotStride), LATENT_EXPERTS,
+                                      capSlots);
   } else {
     const double share = std::clamp(opt.floorShare, 0.0, 1.0);
     floorSlots = std::clamp<uint32_t>(static_cast<uint32_t>(double(capSlots) * share), LATENT_EXPERTS, capSlots);
   }
 
   const uint64_t largestBuf = opt.bufferBytes ? std::min(opt.bufferBytes, maxBufferBytes) : maxBufferBytes;
-  const uint32_t maxChunkSlots = static_cast<uint32_t>(largestBuf / LATENT_EXPERT_SLOT_STRIDE);
+  const uint32_t maxChunkSlots = static_cast<uint32_t>(largestBuf / slotStride);
   if (!maxChunkSlots) throw std::invalid_argument("device maxBufferLength cannot hold a single expert slot");
 
   ChunkPlan plan;
   plan.capSlots = capSlots;
   plan.floorSlots = floorSlots;
+  plan.slotBytes = slotBytes;
+  plan.slotStride = slotStride;
 
   uint32_t remFloor = floorSlots;
   while (remFloor > 0) {
@@ -225,8 +282,7 @@ ChunkPlan buildChunkPlan(uint32_t numLayers, const LatentExpertStoreOptions &opt
     if (plan.floorChunks >= LATENT_EXPERT_MAX_CHUNKS)
       throw std::invalid_argument("expert floor already fills LATENT_EXPERT_MAX_CHUNKS");
     const uint32_t maxElasticChunks = LATENT_EXPERT_MAX_CHUNKS - plan.floorChunks;
-    uint32_t elasticSlots =
-        std::max<uint32_t>(1u, static_cast<uint32_t>(opt.elasticChunkBytes / LATENT_EXPERT_SLOT_STRIDE));
+    uint32_t elasticSlots = std::max<uint32_t>(1u, static_cast<uint32_t>(opt.elasticChunkBytes / slotStride));
     const uint32_t minElasticSlots = (remElastic + maxElasticChunks - 1u) / maxElasticChunks;
     elasticSlots = std::clamp(std::max(elasticSlots, minElasticSlots), 1u, maxChunkSlots);
     while (remElastic > 0) {
@@ -362,7 +418,10 @@ struct LatentExpertStore::Impl final {
     };
     for (auto &layer : layers) {
       for (auto &src : layer) {
-        if (src.isGguf) {
+        if (src.isTrellis) {
+          src.trellisW1.cachedFile = cachedFor(src.trellisW1.file);
+          src.trellisW2.cachedFile = cachedFor(src.trellisW2.file);
+        } else if (src.isGguf) {
           src.ggufW1.cachedFile = cachedFor(src.ggufW1.file);
           src.ggufW2.cachedFile = cachedFor(src.ggufW2.file);
           for (auto &part : src.ggufParts) part.cachedFile = cachedFor(part.file);
@@ -383,7 +442,7 @@ struct LatentExpertStore::Impl final {
     }
     chunks.resize(plan.slotsPerChunk.size());
     for (uint32_t c = 0; c < plan.floorChunks; ++c) {
-      chunks[c] = backend.allocateBuffer(uint64_t{plan.slotsPerChunk[c]} * LATENT_EXPERT_SLOT_STRIDE,
+      chunks[c] = backend.allocateBuffer(uint64_t{plan.slotsPerChunk[c]} * plan.slotStride,
                                          metal::BufferStorage::Shared, "latent expert floor");
     }
     liveChunkCount = plan.floorChunks;
@@ -408,7 +467,7 @@ struct LatentExpertStore::Impl final {
 
   uint8_t *slotPointerLocked(uint32_t slot) const noexcept {
     const auto [c, local] = locateSlotLocked(slot);
-    return static_cast<uint8_t *>(chunks[c].contents()) + uint64_t{local} * LATENT_EXPERT_SLOT_STRIDE;
+    return static_cast<uint8_t *>(chunks[c].contents()) + uint64_t{local} * plan.slotStride;
   }
 
   uint32_t encodedSlotLocked(uint32_t slot) const noexcept {
@@ -508,29 +567,29 @@ struct LatentExpertStore::Impl final {
   void publishStatsLocked() {
     ExpertStoreStats s;
     const uint64_t tables = slotTableBytesFor(numLayers);
-    s.capBytes = tables + uint64_t{plan.capSlots} * LATENT_EXPERT_SLOT_STRIDE;
-    s.floorBytes = tables + uint64_t{plan.floorSlots} * LATENT_EXPERT_SLOT_STRIDE;
+    s.capBytes = tables + uint64_t{plan.capSlots} * plan.slotStride;
+    s.floorBytes = tables + uint64_t{plan.floorSlots} * plan.slotStride;
     s.capChunks = plan.slotsPerChunk.size();
     s.experts = uint64_t{numLayers} * LATENT_EXPERTS;
-    s.slotBytes = {LATENT_EXPERT_SLOT_STRIDE};
+    s.slotBytes = {plan.slotStride};
     s.shrinks = shrinks;
     s.regrows = regrows;
     s.failure = failure;
     if (!released) {
       const uint32_t liveSlots = liveSlotsLocked();
       s.chunks = liveChunkCount;
-      s.arenaBytes = uint64_t{liveSlots} * LATENT_EXPERT_SLOT_STRIDE;
+      s.arenaBytes = uint64_t{liveSlots} * plan.slotStride;
       s.liveBytes = tables + s.arenaBytes;
       s.slots = liveSlots;
       s.resident = residentCount;
       if (!failed) {
         if (liveChunkCount > plan.floorChunks) {
-          s.releaseUnitBytes = uint64_t{plan.slotsPerChunk[liveChunkCount - 1]} * LATENT_EXPERT_SLOT_STRIDE;
+          s.releaseUnitBytes = uint64_t{plan.slotsPerChunk[liveChunkCount - 1]} * plan.slotStride;
           for (uint32_t c = liveChunkCount; c > plan.floorChunks; --c)
-            s.releaseUnits.push_back(uint64_t{plan.slotsPerChunk[c - 1]} * LATENT_EXPERT_SLOT_STRIDE);
+            s.releaseUnits.push_back(uint64_t{plan.slotsPerChunk[c - 1]} * plan.slotStride);
         }
         if (liveChunkCount < plan.slotsPerChunk.size()) {
-          s.growUnitBytes = uint64_t{plan.slotsPerChunk[liveChunkCount]} * LATENT_EXPERT_SLOT_STRIDE;
+          s.growUnitBytes = uint64_t{plan.slotsPerChunk[liveChunkCount]} * plan.slotStride;
         }
       }
     }
@@ -665,15 +724,23 @@ struct LatentExpertStore::Impl final {
       // Small decode batches need parallelism within each expert. Prefill
       // already uses all readers with one task per expert.
       const bool splitGguf = layers[layer][0].isGguf && !isPrefill;
-      const size_t tasksPerExpert = splitGguf ? kPartsPerExpert : 1u;
+      const bool splitTrellis = layers[layer][0].isTrellis && !isPrefill;
+      const size_t tasksPerExpert = splitGguf ? kPartsPerExpert : (splitTrellis ? 2u : 1u);
       auto batch = readers->runBatch(reads.size() * tasksPerExpert,
-                                     [this, &reads, &batchBytes, useCache, splitGguf](size_t taskIdx) {
+                                     [this, &reads, &batchBytes, useCache, splitGguf, splitTrellis](size_t taskIdx) {
                                        if (splitGguf) {
                                          const PendingRead &req = reads[taskIdx / kPartsPerExpert];
                                          uint8_t *dst = slotPointerLocked(req.slot);
                                          batchBytes.fetch_add(
                                              readGgufPartIntoSlot(layers[req.layer][req.expert],
                                                                   static_cast<uint32_t>(taskIdx % kPartsPerExpert), dst, useCache),
+                                             std::memory_order_relaxed);
+                                       } else if (splitTrellis) {
+                                         const PendingRead &req = reads[taskIdx / 2u];
+                                         uint8_t *dst = slotPointerLocked(req.slot);
+                                         batchBytes.fetch_add(
+                                             readTrellisPartIntoSlot(layers[req.layer][req.expert],
+                                                                     static_cast<uint32_t>(taskIdx % 2u), dst, useCache),
                                              std::memory_order_relaxed);
                                        } else {
                                          const PendingRead &req = reads[taskIdx];
@@ -781,7 +848,7 @@ struct LatentExpertStore::Impl final {
         newSlots,
         [this](uint32_t slot) { clearOwnerLocked(slot); },
         [this](uint32_t from, uint32_t to) {
-          std::memcpy(slotPointerLocked(to), slotPointerLocked(from), LATENT_EXPERT_SLOT_BYTES);
+          std::memcpy(slotPointerLocked(to), slotPointerLocked(from), plan.slotBytes);
           const SlotOwner o = owners[from];
           owners[from] = {};
           owners[to] = o;
@@ -794,7 +861,7 @@ struct LatentExpertStore::Impl final {
     shrinks += dropped;
     rebuildLiveChunksLocked();
     publishStatsLocked();
-    return uint64_t{oldSlots - newSlots} * LATENT_EXPERT_SLOT_STRIDE;
+    return uint64_t{oldSlots - newSlots} * plan.slotStride;
   }
 
   metal::AllocationResult growOneLocked(const metal::AllocationAdmission &admit) {
@@ -802,7 +869,7 @@ struct LatentExpertStore::Impl final {
     stopAheadLocked();
     if (released || failed || liveChunkCount >= plan.slotsPerChunk.size()) return {};
     const uint32_t nextChunk = liveChunkCount;
-    const uint64_t chunkBytes = uint64_t{plan.slotsPerChunk[nextChunk]} * LATENT_EXPERT_SLOT_STRIDE;
+    const uint64_t chunkBytes = uint64_t{plan.slotsPerChunk[nextChunk]} * plan.slotStride;
     metal::MetalBuffer buf;
     const auto res = admit(chunkBytes, [&] {
       buf = backend.allocateBuffer(chunkBytes, metal::BufferStorage::Shared, "latent expert elastic");
@@ -860,12 +927,25 @@ void unpackGgmlMxfp4Matrix(const uint8_t *src, uint8_t *dstCodes, uint8_t *dstSc
   }
 }
 
-uint64_t LatentExpertStore::minimumBytes(uint32_t numLayers) noexcept {
-  return slotTableBytesFor(numLayers) + uint64_t{LATENT_EXPERTS} * LATENT_EXPERT_SLOT_STRIDE;
+void unpackTrellisWordsInPlace(uint32_t *data, uint32_t columns, uint64_t tileRows, uint32_t code) {
+  switch (code) {
+  case TrellisT2: orderTrellisTilesStore<TrellisT2>(data, columns, tileRows); return;
+  case TrellisT2p5: orderTrellisTilesStore<TrellisT2p5>(data, columns, tileRows); return;
+  case TrellisT3: orderTrellisTilesStore<TrellisT3>(data, columns, tileRows); return;
+  case TrellisT3p5: orderTrellisTilesStore<TrellisT3p5>(data, columns, tileRows); return;
+  case TrellisT4: orderTrellisTilesStore<TrellisT4>(data, columns, tileRows); return;
+  case TrellisT5: orderTrellisTilesStore<TrellisT5>(data, columns, tileRows); return;
+  case TrellisT6: orderTrellisTilesStore<TrellisT6>(data, columns, tileRows); return;
+  }
+  throw std::invalid_argument("unsupported oQh Trellis code: " + std::to_string(code));
 }
 
-uint64_t LatentExpertStore::totalBytes(uint32_t numLayers) noexcept {
-  return slotTableBytesFor(numLayers) + uint64_t{numLayers} * LATENT_EXPERTS * LATENT_EXPERT_SLOT_STRIDE;
+uint64_t LatentExpertStore::minimumBytes(uint32_t numLayers, uint64_t slotStride) noexcept {
+  return slotTableBytesFor(numLayers) + uint64_t{LATENT_EXPERTS} * slotStride;
+}
+
+uint64_t LatentExpertStore::totalBytes(uint32_t numLayers, uint64_t slotStride) noexcept {
+  return slotTableBytesFor(numLayers) + uint64_t{numLayers} * LATENT_EXPERTS * slotStride;
 }
 
 LatentExpertStore::LatentExpertStore(metal::MetalBackend &backend,
@@ -874,21 +954,36 @@ LatentExpertStore::LatentExpertStore(metal::MetalBackend &backend,
   if (layers.empty()) throw std::invalid_argument("latent expert store requires at least one layer");
   std::vector<std::vector<PlannedSource>> planned;
   planned.reserve(layers.size());
+  bool anyTrellis = false;
+  bool anyMxfp4 = false;
+  uint64_t maxTrellisBytes = 0;
   for (const auto &layer : layers) {
     if (layer.size() != LATENT_EXPERTS)
       throw std::invalid_argument("each latent expert layer must have LATENT_EXPERTS experts");
     std::vector<PlannedSource> row;
     row.reserve(LATENT_EXPERTS);
-    for (const auto &src : layer) row.push_back(planSource(src));
+    for (const auto &src : layer) {
+      row.push_back(planSource(src));
+      if (row.back().isTrellis) {
+        anyTrellis = true;
+        maxTrellisBytes = std::max(maxTrellisBytes, src.trellisW1.bytes + src.trellisW2.bytes);
+      } else {
+        anyMxfp4 = true;
+      }
+    }
     planned.push_back(std::move(row));
   }
+  if (anyTrellis && anyMxfp4)
+    throw std::invalid_argument("latent expert store cannot mix Trellis and MXFP4 layers");
+  const uint64_t slotBytes = anyTrellis ? ((maxTrellisBytes + 15u) & ~uint64_t{15u}) : LATENT_EXPERT_SLOT_BYTES;
+  const uint64_t slotStride = anyTrellis ? slotBytes : LATENT_EXPERT_SLOT_STRIDE;
   auto readers = options.readers ? std::move(options.readers) : std::make_shared<SsdReaders>(kSsdReaders);
   const uint32_t prefillLayers = options.prefillLayers ? std::min<uint32_t>(options.prefillLayers, planned.size())
                                                        : static_cast<uint32_t>(planned.size());
   const uint32_t aheadMinRows = options.prefillAheadMinRows ? options.prefillAheadMinRows : 1024u;
   const uint32_t aheadMinDistinct = options.prefillAheadMinDistinct ? options.prefillAheadMinDistinct : 416u;
-  ChunkPlan plan =
-      buildChunkPlan(static_cast<uint32_t>(planned.size()), options, backend.capabilities().maxBufferLengthBytes);
+  ChunkPlan plan = buildChunkPlan(static_cast<uint32_t>(planned.size()), options,
+                                  backend.capabilities().maxBufferLengthBytes, slotBytes, slotStride);
   impl_ = std::make_shared<Impl>(backend, std::move(planned), std::move(sourcesOwner), std::move(readers),
                                  std::move(options.checkSources), prefillLayers, aheadMinRows, aheadMinDistinct,
                                  std::move(plan));
@@ -934,6 +1029,8 @@ std::shared_ptr<const std::vector<metal::MetalBuffer>> LatentExpertStore::liveCh
   return impl_->liveChunkList;
 }
 
+uint32_t LatentExpertStore::slotStride() const noexcept { return static_cast<uint32_t>(impl_->plan.slotStride); }
+
 bool LatentExpertStore::released() const noexcept {
   const std::lock_guard lock(impl_->mutex);
   return impl_->released;
@@ -960,11 +1057,11 @@ void LatentExpertStore::release() {
 bool LatentExpertStore::restore(const metal::AllocationAdmission &admit) {
   const std::lock_guard lock(impl_->mutex);
   if (!impl_->released) return true;
-  const uint64_t floorArena = uint64_t{impl_->plan.floorSlots} * LATENT_EXPERT_SLOT_STRIDE;
+  const uint64_t floorArena = uint64_t{impl_->plan.floorSlots} * impl_->plan.slotStride;
   std::vector<metal::MetalBuffer> restored(impl_->plan.floorChunks);
   const auto res = admit(floorArena, [&] {
     for (uint32_t c = 0; c < impl_->plan.floorChunks; ++c) {
-      restored[c] = impl_->backend.allocateBuffer(uint64_t{impl_->plan.slotsPerChunk[c]} * LATENT_EXPERT_SLOT_STRIDE,
+      restored[c] = impl_->backend.allocateBuffer(uint64_t{impl_->plan.slotsPerChunk[c]} * impl_->plan.slotStride,
                                                   metal::BufferStorage::Shared, "latent expert floor");
     }
   });

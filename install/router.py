@@ -586,6 +586,17 @@ def _adapt_served_args(served, installed, family_info, overrides, family_name=No
                 f"Note · {installed.model} caps --max-concurrent-requests to 4"
             )
             served.max_concurrent_requests = 4
+        supported_kv = (family_info or {}).get("kv_formats") or ("int8", "bf16", "q4_gs32_zpf16")
+        if (
+            getattr(served, "kv_format", None) is not None
+            and served.kv_format not in supported_kv
+        ):
+            fallback = "int8" if "int8" in supported_kv else supported_kv[0]
+            diagnostics.print_line(
+                f"Note · {installed.model} does not support --kv-format "
+                f"{served.kv_format}; using {fallback}"
+            )
+            served.kv_format = fallback
         max_tokens = _positive_int(family_info.get("max_context_tokens")) if family_info else None
         if (
             max_tokens is not None

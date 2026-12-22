@@ -540,6 +540,10 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
     const bool staged = backend_.capabilities().gpuClass() == GpuClass::Apple9;
     const uint32_t trellisThreads = staged ? 256u : 128u;
     const uint32_t maxTiles = count / 32u + LATENT_EXPERTS;
+    const bool streamedTrellis = w.stream != nullptr;
+    const MetalBuffer streamSlots = streamedTrellis ? w.stream->slotTable(w.streamLayer) : MetalBuffer{};
+    const auto streamChunks = streamedTrellis ? w.stream->liveChunks() : nullptr;
+    const uint32_t streamStride = streamedTrellis ? w.stream->slotStride() : 0u;
     // Expand pass: Trellis or MXFP4 (supports mixed oQ3.5 too).
     if (w.expandTrellis.active()) {
       const auto &et = w.expandTrellis;
@@ -553,21 +557,24 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
       graph.add("gguf_rotate_bits_b" + std::to_string(et.rotIn), {rotSrc, et.signs, trellisRotated_},
                 TrellisRotationParams{LATENT_WIDTH, sumsOff, 0u}, {LATENT_WIDTH / et.rotIn, rotRows, 1},
                 {trellis_rotation_threads(et.rotIn), 1, 1});
-      const LatentTrellisParams ep{et.code, rows, sumsOff, et.rotIn};
-      const char *kName = staged ? "latent_trellis_expand_s32" : "latent_trellis_expand_w32";
+      const LatentTrellisParams ep{et.code, rows, sumsOff, et.rotIn, streamStride, et.streamedTileOffset};
+      const char *kName = staged ? (streamedTrellis ? "latent_trellis_expand_s32_stream" : "latent_trellis_expand_s32")
+                                 : (streamedTrellis ? "latent_trellis_expand_w32_stream" : "latent_trellis_expand_w32");
+      const MetalBuffer &tileOrSlot = streamedTrellis ? streamSlots : et.tiles;
       ensureTrellisContractSums(sizeof(float));
       if (rows == 1) {
         graph.add(kName,
-                  {trellisRotated_, et.tiles, et.signs, et.scales, routes_, grouped_, tileDescs_, trellisContractSums_,
-                   expertHidden_},
+                  {trellisRotated_, tileOrSlot, et.signs, et.scales, routes_, grouped_, tileDescs_,
+                   trellisContractSums_, expertHidden_},
                   ep, {LATENT_HIDDEN / TRELLIS_OUTPUT_BLOCK, LATENT_ROUTES, 1}, {trellisThreads, 1, 1});
       } else {
         graph.add(kName,
-                  {trellisRotated_, et.tiles, et.signs, et.scales, routes_, grouped_, tileDescs_, trellisContractSums_,
-                   expertHidden_},
+                  {trellisRotated_, tileOrSlot, et.signs, et.scales, routes_, grouped_, tileDescs_,
+                   trellisContractSums_, expertHidden_},
                   ep, {LATENT_HIDDEN / TRELLIS_OUTPUT_BLOCK, maxTiles, 1}, metal::IndirectGrid{tileDescs_, 0},
                   {trellisThreads, 1, 1});
       }
+      if (streamedTrellis) graph.addresses(streamChunks);
       graph.specialize({{GGUF_CONSTANT_FORMAT0, et.code}, {GGUF_CONSTANT_FORMAT1, et.code},
                         {GGUF_CONSTANT_FORMAT2, et.code}});
     } else {
@@ -592,20 +599,24 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
       graph.add("latent_trellis_rotate_contract",
                 {expertHidden_, ct.signs, routes_, grouped_, trellisContractSums_}, rows, {1, count, 1},
                 {trellis_rotation_threads(LATENT_HIDDEN), 1, 1});
-      const LatentTrellisParams cp{ct.code, rows, 0u, ct.rotIn};
-      const char *kName = staged ? "latent_trellis_contract_s32" : "latent_trellis_contract_w32";
+      const LatentTrellisParams cp{ct.code, rows, 0u, ct.rotIn, streamStride, ct.streamedTileOffset};
+      const char *kName =
+          staged ? (streamedTrellis ? "latent_trellis_contract_s32_stream" : "latent_trellis_contract_s32")
+                 : (streamedTrellis ? "latent_trellis_contract_w32_stream" : "latent_trellis_contract_w32");
+      const MetalBuffer &tileOrSlot = streamedTrellis ? streamSlots : ct.tiles;
       if (rows == 1) {
         graph.add(kName,
-                  {expertHidden_, ct.tiles, ct.signs, ct.scales, routes_, grouped_, tileDescs_, trellisContractSums_,
+                  {expertHidden_, tileOrSlot, ct.signs, ct.scales, routes_, grouped_, tileDescs_, trellisContractSums_,
                    expertOut_},
                   cp, {LATENT_WIDTH / TRELLIS_OUTPUT_BLOCK, LATENT_ROUTES, 1}, {trellisThreads, 1, 1});
       } else {
         graph.add(kName,
-                  {expertHidden_, ct.tiles, ct.signs, ct.scales, routes_, grouped_, tileDescs_, trellisContractSums_,
+                  {expertHidden_, tileOrSlot, ct.signs, ct.scales, routes_, grouped_, tileDescs_, trellisContractSums_,
                    expertOut_},
                   cp, {LATENT_WIDTH / TRELLIS_OUTPUT_BLOCK, maxTiles, 1}, metal::IndirectGrid{tileDescs_, 16},
                   {trellisThreads, 1, 1});
       }
+      if (streamedTrellis) graph.addresses(streamChunks);
       graph.specialize({{GGUF_CONSTANT_FORMAT0, ct.code}, {GGUF_CONSTANT_FORMAT1, ct.code},
                         {GGUF_CONSTANT_FORMAT2, ct.code}});
     } else {
@@ -724,7 +735,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
     if (lane.position + lane.rows > SPARSE_KEYS) anySparse = true;
   }
   if (!totalRows || totalRows > capacity_) throw std::invalid_argument("invalid sparse attention range");
-  const bool fp8Kv = static_cast<bool>(cache.keyScales);
+  const SparseKvKind kvKind = cache.keyScales ? cache.kvKind : SparseKvKind::Bf16;
   // Predictor KV at logical position k = i - 1 depends on token i, so storing
   // it at physical slot k + 1 = i keeps every token's target and predictor KV
   // on the same KvCache page and prevents continuations from mutating shared
@@ -742,7 +753,13 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
   };
   auto appendKv = [&](MetalBuffer x, MetalBuffer cacheRows, MetalBuffer cacheScales, const MetalBuffer &lanePages,
                       uint32_t offset, uint32_t rows) {
-    if (fp8Kv) {
+    if (kvKind == SparseKvKind::Q4) {
+      requireBytes(cacheRows, uint64_t{context_} * (SPARSE_MQA_WIDTH / 2u), "sparse Q4 cache");
+      requireBytes(cacheScales, uint64_t{context_} * (SPARSE_MQA_WIDTH / 32u) * 4u, "sparse Q4 scales");
+      graph.add("sparse_quantize_q4", {std::move(x), std::move(cacheRows), std::move(cacheScales), lanePages},
+                SparseRows{offset, rows, SPARSE_MQA_WIDTH, 1, slotBias}, {rows * (SPARSE_MQA_WIDTH / 32u), 1, 1},
+                {32, 1, 1});
+    } else if (kvKind == SparseKvKind::Fp8) {
       quantize(std::move(x), std::move(cacheRows), std::move(cacheScales), lanePages, offset, rows, SPARSE_MQA_WIDTH);
     } else {
       requireBytes(cacheRows, uint64_t{context_} * SPARSE_MQA_WIDTH * 2, "sparse BF16 cache");
@@ -790,7 +807,15 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
       graph.addresses(pageTables);
     };
     auto appendKvBatch = [&](MetalBuffer x, MetalBuffer cacheRows, MetalBuffer cacheScales) {
-      if (fp8Kv) {
+      if (kvKind == SparseKvKind::Q4) {
+        requireBytes(cacheRows, uint64_t{context_} * (SPARSE_MQA_WIDTH / 2u), "sparse Q4 cache");
+        requireBytes(cacheScales, uint64_t{context_} * (SPARSE_MQA_WIDTH / 32u) * 4u, "sparse Q4 scales");
+        auto p = batchMeta;
+        p.score_stride = SPARSE_MQA_WIDTH;
+        graph.add("sparse_quantize_q4_batch", {std::move(x), std::move(cacheRows), std::move(cacheScales)}, p,
+                  {totalRows * (SPARSE_MQA_WIDTH / 32u), 1, 1}, {32, 1, 1});
+        graph.addresses(pageTables);
+      } else if (kvKind == SparseKvKind::Fp8) {
         quantizeBatch(std::move(x), std::move(cacheRows), std::move(cacheScales), SPARSE_MQA_WIDTH);
       } else {
         requireBytes(cacheRows, uint64_t{context_} * SPARSE_MQA_WIDTH * 2, "sparse BF16 cache");
@@ -896,7 +921,12 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
     const uint32_t mqaSplits = mqaSplitCount(batchMaxKeys, totalRows);
     batchMeta.splits = mqaSplits;
     if (mqaSplits > 1) {
-      if (fp8Kv) {
+      if (kvKind == SparseKvKind::Q4) {
+        graph.add("sparse_mqa_split_q4_batch",
+                  {queries_, cache.keys, cache.keyScales, cache.values, cache.valueScales, positions_, mqaPartials_,
+                   mqaMeta_},
+                  batchMeta, {mqaSplits, totalRows, 1}, {128, 1, 1});
+      } else if (kvKind == SparseKvKind::Fp8) {
         graph.add("sparse_mqa_split_fp8_batch",
                   {queries_, cache.keys, cache.keyScales, cache.values, cache.valueScales, positions_, mqaPartials_,
                    mqaMeta_},
@@ -910,7 +940,12 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
       graph.add("sparse_mqa_reduce", {mqaPartials_, mqaMeta_, expanded_},
                 SparseRows{0u, totalRows, 0u, mqaSplits, slotBias}, {SPARSE_QUERY_HEADS, totalRows, 1},
                 {SPARSE_MQA_WIDTH, 1, 1});
-    } else if (fp8Kv) {
+    } else if (kvKind == SparseKvKind::Q4) {
+      graph.add("sparse_mqa_q4_batch",
+                {queries_, cache.keys, cache.keyScales, cache.values, cache.valueScales, positions_, expanded_},
+                batchMeta, {1, totalRows, 1}, {128, 1, 1});
+      graph.addresses(pageTables);
+    } else if (kvKind == SparseKvKind::Fp8) {
       graph.add("sparse_mqa_fp8_batch",
                 {queries_, cache.keys, cache.keyScales, cache.values, cache.valueScales, positions_, expanded_},
                 batchMeta, {1, totalRows, 1}, {128, 1, 1});
@@ -930,7 +965,12 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
       auto lanePos = rowView(positions_, lane.rowOffset, lane.rows, SPARSE_KEYS * 4);
       auto laneOut = rowView(expanded_, lane.rowOffset, lane.rows, kQuery * 2);
       if (mqaSplits > 1) {
-        if (fp8Kv) {
+        if (kvKind == SparseKvKind::Q4) {
+          graph.add("sparse_mqa_split_q4",
+                    {laneQ, cache.keys, cache.keyScales, cache.values, cache.valueScales, lanePos,
+                     mqaPartials_, mqaMeta_, lane.pages},
+                    mqaParams, {mqaSplits, lane.rows, 1}, {128, 1, 1});
+        } else if (kvKind == SparseKvKind::Fp8) {
           graph.add("sparse_mqa_split_fp8",
                     {laneQ, cache.keys, cache.keyScales, cache.values, cache.valueScales, lanePos,
                      mqaPartials_, mqaMeta_, lane.pages},
@@ -942,7 +982,11 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
         }
         graph.add("sparse_mqa_reduce", {mqaPartials_, mqaMeta_, laneOut}, mqaParams,
                   {SPARSE_QUERY_HEADS, lane.rows, 1}, {SPARSE_MQA_WIDTH, 1, 1});
-      } else if (fp8Kv) {
+      } else if (kvKind == SparseKvKind::Q4) {
+        graph.add("sparse_mqa_q4",
+                  {laneQ, cache.keys, cache.keyScales, cache.values, cache.valueScales, lanePos, laneOut, lane.pages},
+                  mqaParams, {1, lane.rows, 1}, {128, 1, 1});
+      } else if (kvKind == SparseKvKind::Fp8) {
         graph.add("sparse_mqa_fp8",
                   {laneQ, cache.keys, cache.keyScales, cache.values, cache.valueScales, lanePos, laneOut, lane.pages},
                   mqaParams, {1, lane.rows, 1}, {128, 1, 1});

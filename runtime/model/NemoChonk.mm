@@ -1675,34 +1675,12 @@ ops::ProjectionShape af4g64Shape(uint32_t out, uint32_t in) {
 
 // --- oMLX mistral_large5 / omlx_oqh v2 (Trellis) loader ---
 
-template <uint32_t Code>
-void orderTrellisTiles(uint32_t *data, uint32_t columns, uint64_t tileRows) noexcept {
-  constexpr uint32_t width = 32;
-  constexpr uint32_t stride = TRELLIS_TILE_STRIDE;
-  std::array<uint32_t, width * Code> stripe;
-  for (uint64_t row = 0; row < tileRows; ++row) {
-    for (uint32_t col = 0; col < columns / 16u; col += width) {
-      const uint32_t count = std::min(width, columns / 16u - col);
-      std::memcpy(stripe.data(), data, count * Code * sizeof(uint32_t));
-      for (uint32_t tile = 0; tile < count; tile += stride)
-        for (uint32_t j = 0; j < stride; ++j)
-          trellis_unpack_tile(data + tile * Code + j, stripe.data() + 4 * (tile + j), Code, 4 * count, stride);
-      data += count * Code;
-    }
-  }
-}
-
 void unpackTrellisWords(uint32_t *data, uint32_t columns, uint64_t tileRows, uint32_t code) {
-  switch (code) {
-  case TrellisT2: orderTrellisTiles<TrellisT2>(data, columns, tileRows); return;
-  case TrellisT2p5: orderTrellisTiles<TrellisT2p5>(data, columns, tileRows); return;
-  case TrellisT3: orderTrellisTiles<TrellisT3>(data, columns, tileRows); return;
-  case TrellisT3p5: orderTrellisTiles<TrellisT3p5>(data, columns, tileRows); return;
-  case TrellisT4: orderTrellisTiles<TrellisT4>(data, columns, tileRows); return;
-  case TrellisT5: orderTrellisTiles<TrellisT5>(data, columns, tileRows); return;
-  case TrellisT6: orderTrellisTiles<TrellisT6>(data, columns, tileRows); return;
+  try {
+    unpackTrellisWordsInPlace(data, columns, tileRows, code);
+  } catch (const std::invalid_argument &e) {
+    throw WeightStoreError(e.what());
   }
-  throw WeightStoreError("unsupported oQh Trellis code: " + std::to_string(code));
 }
 
 void quantizeFloatRowToSplitQ8(const float *src, int8_t *dstCode, uint16_t *dstScale, uint32_t in) noexcept {
@@ -1843,10 +1821,18 @@ OmlxConfig readOmlxConfig(const std::filesystem::path &directory, bool vision) {
 class OmlxLoader final {
 public:
   OmlxLoader(const SafetensorsCheckpoint &source, const OmlxConfig &config, WeightImages *storage,
-             MetalBackend *backend = nullptr, bool quantizeTrunk = false)
-      : source_(source), config_(config), storage_(storage), backend_(backend), quantizeTrunk_(quantizeTrunk) {}
+             MetalBackend *backend = nullptr, bool quantizeTrunk = false,
+             std::vector<std::vector<LatentExpertSource>> *streamSources = nullptr)
+      : source_(source), config_(config), storage_(storage), backend_(backend), quantizeTrunk_(quantizeTrunk),
+        streamSources_(streamSources) {}
 
   [[nodiscard]] uint64_t totalBytes() const noexcept { return totalBytes_; }
+  [[nodiscard]] OmlxWeightStats weightStats() const noexcept {
+    return {.totalBytes = totalBytes_,
+            .expertWordsBytes = expertWordsBytes_,
+            .slotStride = maxSlotBytes_ ? ((maxSlotBytes_ + 15u) & ~uint64_t{15u}) : 0u,
+            .expertLayers = expertLayers_};
+  }
 
   ops::PixtralWeights vision() {
     ops::PixtralWeights result;
@@ -1909,7 +1895,11 @@ private:
   WeightImages *storage_;
   MetalBackend *backend_;
   bool quantizeTrunk_;
+  std::vector<std::vector<LatentExpertSource>> *streamSources_;
   uint64_t totalBytes_ = 0;
+  uint64_t expertWordsBytes_ = 0;
+  uint64_t maxSlotBytes_ = 0;
+  uint32_t expertLayers_ = 0;
 
   void count(uint64_t bytes) noexcept { totalBytes_ += bytes; }
 
@@ -2330,7 +2320,8 @@ private:
     return {backend_->view(combined, 0, codeBytes), backend_->view(combined, codeBytes, scaleBytes), out, in};
   }
 
-  ops::TrellisExpertMatrix loadTrellisExperts(const std::string &path, uint32_t out, uint32_t in, TrellisCode code) {
+  ops::TrellisExpertMatrix loadTrellisExperts(const std::string &path, uint32_t out, uint32_t in, TrellisCode code,
+                                              std::vector<TrellisExpertSlice> *streamSlices = nullptr) {
     const uint32_t rotIn = std::min<uint32_t>(TRELLIS_ROTATION_MAX, in & -in);
     if (!trellis_words(code) || out % TRELLIS_OUTPUT_BLOCK || in % 64u || !trellis_rotation_block(rotIn))
       throw WeightStoreError("invalid Trellis expert geometry for " + path);
@@ -2350,7 +2341,46 @@ private:
     const uint64_t wordsPad = (wordsBytes + 15u) & ~uint64_t{15u};
     const uint64_t signsPad = (signsBytes + 15u) & ~uint64_t{15u};
     count(wordsPad + signsPad + scalesBytes);
+    if (streamSlices) {
+      const uint64_t perExpWords = wordsBytes / LATENT_EXPERTS;
+      streamSlices->clear();
+      streamSlices->reserve(LATENT_EXPERTS);
+      for (uint32_t e = 0; e < LATENT_EXPERTS; ++e)
+        streamSlices->push_back({words.file, words.offset + uint64_t{e} * perExpWords, perExpWords,
+                                 static_cast<uint32_t>(code)});
+    }
     if (!storage_) return {{}, {}, {}, static_cast<uint32_t>(code), rotIn};
+    if (streamSlices) {
+      auto metaBuf = storage_->loadBuffer(
+          path + ".trellis_meta", signsPad + scalesBytes,
+          [&scales, &isign, &osign, sharedIsign, out, in, signsPad, scalesBytes, perExpSigns,
+           &source = source_](std::span<uint8_t> dst, const MetalBuffer &) {
+            const uint64_t inSignBytes = in / 8u, outSignBytes = out / 8u;
+            std::vector<uint8_t> inRaw(sharedIsign ? inSignBytes : uint64_t{LATENT_EXPERTS} * inSignBytes);
+            std::vector<uint8_t> outRaw(uint64_t{LATENT_EXPERTS} * outSignBytes);
+            isign.read(0, inRaw);
+            osign.read(0, outRaw);
+            if (out == LATENT_HIDDEN && !sharedIsign) {
+              for (uint32_t e = 1; e < LATENT_EXPERTS; ++e)
+                if (std::memcmp(inRaw.data(), inRaw.data() + uint64_t{e} * inSignBytes, inSignBytes) != 0)
+                  throw WeightStoreError("per-expert tq_isign on routed expand projection is unsupported");
+            }
+            uint8_t *signsDst = dst.data();
+            for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) {
+              uint8_t *eDst = signsDst + uint64_t{e} * perExpSigns;
+              std::memcpy(eDst, inRaw.data() + (sharedIsign ? 0 : uint64_t{e} * inSignBytes), inSignBytes);
+              std::memcpy(eDst + inSignBytes, outRaw.data() + uint64_t{e} * outSignBytes, outSignBytes);
+            }
+            uint8_t *scalesDst = dst.data() + signsPad;
+            scales.read(0, {scalesDst, scalesBytes});
+            const auto *sc = reinterpret_cast<const float *>(scalesDst);
+            for (uint64_t r = 0; r < uint64_t{LATENT_EXPERTS} * out; ++r)
+              if (!std::isfinite(sc[r]) || sc[r] == 0.0f) throw WeightStoreError("invalid oQh expert row scale");
+            source.checkUnchanged();
+          });
+      return {{}, backend_->view(metaBuf, 0, signsBytes), backend_->view(metaBuf, signsPad, scalesBytes),
+              static_cast<uint32_t>(code), rotIn};
+    }
     auto buf = storage_->loadBuffer(
         path + ".trellis_exp", wordsPad + signsPad + scalesBytes,
         [&words, &scales, &isign, &osign, sharedIsign, out, in, code, wordsBytes, wordsPad, signsPad, scalesBytes,
@@ -2503,10 +2533,37 @@ private:
     ops::TrellisExpertMatrix t1{}, t2{};
     const std::string exp1 = resolveSwitchProj(p, "gate_up_proj", "w1");
     const std::string exp2 = resolveSwitchProj(p, "down_proj", "w2");
-    if (const auto c1 = trellisCodeFor(exp1)) t1 = loadTrellisExperts(exp1, LATENT_HIDDEN, LATENT_WIDTH, *c1);
-    else w1 = loadMxfp4Experts(exp1, LATENT_HIDDEN, LATENT_WIDTH);
-    if (const auto c2 = trellisCodeFor(exp2)) t2 = loadTrellisExperts(exp2, LATENT_WIDTH, LATENT_HIDDEN, *c2);
-    else w2 = loadMxfp4Experts(exp2, LATENT_WIDTH, LATENT_HIDDEN);
+    const auto c1 = trellisCodeFor(exp1);
+    const auto c2 = trellisCodeFor(exp2);
+    const bool bothTrellis = c1.has_value() && c2.has_value();
+    uint32_t streamLayer = 0u;
+    if (bothTrellis) {
+      const uint64_t w1ExpBytes = uint64_t{LATENT_HIDDEN / 16u} * (LATENT_WIDTH / 16u) * *c1 * sizeof(uint32_t);
+      const uint64_t w2ExpBytes = uint64_t{LATENT_WIDTH / 16u} * (LATENT_HIDDEN / 16u) * *c2 * sizeof(uint32_t);
+      expertWordsBytes_ += ((uint64_t{LATENT_EXPERTS} * w1ExpBytes + 15u) & ~uint64_t{15u}) +
+                           ((uint64_t{LATENT_EXPERTS} * w2ExpBytes + 15u) & ~uint64_t{15u});
+      maxSlotBytes_ = std::max(maxSlotBytes_, w1ExpBytes + w2ExpBytes);
+      ++expertLayers_;
+    }
+    if (bothTrellis && streamSources_) {
+      std::vector<TrellisExpertSlice> w1Slices, w2Slices;
+      t1 = loadTrellisExperts(exp1, LATENT_HIDDEN, LATENT_WIDTH, *c1, &w1Slices);
+      t2 = loadTrellisExperts(exp2, LATENT_WIDTH, LATENT_HIDDEN, *c2, &w2Slices);
+      t1.streamedTileOffset = 0u;
+      t2.streamedTileOffset = static_cast<uint32_t>(w1Slices[0].bytes);
+      std::vector<LatentExpertSource> layerSources(LATENT_EXPERTS);
+      for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) {
+        layerSources[e].trellisW1 = w1Slices[e];
+        layerSources[e].trellisW2 = w2Slices[e];
+      }
+      streamLayer = static_cast<uint32_t>(streamSources_->size());
+      streamSources_->push_back(std::move(layerSources));
+    } else {
+      if (c1) t1 = loadTrellisExperts(exp1, LATENT_HIDDEN, LATENT_WIDTH, *c1);
+      else w1 = loadMxfp4Experts(exp1, LATENT_HIDDEN, LATENT_WIDTH);
+      if (c2) t2 = loadTrellisExperts(exp2, LATENT_WIDTH, LATENT_HIDDEN, *c2);
+      else w2 = loadMxfp4Experts(exp2, LATENT_WIDTH, LATENT_HIDDEN);
+    }
 
     const auto &tbias = require(p + "router_biases", {LATENT_EXPERTS}, "F32");
     count(tbias.bytes);
@@ -2527,7 +2584,7 @@ private:
             std::move(w2),
             {},
             nullptr,
-            0u,
+            streamLayer,
             std::move(t1),
             std::move(t2)};
   }
@@ -2605,15 +2662,21 @@ void NemoChonk::inspectOmlx(const std::filesystem::path &directory, bool vision)
   if (vision) loader.vision();
 }
 
-std::optional<uint64_t> NemoChonk::omlxWeightBytes(const std::filesystem::path &directory, bool externalDraft,
-                                                   bool vision) {
+std::optional<OmlxWeightStats> NemoChonk::omlxWeightStats(const std::filesystem::path &directory, bool externalDraft,
+                                                          bool vision) {
   if (!isOmlxDirectory(directory)) return std::nullopt;
   const OmlxConfig cfg = readOmlxConfig(directory, vision);
   const SafetensorsCheckpoint source(directory, SourceContents::Headers);
   OmlxLoader loader(source, cfg, nullptr);
   loader.load(nullptr, externalDraft);
   if (vision) loader.vision();
-  return loader.totalBytes();
+  return loader.weightStats();
+}
+
+std::optional<uint64_t> NemoChonk::omlxWeightBytes(const std::filesystem::path &directory, bool externalDraft,
+                                                   bool vision) {
+  const auto stats = omlxWeightStats(directory, externalDraft, vision);
+  return stats ? std::optional<uint64_t>{stats->totalBytes} : std::nullopt;
 }
 
 void NemoChonk::inspectGguf(const std::filesystem::path &targetHeaders, bool vision,
@@ -2643,10 +2706,14 @@ void NemoChonk::inspectDraft(const std::filesystem::path &configPath) {
 
 uint64_t NemoChonk::minimumExpertMemoryBytes() noexcept { return LatentExpertStore::minimumBytes(expertLayers); }
 
+uint64_t NemoChonk::minimumExpertMemoryBytes(uint32_t layers, uint64_t slotStride) noexcept {
+  return LatentExpertStore::minimumBytes(layers, slotStride);
+}
+
 uint64_t NemoChonk::totalExpertMemoryBytes() noexcept { return LatentExpertStore::totalBytes(expertLayers); }
 
 uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk, bool externalDraft,
-                                   bool vision) {
+                                   bool vision, kv::Format kvFormat) {
   if (!lanes || lanes > maximumLanes)
     throw std::invalid_argument("invalid NemoChonk lane count");
   const uint64_t base = (quantizeTrunk ? (6656ULL << 20) : (11904ULL << 20)) + (vision ? (1408ULL << 20) : 0ULL);
@@ -2656,20 +2723,21 @@ uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, bool quanti
   const uint64_t longContextScratch = scoresBytes > (150ULL << 20) ? scoresBytes : 0ULL;
   const uint64_t extraLanes = uint64_t{lanes - 1} * (224ULL << 20);
   const uint64_t draftExtra = externalDraft ? ((1280ULL << 20) + uint64_t{lanes} * (64ULL << 20)) : 0;
-  return base + longContextScratch + extraLanes + draftExtra + uint64_t{poolPageCount(context, lanes)} * pageBytes();
+  return base + longContextScratch + extraLanes + draftExtra +
+         uint64_t{poolPageCount(context, lanes)} * pageBytes(kvFormat);
 }
 
 uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk, uint64_t expertMemoryBytes,
-                                  bool externalDraft, bool vision) {
+                                  bool externalDraft, bool vision, kv::Format kvFormat) {
   if (!lanes || lanes > maximumLanes)
     throw std::invalid_argument("invalid NemoChonk lane count");
   if (expertMemoryBytes > 0)
-    return nonExpertBytes(context, lanes, quantizeTrunk, externalDraft, vision) +
+    return nonExpertBytes(context, lanes, quantizeTrunk, externalDraft, vision, kvFormat) +
            std::min(expertMemoryBytes, totalExpertMemoryBytes());
   const uint64_t base = (quantizeTrunk ? (58ULL << 30) : (62ULL << 30)) + (vision ? (1408ULL << 20) : 0ULL);
   const uint64_t extraLanes = uint64_t{lanes - 1} * (224ULL << 20);
   const uint64_t draftExtra = externalDraft ? ((1280ULL << 20) + uint64_t{lanes} * (64ULL << 20)) : 0;
-  return base + extraLanes + draftExtra + uint64_t{poolPageCount(context, lanes)} * pageBytes();
+  return base + extraLanes + draftExtra + uint64_t{poolPageCount(context, lanes)} * pageBytes(kvFormat);
 }
 
 struct NemoChonk::Impl final {
@@ -2684,6 +2752,7 @@ struct NemoChonk::Impl final {
   std::vector<ElasticPool *> elasticPools;
   std::unique_ptr<NemoWeightMemory> weightMem;
   uint32_t context, capacity, numLanes, poolPages;
+  kv::Format kvFormat = kv::Format::Int8;
   bool hasPredictor = true;
   bool hasExternalDraft = false;
   static constexpr uint32_t rowBytes = WIDE_WIDTH * 2;
@@ -2745,12 +2814,14 @@ struct NemoChonk::Impl final {
 
   Impl(MetalBackend &device, const std::filesystem::path &directory, uint32_t window, uint32_t rows,
        uint32_t imagePatches, uint32_t laneCount, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
-       std::optional<std::filesystem::path> draftDirectory)
+       std::optional<std::filesystem::path> draftDirectory, kv::Format kvFmt)
       : backend(device), storage(device, {}), context(window), capacity(rows), numLanes(laneCount),
-        poolPages(poolPageCount(window, laneCount)), hasExternalDraft(draftDirectory.has_value()),
+        poolPages(poolPageCount(window, laneCount)), kvFormat(kvFmt), hasExternalDraft(draftDirectory.has_value()),
         text(backend, rows, window) {
     if (!numLanes || numLanes > maximumLanes)
       throw std::invalid_argument("invalid NemoChonk lane count");
+    if (kvFormat != kv::Format::Int8 && kvFormat != kv::Format::BFloat16 && kvFormat != kv::Format::Q4)
+      throw std::invalid_argument("NemoChonk supports --kv-format int8, bf16, or q4_gs32_zpf16");
     if (hasExternalDraft) {
       const NemoDraftConfig cfg = readDraftConfig(*draftDirectory / "config.json");
       dflashLayout = cfg.layout;
@@ -2768,7 +2839,37 @@ struct NemoChonk::Impl final {
         OmlxLoader(*source, cfg, nullptr).vision();
         encoder = std::make_unique<ops::Pixtral>(backend, OmlxLoader(*source, cfg, &storage).vision(), imagePatches);
       }
-      weights = OmlxLoader(*source, cfg, &storage, &backend, quantizeTrunk).load(&hasPredictor, hasExternalDraft);
+      if (expertStreaming.memoryBytes > 0) {
+        std::vector<std::vector<LatentExpertSource>> streamSources;
+        streamSources.reserve(expertLayers);
+        weights = OmlxLoader(*source, cfg, &storage, &backend, quantizeTrunk, &streamSources)
+                      .load(&hasPredictor, hasExternalDraft);
+        if (!streamSources.empty()) {
+          uint32_t targetMoELayers = 0;
+          for (const auto &l : weights.layers)
+            if (l.ffn && l.ffn->shortcut && l.ffn->shortcut->weights.expandTrellis.active() &&
+                !l.ffn->shortcut->weights.expandTrellis.tiles)
+              ++targetMoELayers;
+          LatentExpertStoreOptions opts;
+          opts.memoryBytes = expertStreaming.memoryBytes;
+          opts.floorBytes = expertStreaming.floorBytes;
+          opts.elasticChunkBytes = 512ULL << 20;
+          opts.prefillLayers = targetMoELayers;
+          opts.checkSources = [src = source] { src->checkUnchanged(); };
+          expertStore = std::make_shared<LatentExpertStore>(backend, std::move(streamSources), source, std::move(opts));
+          for (auto &l : weights.layers)
+            if (l.ffn && l.ffn->shortcut && l.ffn->shortcut->weights.expandTrellis.active() &&
+                !l.ffn->shortcut->weights.expandTrellis.tiles)
+              l.ffn->shortcut->weights.stream = expertStore.get();
+          if (hasPredictor && !hasExternalDraft && weights.predictor.routed.expandTrellis.active() &&
+              !weights.predictor.routed.expandTrellis.tiles)
+            weights.predictor.routed.stream = expertStore.get();
+          expertPool = std::make_unique<LatentExpertStorePool>(*expertStore);
+          elasticPools.push_back(expertPool.get());
+        }
+      } else {
+        weights = OmlxLoader(*source, cfg, &storage, &backend, quantizeTrunk).load(&hasPredictor, hasExternalDraft);
+      }
       if (hasExternalDraft) hasPredictor = false;
     } else if (isSafetensors) {
       source = std::make_shared<SafetensorsCheckpoint>(directory);
@@ -3171,21 +3272,36 @@ struct NemoChonk::Impl final {
       return shared(backend, size, name);
     };
     const size_t targetSparse = static_cast<size_t>(std::ranges::count(kLayers, '*'));
-    for (size_t i = 0; i < targetSparse; ++i)
-      history.push_back({cache("sparse keys", positions * SPARSE_MQA_WIDTH),
-                         cache("sparse key scales", positions * (SPARSE_MQA_WIDTH / 128u)),
-                         cache("sparse values", positions * SPARSE_MQA_WIDTH),
-                         cache("sparse value scales", positions * (SPARSE_MQA_WIDTH / 128u)),
-                         cache("index keys", positions * SPARSE_INDEX_WIDTH),
-                         cache("index scales", positions)});
-    if (hasPredictor) {
-      history.push_back({cache("predictor keys", positions * SPARSE_MQA_WIDTH),
-                         cache("predictor key scales", positions * (SPARSE_MQA_WIDTH / 128u)),
-                         cache("predictor values", positions * SPARSE_MQA_WIDTH),
-                         cache("predictor value scales", positions * (SPARSE_MQA_WIDTH / 128u)),
-                         cache("predictor index", positions * SPARSE_INDEX_WIDTH),
-                         cache("predictor index scales", positions)});
-    }
+    auto makeHistory = [&](const char *tag) -> ops::SparseHistory {
+      const std::string p(tag);
+      if (kvFormat == kv::Format::BFloat16) {
+        return {cache((p + " keys").c_str(), positions * SPARSE_MQA_WIDTH * 2u),
+                {},
+                cache((p + " values").c_str(), positions * SPARSE_MQA_WIDTH * 2u),
+                {},
+                cache((p + " index").c_str(), positions * SPARSE_INDEX_WIDTH),
+                cache((p + " index scales").c_str(), positions),
+                ops::SparseKvKind::Bf16};
+      }
+      if (kvFormat == kv::Format::Q4) {
+        return {cache((p + " keys").c_str(), positions * (SPARSE_MQA_WIDTH / 2u)),
+                cache((p + " key scales").c_str(), positions * (SPARSE_MQA_WIDTH / 32u) * 4u),
+                cache((p + " values").c_str(), positions * (SPARSE_MQA_WIDTH / 2u)),
+                cache((p + " value scales").c_str(), positions * (SPARSE_MQA_WIDTH / 32u) * 4u),
+                cache((p + " index").c_str(), positions * SPARSE_INDEX_WIDTH),
+                cache((p + " index scales").c_str(), positions),
+                ops::SparseKvKind::Q4};
+      }
+      return {cache((p + " keys").c_str(), positions * SPARSE_MQA_WIDTH),
+              cache((p + " key scales").c_str(), positions * (SPARSE_MQA_WIDTH / 128u)),
+              cache((p + " values").c_str(), positions * SPARSE_MQA_WIDTH),
+              cache((p + " value scales").c_str(), positions * (SPARSE_MQA_WIDTH / 128u)),
+              cache((p + " index").c_str(), positions * SPARSE_INDEX_WIDTH),
+              cache((p + " index scales").c_str(), positions),
+              ops::SparseKvKind::Fp8};
+    };
+    for (size_t i = 0; i < targetSparse; ++i) history.push_back(makeHistory("sparse"));
+    if (hasPredictor) history.push_back(makeHistory("predictor"));
   }
 
   Lane &laneAt(uint32_t index) {
@@ -3810,12 +3926,13 @@ struct NemoChonk::Impl final {
 
 NemoChonk::NemoChonk(MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
                      uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
-                     std::optional<std::filesystem::path> draftDirectory)
+                     std::optional<std::filesystem::path> draftDirectory, kv::Format kvFormat)
     : impl_(std::make_unique<Impl>(backend, directory, context, chunk, imagePatches, lanes, quantizeTrunk,
-                                   expertStreaming, std::move(draftDirectory))) {}
+                                   expertStreaming, std::move(draftDirectory), kvFormat)) {}
 
 NemoChonk::~NemoChonk() = default;
 WeightMemory &NemoChonk::weightMemory() noexcept { return *impl_->weightMem; }
+kv::Format NemoChonk::kvFormat() const noexcept { return impl_->kvFormat; }
 std::span<ElasticPool *const> NemoChonk::pools() noexcept { return impl_->elasticPools; }
 std::optional<ExpertStoreStats> NemoChonk::expertStoreStats() const {
   if (!impl_->expertStore) return std::nullopt;
@@ -4035,11 +4152,24 @@ void NemoChonk::finishStep(uint32_t laneIndex, bool copyLogits) {
   }
 }
 
-uint64_t NemoChonk::pageBytes() {
+uint64_t NemoChonk::pageBytes(kv::Format kvFormat) {
   const uint64_t targetLayers = static_cast<uint64_t>(std::ranges::count(kLayers, '*'));
-  const uint64_t targetPerToken = 2 * (SPARSE_MQA_WIDTH + SPARSE_MQA_WIDTH / 128u) + SPARSE_INDEX_WIDTH + 1u;
-  const uint64_t predictorPerToken = targetPerToken;
-  return kv::kPageTokens * (targetLayers * targetPerToken + predictorPerToken);
+  uint64_t kvPerToken = 0;
+  switch (kvFormat) {
+  case kv::Format::BFloat16:
+    kvPerToken = 2u * SPARSE_MQA_WIDTH * 2u;
+    break;
+  case kv::Format::Int8:
+    kvPerToken = 2u * (SPARSE_MQA_WIDTH + SPARSE_MQA_WIDTH / 128u);
+    break;
+  case kv::Format::Q4:
+    kvPerToken = 2u * (SPARSE_MQA_WIDTH / 2u + (SPARSE_MQA_WIDTH / 32u) * 4u);
+    break;
+  default:
+    throw std::invalid_argument("unsupported NemoChonk KV format");
+  }
+  const uint64_t perToken = kvPerToken + SPARSE_INDEX_WIDTH + 1u;
+  return kv::kPageTokens * (targetLayers + 1u) * perToken;
 }
 
 uint64_t NemoChonk::stateSnapshotBytes(bool externalDraft) {

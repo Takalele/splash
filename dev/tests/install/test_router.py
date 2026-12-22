@@ -826,13 +826,37 @@ class LauncherTest(unittest.TestCase):
                     Path("/tmp/r.json"),
                 )
             cmd = commands[0]
-            self.assertIn("--kv-format=bf16", cmd)
+            # Inherited nvfp4 adapts to int8 (default), so serve_argv omits --kv-format.
+            self.assertFalse(any(a.startswith("--kv-format") for a in cmd))
             self.assertIn("--max-cache-disk=0", cmd)
             # 4 is the default --max-concurrent-requests, so serve_argv omits it.
             self.assertFalse(any(a.startswith("--max-concurrent-requests") for a in cmd))
             self.assertNotIn("--persistent-cache", cmd)
             self.assertFalse(any(a.startswith("--cache-dir") for a in cmd))
             self.assertNotIn("--cache-model-slots", cmd)
+
+            # Explicit q4_gs32_zpf16 and expert-memory overrides are preserved for NemoChonk.
+            commands.clear()
+            overrides = router.ModelOverrides.load(
+                args.model,
+                (),
+                cli_options=(
+                    "NemoChonk-oQ3h:kv-format=q4_gs32_zpf16",
+                    "NemoChonk-oQ3h:expert-memory=8G",
+                ),
+            )
+            spawn_q4 = router._spawner(
+                args, cache_slots=lambda _installed: 2, overrides=overrides
+            )
+            with mock.patch("subprocess.Popen", side_effect=fake_popen):
+                spawn_q4(
+                    router.Installed("NemoChonk-oQ3h", nemo),
+                    "/tmp/s.sock",
+                    Path("/tmp/r.json"),
+                )
+            cmd_q4 = commands[0]
+            self.assertIn("--kv-format=q4_gs32_zpf16", cmd_q4)
+            self.assertIn("--expert-memory=8589934592", cmd_q4)
 
     def test_switch_launcher_error_rolls_back(self):
         from install import launcher

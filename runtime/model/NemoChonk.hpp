@@ -47,6 +47,13 @@ struct NemoDFlashProposalDist final {
   std::span<const float> probs;
 };
 
+struct OmlxWeightStats final {
+  uint64_t totalBytes = 0;
+  uint64_t expertWordsBytes = 0;
+  uint64_t slotStride = 0;
+  uint32_t expertLayers = 0;
+};
+
 struct NemoExpertStreaming final {
   // 0 disables streaming (all routed experts stay resident).
   uint64_t memoryBytes = 0;
@@ -85,6 +92,8 @@ public:
   static bool trunkIsQ8(const std::filesystem::path &directory);
   static void inspect(const std::filesystem::path &directory, bool vision);
   static void inspectOmlx(const std::filesystem::path &directory, bool vision);
+  static std::optional<OmlxWeightStats> omlxWeightStats(const std::filesystem::path &directory,
+                                                        bool externalDraft = false, bool vision = false);
   static std::optional<uint64_t> omlxWeightBytes(const std::filesystem::path &directory, bool externalDraft = false,
                                                  bool vision = false);
   static void inspectGguf(const std::filesystem::path &targetHeaders, bool vision,
@@ -92,17 +101,22 @@ public:
   static void inspectVisionGguf(const std::filesystem::path &visionDirectory, SourceContents contents);
   static void inspectDraft(const std::filesystem::path &configPath);
   static uint64_t minimumExpertMemoryBytes() noexcept;
+  static uint64_t minimumExpertMemoryBytes(uint32_t layers, uint64_t slotStride) noexcept;
   static uint64_t totalExpertMemoryBytes() noexcept;
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                 bool externalDraft = false, bool vision = false);
+                                 bool externalDraft = false, bool vision = false,
+                                 kv::Format kvFormat = kv::Format::Int8);
   static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                uint64_t expertMemoryBytes = 0, bool externalDraft = false, bool vision = false);
+                                uint64_t expertMemoryBytes = 0, bool externalDraft = false, bool vision = false,
+                                kv::Format kvFormat = kv::Format::Int8);
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
             uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
             NemoExpertStreaming expertStreaming = {},
-            std::optional<std::filesystem::path> draftDirectory = std::nullopt);
+            std::optional<std::filesystem::path> draftDirectory = std::nullopt,
+            kv::Format kvFormat = kv::Format::Int8);
   ~NemoChonk();
   WeightMemory &weightMemory() noexcept;
+  [[nodiscard]] kv::Format kvFormat() const noexcept;
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept;
   [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const;
   [[nodiscard]] bool streamsExperts() const noexcept;
@@ -133,7 +147,7 @@ public:
   void commit(uint32_t acceptedProposals, uint32_t lane = 0, bool copyLogits = true);
   void finishStep(uint32_t lane = 0, bool copyLogits = true);
   [[nodiscard]] std::span<const float> logits(uint32_t lane = 0) const;
-  static uint64_t pageBytes();
+  static uint64_t pageBytes(kv::Format kvFormat = kv::Format::Int8);
   static uint64_t stateSnapshotBytes(bool externalDraft = false);
   [[nodiscard]] uint64_t snapshotBytes() const noexcept;
   void captureState(uint32_t lane, std::span<uint8_t> dst) const;

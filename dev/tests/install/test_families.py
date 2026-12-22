@@ -17,7 +17,6 @@ ROOT = Path(__file__).resolve().parents[3]
 UNUSABLE = {
     "NemoChonk-Nano-95B-A7B": {
         "--max-cache-disk",
-        "--kv-format",
         "--activations",
         "--verify-rows",
         "--chat-template-file",
@@ -166,7 +165,7 @@ class OptionReportTests(unittest.TestCase):
         formats = {name: ["int8", "bf16"] for name in UNUSABLE}
         formats["Qwen4-35B-A3B"].append("nvfp4")
         formats["Muse-Glimmer-1.5-30B"].append("q4_gs32_zpf16")
-        formats["NemoChonk-Nano-95B-A7B"] = ["bf16"]
+        formats["NemoChonk-Nano-95B-A7B"].append("q4_gs32_zpf16")
         self.assertEqual(
             {name: family["kv_formats"] for name, family in report.items()},
             formats,

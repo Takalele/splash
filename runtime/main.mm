@@ -348,28 +348,39 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       std::filesystem::is_directory(draftPath) ? std::optional{draftPath} : std::nullopt;
   const bool externalDraft = draftDir.has_value();
   const bool hasVision = core.maxImagePatches != 0;
-  ResidentModel::ExpertStreaming expertStreaming{};
-  const uint64_t residentBytes = [&]() -> uint64_t {
-    if (const auto omlxWeights = ResidentModel::omlxWeightBytes(resources.modelRoot / "target", externalDraft, hasVision)) {
-      const uint64_t kvAndScratch =
-          ResidentModel::nonExpertBytes(context, lanes, true, externalDraft, hasVision) -
-          ((6656ULL << 20) + (hasVision ? (1408ULL << 20) : 0ULL));
-      return *omlxWeights + (1024ULL << 20) + kvAndScratch;
-    }
-    return ResidentModel::requiredBytes(context, lanes, q8Trunk, 0, externalDraft, hasVision);
-  }();
-  const bool isOmlx = ResidentModel::omlxWeightBytes(resources.modelRoot / "target", externalDraft, hasVision).has_value();
-  const uint64_t minExperts = ResidentModel::minimumExpertMemoryBytes();
-  const uint64_t allExperts = ResidentModel::totalExpertMemoryBytes();
+  if (resources.kvFormat != kv::Format::Int8 && resources.kvFormat != kv::Format::BFloat16 &&
+      resources.kvFormat != kv::Format::Q4) {
+    throw UsageError("--kv-format " + std::string(kv::formatName(resources.kvFormat)) + " is not supported for " +
+                     std::string(ResidentModel::family) + "; " + std::string(ResidentModel::family) +
+                     " takes int8, bf16 or q4_gs32_zpf16");
+  }
+  const auto omlxStats = ResidentModel::omlxWeightStats(resources.modelRoot / "target", externalDraft, hasVision);
+  const bool isOmlx = omlxStats.has_value();
+  const bool omlxCanStream = isOmlx && omlxStats->expertLayers > 0 && omlxStats->slotStride > 0;
+  const uint64_t omlxKvAndScratch =
+      isOmlx ? (ResidentModel::nonExpertBytes(context, lanes, true, externalDraft, hasVision, resources.kvFormat) -
+                ((6656ULL << 20) + (hasVision ? (1408ULL << 20) : 0ULL)))
+             : 0ULL;
+  const uint64_t nonExpert =
+      isOmlx ? ((omlxStats->totalBytes - omlxStats->expertWordsBytes) + (1024ULL << 20) + omlxKvAndScratch)
+             : ResidentModel::nonExpertBytes(context, lanes, q8Trunk, externalDraft, hasVision, resources.kvFormat);
+  const uint64_t residentBytes =
+      isOmlx ? (omlxStats->totalBytes + (1024ULL << 20) + omlxKvAndScratch)
+             : ResidentModel::requiredBytes(context, lanes, q8Trunk, 0, externalDraft, hasVision, resources.kvFormat);
+  const uint64_t minExperts =
+      omlxCanStream ? ResidentModel::minimumExpertMemoryBytes(omlxStats->expertLayers, omlxStats->slotStride)
+                    : ResidentModel::minimumExpertMemoryBytes();
+  const uint64_t allExperts = omlxCanStream ? omlxStats->expertWordsBytes : ResidentModel::totalExpertMemoryBytes();
   const uint64_t charged = governor.snapshot().chargedBytes;
   const uint64_t budget = limit > charged ? limit - charged : 0;
+  ResidentModel::ExpertStreaming expertStreaming{};
   switch (resources.expertMemory.mode) {
     case StreamedSetting::Mode::Off:
       break;
     case StreamedSetting::Mode::Size:
     case StreamedSetting::Mode::Loaded:
-      if (isOmlx)
-        throw UsageError("--expert-memory streaming is not supported for oMLX Trellis checkpoints; omit it to run resident");
+      if (isOmlx && !omlxCanStream)
+        throw UsageError("--expert-memory streaming requires Trellis routed experts in this oMLX checkpoint");
       if (resources.expertMemory.bytes < minExperts)
         throw UsageError("--expert-memory needs at least " + std::to_string((minExperts + (1ULL << 20) - 1) >> 20) +
                          " MiB for " + std::string(ResidentModel::family));
@@ -378,11 +389,10 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       break;
     case StreamedSetting::Mode::Auto:
       if (residentBytes > budget) {
-        if (isOmlx)
+        if (isOmlx && !omlxCanStream)
           throw UsageError("oMLX NemoChonk checkpoint needs ~" + std::to_string(residentBytes >> 20) +
                            " MiB resident (budget " + std::to_string(budget >> 20) +
                            " MiB); lower --max-context or use a smaller oQh quant");
-        const uint64_t nonExpert = ResidentModel::nonExpertBytes(context, lanes, q8Trunk, externalDraft, hasVision);
         if (budget < nonExpert + minExperts)
           throw UsageError("resident target needs at least " + std::to_string((nonExpert + minExperts) >> 20) +
                            " MiB with streamed experts (budget " + std::to_string(budget >> 20) + " MiB)");
@@ -401,11 +411,12 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                                 minExperts, expertStreaming.memoryBytes))
             : 0;
     const auto bytes =
-        isOmlx ? residentBytes
-               : ResidentModel::requiredBytes(context, lanes, q8Trunk, startupExpertBytes, externalDraft, hasVision);
+        isOmlx ? (startupExpertBytes ? (nonExpert + std::min(startupExpertBytes, allExperts)) : residentBytes)
+               : ResidentModel::requiredBytes(context, lanes, q8Trunk, startupExpertBytes, externalDraft, hasVision,
+                                              resources.kvFormat);
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
-                                               lanes, quantizeTrunk, expertStreaming, draftDir);
+                                               lanes, quantizeTrunk, expertStreaming, draftDir, resources.kvFormat);
     });
     if (!result)
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
@@ -416,6 +427,11 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
     }
   }
   governor.ledger().close(claim);
+  logLine("Resident KV cache: ", kv::formatName(resources.kvFormat), " (--kv-format)");
+  if (const auto stats = target->expertStoreStats()) {
+    logLine("Routed experts stream from SSD: ", stats->slots, " slots (", stats->liveBytes >> 20, " MiB live, ",
+            stats->floorBytes >> 20, " MiB floor, ", stats->capBytes >> 20, " MiB cap)");
+  }
   for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
   KvPool pool(*target, target->pageCount());
   Cache cache(pool, nullptr, {});

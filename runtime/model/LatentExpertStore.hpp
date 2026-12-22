@@ -30,8 +30,17 @@ struct GgufExpertSlice final {
   uint64_t bytes = 0;  // GGML MXFP4 bytes for one expert matrix (1,671,168 B)
 };
 
-// One routed expert's source weights: either four safetensors U8 tensors
-// (w1/w2 codes and scales) or two GGUF GGML_TYPE_MXFP4 slices (ggufW1, ggufW2).
+// One routed expert's slice of a 3D oMLX oQh v2 Trellis tensor ([512, out, K*W/256]).
+struct TrellisExpertSlice final {
+  const WeightSource *file = nullptr;
+  uint64_t offset = 0; // byte offset inside file's tensor data section
+  uint64_t bytes = 0;  // raw tq_words bytes for one expert matrix
+  uint32_t code = 0;   // TrellisCode (16..48)
+};
+
+// One routed expert's source weights: four safetensors U8 MXFP4 tensors
+// (w1/w2 codes and scales), two GGUF GGML_TYPE_MXFP4 slices (ggufW1, ggufW2),
+// or two oMLX oQh v2 Trellis tq_words slices (trellisW1, trellisW2).
 struct LatentExpertSource final {
   const SourceTensor *w1Codes = nullptr;
   const SourceTensor *w1Scales = nullptr;
@@ -39,12 +48,17 @@ struct LatentExpertSource final {
   const SourceTensor *w2Scales = nullptr;
   GgufExpertSlice ggufW1{};
   GgufExpertSlice ggufW2{};
+  TrellisExpertSlice trellisW1{};
+  TrellisExpertSlice trellisW2{};
 };
 
 // Unpack `blockCount` contiguous GGML block_mxfp4 blocks (17 B each: [e8m0,
 // split-half qs[16]]) into Splash's split layout (adjacent-pair codes[16] and
 // separate e8m0 scales[1]).
 void unpackGgmlMxfp4Matrix(const uint8_t *src, uint8_t *dstCodes, uint8_t *dstScales, uint64_t blockCount) noexcept;
+
+// Unpack oQh v2 striped Trellis words in-place into Splash's TRELLIS_TILE_STRIDE layout.
+void unpackTrellisWordsInPlace(uint32_t *data, uint32_t columns, uint64_t tileRows, uint32_t code);
 
 struct LatentExpertStoreOptions final {
   // Total GPU memory cap for the expert cache (chunks + slot tables).
@@ -74,9 +88,11 @@ public:
   LatentExpertStore &operator=(const LatentExpertStore &) = delete;
 
   // Minimum bytes needed to hold one full layer (512 experts) plus slot tables.
-  [[nodiscard]] static uint64_t minimumBytes(uint32_t numLayers) noexcept;
+  [[nodiscard]] static uint64_t minimumBytes(uint32_t numLayers,
+                                             uint64_t slotStride = LATENT_EXPERT_SLOT_STRIDE) noexcept;
   // Total bytes to hold every routed expert across `numLayers` layers.
-  [[nodiscard]] static uint64_t totalBytes(uint32_t numLayers) noexcept;
+  [[nodiscard]] static uint64_t totalBytes(uint32_t numLayers,
+                                           uint64_t slotStride = LATENT_EXPERT_SLOT_STRIDE) noexcept;
 
   // ops::LatentExpertStream
   void addLoad(metal::CommandGraph &graph, uint32_t layer, uint32_t rows, bool isPrefill,
@@ -84,6 +100,7 @@ public:
                const std::function<void()> &beside = {}) const override;
   [[nodiscard]] metal::MetalBuffer slotTable(uint32_t layer) const override;
   [[nodiscard]] std::shared_ptr<const std::vector<metal::MetalBuffer>> liveChunks() const override;
+  [[nodiscard]] uint32_t slotStride() const noexcept override;
 
   // WeightMemory
   [[nodiscard]] bool released() const noexcept override;

@@ -324,9 +324,10 @@ kernel void latent_trellis_rotate_contract(device bfloat *hidden [[buffer(0)]], 
   if (tid == 0) sums[row] = sum;
 }
 
-template <bool Up, bool Wide>
-inline void latent_trellis_pass_impl(device const uchar *x_bytes, device const uint *tiles, device const uint *signs,
-                                     device const float *scales, device const uint *routes,
+template <bool Up, bool Wide, bool Streamed>
+inline void latent_trellis_pass_impl(device const uchar *x_bytes, device const uint *tiles,
+                                     device const uint *slot_table, constant ulong *chunk_addrs,
+                                     device const uint *signs, device const float *scales, device const uint *routes,
                                      device const uint *grouped_routes, device const uint4 *tile_descs,
                                      device const float *contract_sums, device bfloat *output,
                                      constant LatentTrellisParams &p, uint2 g, uint sg, uint lane,
@@ -357,7 +358,16 @@ inline void latent_trellis_pass_impl(device const uchar *x_bytes, device const u
   device const float *expert_scales = scales + ulong(expert) * N;
   trellis_codes()(p.code, [&](uint code) {
     const uint strip_words = (K / 16u) * trellis_words(code);
-    device const uint *expert_tiles = tiles + ulong(expert) * (N / 16u) * strip_words;
+    device const uint *expert_tiles;
+    if constexpr (Streamed) {
+      const uint slot = slot_table[expert];
+      const uint chunk = slot >> 24u;
+      const uint local = slot & 0xFFFFFFu;
+      expert_tiles =
+          reinterpret_cast<device const uint *>(chunk_addrs[chunk] + ulong(local) * p.slot_stride + p.tile_offset);
+    } else {
+      expert_tiles = tiles + ulong(expert) * (N / 16u) * strip_words;
+    }
     const auto strip_of = [&](uint strip) { return expert_tiles + ulong(strip) * strip_words; };
     const auto finish = [&](uint r, auto sum_at) __attribute__((always_inline)) {
       const uint sum_row = Up ? (Wide ? (single ? 0u : grouped_routes[start + r] / LATENT_ROUTES) : (single ? 0u : start + r))
@@ -394,17 +404,30 @@ inline void latent_trellis_pass_impl(device const uchar *x_bytes, device const u
   });
 }
 
-#define LATENT_TRELLIS_KERNEL(Name, Up, Wide)                                                                      \
-  kernel void Name(device const uchar *x [[buffer(0)]], device const uint *tiles [[buffer(1)]],                    \
-                   device const uint *signs [[buffer(2)]], device const float *scales [[buffer(3)]],               \
-                   device const uint *routes [[buffer(4)]], device const uint *grouped_routes [[buffer(5)]],       \
-                   device const uint4 *tile_descs [[buffer(6)]], device const float *contract_sums [[buffer(7)]],  \
-                   device bfloat *output [[buffer(8)]], constant LatentTrellisParams &p [[buffer(9)]],             \
-                   uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],           \
-                   uint lane [[thread_index_in_simdgroup]]) {                                                      \
-    threadgroup conditional_t<Wide, latent_trellis::WideSums, latent_trellis::StagedShared> shared;                \
-    latent_trellis_pass_impl<Up, Wide>(x, tiles, signs, scales, routes, grouped_routes, tile_descs, contract_sums, \
-                                       output, p, g, sg, lane, shared);                                            \
+#define LATENT_TRELLIS_KERNEL(Name, Up, Wide)                                                                          \
+  kernel void Name(device const uchar *x [[buffer(0)]], device const uint *tiles [[buffer(1)]],                        \
+                   device const uint *signs [[buffer(2)]], device const float *scales [[buffer(3)]],                   \
+                   device const uint *routes [[buffer(4)]], device const uint *grouped_routes [[buffer(5)]],           \
+                   device const uint4 *tile_descs [[buffer(6)]], device const float *contract_sums [[buffer(7)]],      \
+                   device bfloat *output [[buffer(8)]], constant LatentTrellisParams &p [[buffer(9)]],                 \
+                   uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],               \
+                   uint lane [[thread_index_in_simdgroup]]) {                                                          \
+    threadgroup conditional_t<Wide, latent_trellis::WideSums, latent_trellis::StagedShared> shared;                    \
+    latent_trellis_pass_impl<Up, Wide, false>(x, tiles, nullptr, nullptr, signs, scales, routes, grouped_routes,       \
+                                              tile_descs, contract_sums, output, p, g, sg, lane, shared);              \
+  }                                                                                                                    \
+  kernel void Name##_stream(                                                                                           \
+      device const uchar *x [[buffer(0)]], device const uint *slot_table [[buffer(1)]],                                \
+      device const uint *signs [[buffer(2)]], device const float *scales [[buffer(3)]],                                \
+      device const uint *routes [[buffer(4)]], device const uint *grouped_routes [[buffer(5)]],                        \
+      device const uint4 *tile_descs [[buffer(6)]], device const float *contract_sums [[buffer(7)]],                   \
+      device bfloat *output [[buffer(8)]], constant LatentTrellisParams &p [[buffer(9)]],                              \
+      constant ulong *chunk_addrs [[buffer(10)]], uint2 g [[threadgroup_position_in_grid]],                            \
+      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                           \
+    threadgroup conditional_t<Wide, latent_trellis::WideSums, latent_trellis::StagedShared> shared;                    \
+    latent_trellis_pass_impl<Up, Wide, true>(x, nullptr, slot_table, chunk_addrs, signs, scales, routes,               \
+                                             grouped_routes, tile_descs, contract_sums, output, p, g, sg, lane,        \
+                                             shared);                                                                  \
   }
 LATENT_TRELLIS_KERNEL(latent_trellis_expand_w32, true, true)
 LATENT_TRELLIS_KERNEL(latent_trellis_expand_s32, true, false)

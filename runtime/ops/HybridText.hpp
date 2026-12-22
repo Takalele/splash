@@ -55,15 +55,16 @@ struct ExpertMatrix final {
 };
 
 struct TrellisExpertMatrix final {
-  metal::MetalBuffer tiles;  // [E, N/16, K/16, W] unpacked in TRELLIS_TILE_STRIDE order
+  metal::MetalBuffer tiles;  // [E, N/16, K/16, W] unpacked in TRELLIS_TILE_STRIDE order (empty when streamed)
   metal::MetalBuffer signs;  // [E, (K + N) / 8]
   metal::MetalBuffer scales; // [E, N] float32
   uint32_t code = 0;         // TrellisCode (16..48)
   uint32_t rotIn = 0;        // 256 for expand, 4096 for contract
+  uint32_t streamedTileOffset = 0; // byte offset inside a streamed slot (0 for expand, w1Bytes for contract)
   [[nodiscard]] bool active() const noexcept { return code != 0; }
 };
 
-// Streamed MXFP4 routed expert store interface (implemented by
+// Streamed routed expert store interface (implemented by
 // model::LatentExpertStore). Keeps runtime/ops free of model dependencies.
 class LatentExpertStream {
 public:
@@ -73,6 +74,7 @@ public:
                        const std::function<void()> &beside = {}) const = 0;
   [[nodiscard]] virtual metal::MetalBuffer slotTable(uint32_t layer) const = 0;
   [[nodiscard]] virtual std::shared_ptr<const std::vector<metal::MetalBuffer>> liveChunks() const = 0;
+  [[nodiscard]] virtual uint32_t slotStride() const noexcept { return LATENT_EXPERT_SLOT_STRIDE; }
 };
 
 struct LatentWeights final {
@@ -106,10 +108,13 @@ enum class SparsePass { Target, Prediction, PredictionCache };
 
 enum class TextEpilogue { None, Relu2, Add };
 
+enum class SparseKvKind : uint8_t { Bf16 = 0, Fp8 = 1, Q4 = 2 };
+
 struct SparseHistory final {
   metal::MetalBuffer keys, keyScales;
   metal::MetalBuffer values, valueScales;
   metal::MetalBuffer index, indexScales;
+  SparseKvKind kvKind = SparseKvKind::Fp8;
 };
 
 // Scratch belongs to one command at a time. Each layer consumes the preceding
