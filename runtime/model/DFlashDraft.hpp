@@ -291,6 +291,7 @@ struct DFlashDraftStep final {
   std::span<const uint32_t> cacheLengths;
   std::span<const ops::DraftTreeLane> lanes;
   std::array<uint8_t, ExecutionLimits::maximumBatchWidth> order{};
+  std::array<uint32_t, kVocabularies> first{};
   std::array<uint32_t, kVocabularies> holding{};
 };
 

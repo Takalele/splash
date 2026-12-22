@@ -1227,8 +1227,11 @@ kernel void draft_select_top16_sharded(
   uint shard = local % shards;
   const uint place = params.place[batch];
   uint tokens = 0;
-  for (uint r = 0; r < params.runs && place < params.run[r].lanes; ++r)
-    tokens += params.run[r].tokens;
+  for (uint r = 0; r < params.runs; ++r) {
+    constant DraftTokenRun &run = params.run[r];
+    if (place < run.first_lane || place >= run.first_lane + run.lanes) continue;
+    tokens += run.tokens;
+  }
   const uint shard_tokens = (tokens + shards - 1) / shards;
   const uint begin = min(shard * shard_tokens, tokens);
   const uint end = min(begin + shard_tokens, tokens);
@@ -1241,11 +1244,13 @@ kernel void draft_select_top16_sharded(
   }
   float threshold = -INFINITY;
   uint first = 0;
-  for (uint r = 0; r < params.runs && place < params.run[r].lanes; ++r) {
+  for (uint r = 0; r < params.runs; ++r) {
     constant DraftTokenRun &run = params.run[r];
+    if (place < run.first_lane || place >= run.first_lane + run.lanes) continue;
     const uint from = max(begin, first), to = min(end, first + run.tokens);
     if (from < to)
-      top16_scan(logits, run.logits + (ulong(place) * Positions + position) * run.stride + (from - first),
+      top16_scan(logits,
+                 run.logits + (ulong(place - run.first_lane) * Positions + position) * run.stride + (from - first),
                  run.token + (from - first), to - from, thread_index, values, ids, threshold);
     first += run.tokens;
   }

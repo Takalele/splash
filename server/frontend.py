@@ -170,6 +170,17 @@ def _declarations(messages):
     return messages, leading, later
 
 
+def _sort_mapping_keys(value):
+    """Recursively sort dict keys while preserving list/tuple order (#1382)."""
+    if isinstance(value, dict):
+        return {key: _sort_mapping_keys(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        return [_sort_mapping_keys(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sort_mapping_keys(item) for item in value)
+    return value
+
+
 def _head_tokens(messages, tools, tokens, openings):
     """Where the prompt's head ends: its system message and the tools the
     template renders before any other message, which other conversations of
@@ -263,6 +274,7 @@ class Frontend:
         default_thinking_token_budget=None,
         sampling_defaults=None,
         strict_thinking="off",
+        cache_min_tokens=0,
     ):
         # What the engine serves, from its Ready (backend.runtime.capabilities):
         # the context follows the latest engine (max_context); its lanes are
@@ -322,6 +334,7 @@ class Frontend:
         ):
             raise ValueError("invalid default_thinking_token_budget")
         self.default_thinking_token_budget = default_thinking_token_budget
+        self.cache_min_tokens = cache_min_tokens
         # Which thinking requests end their thinking only at its close, never
         # at a stop token (--strict-thinking): auto, those that may call a
         # tool; on, every one; off, none.
@@ -949,6 +962,9 @@ class Frontend:
                     f"tool {name} cannot be called by this model: a message that "
                     "opens as its call is the model's own reasoning or text",
                 )
+        # Canonicalize tool-schema dict keys recursively (preserving array order)
+        # so reordered JSON properties do not bust the prefix cache (#1382).
+        lists = [_sort_mapping_keys(group) for group in lists]
         # The head's lists, the top-level one and the leading declarations',
         # then each later declaration's, which it holds normalized.
         head = lists[: 1 + len(leading)]
@@ -1623,6 +1639,8 @@ class Frontend:
         generation options set."""
         if options.ignore_eos:
             flags |= wire.RequestFlag.IGNORE_END_OF_SEQUENCE
+        if self.cache_min_tokens and len(prompt_tokens) < self.cache_min_tokens:
+            flags |= wire.RequestFlag.NO_CACHE
         return Job(
             request_id=next(self.ids),
             prompt_tokens=prompt_tokens,

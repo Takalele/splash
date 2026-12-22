@@ -480,6 +480,11 @@ public:
   // contents undefined until written.
   void releaseMemory(const MetalBuffer &buffer);
   void restoreMemory(const MetalBuffer &buffer);
+  // Only complete, immutable weight images enter this cache. A detached view
+  // stays unbindable until the ordinary admission path takes it back.
+  void offerIdleBuffer(const MetalBuffer &buffer);
+  [[nodiscard]] bool recoverIdleBuffer(const MetalBuffer &buffer);
+  void discardIdleBuffer(const MetalBuffer &buffer);
   // Restores `buffers` in one admission of their bytes, all of them or none:
   // a buffer the driver refuses leaves every one released and throws, and a
   // refused admission throws MetalAllocationError with the cause, naming

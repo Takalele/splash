@@ -12,6 +12,7 @@
 #include <sys/sysctl.h>
 
 #include <array>
+#include <cstdlib>
 #include <functional>
 #include <stdexcept>
 #include <string_view>
@@ -164,7 +165,9 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   result.descriptor = descriptor;
   if (!result.descriptor.valid())
     throw std::invalid_argument("model descriptor is invalid");
-  result.images = std::make_shared<WeightImages>(backend, result.descriptor.sourceIdentity);
+  const char *idleImages = std::getenv("SPLASH_IDLE_IMAGES");
+  const bool volatileIdle = !idleImages || std::string_view(idleImages) != "discard";
+  result.images = std::make_shared<WeightImages>(backend, result.descriptor.sourceIdentity, volatileIdle);
   WeightImages &images = *result.images;
   // Every source's metadata is checked before the first image is written:
   // the vision tower's, the draft's and the LoRA adapter's here, the target's

@@ -1156,7 +1156,7 @@ class ProtocolPythonTests(unittest.TestCase):
                 (replace(request, flags=flags), p.IssueCode.INVALID_ENUM_VALUE)
                 for flags in (
                     1 << 5,
-                    1 << 6,
+                    1 << 7,
                     1 << 31,
                     0xFFFFFFFF,
                     True,

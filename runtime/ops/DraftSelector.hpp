@@ -126,10 +126,11 @@ struct DraftLogits final {
   uint32_t count = 0;
   std::array<uint8_t, SPLASH_MAXIMUM_BATCH_WIDTH> places{};
 
-  // Adds the block of the lanes at places 0 to `lanes` - 1, whose rows hold
-  // the tokens of `tokens` in order, `stride` floats apart from float `first`
-  // of the logits on.
-  void add(std::span<const Projection::RowRange> tokens, uint32_t stride, uint32_t lanes, uint64_t first);
+  // Adds the block of the lanes at places `firstLane` to `firstLane + lanes - 1`,
+  // whose rows hold the tokens of `tokens` in order, `stride` floats apart from
+  // float `first` of the logits on.
+  void add(std::span<const Projection::RowRange> tokens, uint32_t stride, uint32_t lanes, uint64_t first,
+           uint32_t firstLane = 0);
   // `lanes` lanes at their own places, all proposing from `subset` of a
   // vocabulary of `vocabulary` tokens, in one block.
   [[nodiscard]] static DraftLogits of(DraftVocabulary subset, uint32_t vocabulary, uint32_t stride, uint32_t lanes);

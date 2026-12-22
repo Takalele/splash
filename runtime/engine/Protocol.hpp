@@ -175,7 +175,8 @@ static_assert(kMaximumThinkingStartTokens - 2 <= SPLASH_EXCLUSION_CONTEXT_TOKENS
 // RequestFlag bits.
 inline constexpr uint32_t kReturnProgressFlag = 1U << 1;
 inline constexpr uint32_t kSpanFramesFlag = 1U << 5;
-static_assert(!((kReturnProgressFlag | kSpanFramesFlag) & kRequestFlagBits));
+inline constexpr uint32_t kNoCacheFlag = 1U << 6;
+static_assert(!((kReturnProgressFlag | kSpanFramesFlag | kNoCacheFlag) & kRequestFlagBits));
 
 struct RequestFrame {
   uint64_t requestId = 0;

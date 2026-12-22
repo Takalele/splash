@@ -23,13 +23,14 @@ constexpr uint32_t kEdgeThreads = 256;
 
 } // namespace
 
-void DraftLogits::add(std::span<const Projection::RowRange> tokens, uint32_t stride, uint32_t lanes, uint64_t first) {
+void DraftLogits::add(std::span<const Projection::RowRange> tokens, uint32_t stride, uint32_t lanes, uint64_t first,
+                      uint32_t firstLane) {
   for (const Projection::RowRange range : tokens) {
     if (!range.count) continue;
     if (count == runs.size()) throw std::invalid_argument("a draft's logits hold at most SPLASH_DRAFT_TOKEN_RUNS runs");
     if (first > std::numeric_limits<uint32_t>::max())
       throw std::overflow_error("a draft's logits exceed the kernel ABI");
-    runs[count++] = {range.first, range.count, static_cast<uint32_t>(first), stride, lanes};
+    runs[count++] = {range.first, range.count, static_cast<uint32_t>(first), stride, firstLane, lanes};
     first += range.count;
   }
 }
@@ -89,7 +90,7 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   const uint32_t count = static_cast<uint32_t>(lanes.size());
   const uint64_t proposalRows = uint64_t{count} * kPositions;
   const std::span<const DraftTokenRun> runs = std::span(logits.runs).first(logits.count);
-  if (runs.empty() || runs.front().lanes != count)
+  if (runs.empty() || runs.front().first_lane != 0 || runs.front().lanes != count)
     throw std::invalid_argument("a draft's first logits hold every lane");
   uint64_t logitFloats = 0;
   for (size_t run = 0; run < runs.size(); ++run) {
@@ -98,8 +99,8 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
       throw std::invalid_argument("a draft's tokens lie in its vocabulary");
     if (r.stride < r.tokens)
       throw std::invalid_argument("a draft's logits rows hold its tokens' columns");
-    if (!r.lanes || (run && r.lanes > runs[run - 1].lanes))
-      throw std::invalid_argument("a draft's later logits hold no more lanes");
+    if (!r.lanes || uint64_t{r.first_lane} + r.lanes > count)
+      throw std::invalid_argument("a draft's logits runs lie within its batch");
     logitFloats = std::max(logitFloats, r.logits + (uint64_t{r.lanes} * kPositions - 1) * r.stride + r.tokens);
   }
   SelectorBatchParams params{};

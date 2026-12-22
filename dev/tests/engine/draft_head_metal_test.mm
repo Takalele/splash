@@ -311,14 +311,21 @@ void lanesProposeFromTheirOwnVocabularies(MetalBackend &backend, const ops::Exec
     requireAsAlone(backend, plans, draft, lanes);
   }
   std::vector<Lane> lanes = lanesOf(8);
-  for (const bool wider : {false, true}) {
-    if (wider) lanes[3] = laneOf(3, kWholeText);
-    const Proposals step = run(backend, plans, draft, lanes);
-    for (const size_t past : {size_t{1}, size_t{2}}) {
-      const ops::Projection head = headOf(backend, draft, past);
-      require(wider ? runsRows(backend, plans, step.graph, head, kPositions) : headDispatches(step.graph, head).empty(),
-              "a step does not run the head's rows past the narrower subset for the lanes that leave it alone");
+  for (const uint32_t mode : {0U, 1U, 2U}) {
+    if (mode == 1U) {
+      lanes[3] = laneOf(3, kWholeText);  // non-CJK only: runs slice 2, skips slice 1
+    } else if (mode == 2U) {
+      lanes[3] = laneOf(3, kWholeText);
+      lanes[3].tokens.push_back(kSubsetText);  // both CJK and non-CJK: runs slices 1 and 2
     }
+    const Proposals step = run(backend, plans, draft, lanes);
+    const ops::Projection head1 = headOf(backend, draft, 1), head2 = headOf(backend, draft, 2);
+    require(mode == 2U ? runsRows(backend, plans, step.graph, head1, kPositions)
+                       : headDispatches(step.graph, head1).empty(),
+            "a step does not run slice 1 for CJK/both lanes alone");
+    require(mode >= 1U ? runsRows(backend, plans, step.graph, head2, kPositions)
+                       : headDispatches(step.graph, head2).empty(),
+            "a step does not run slice 2 for non-CJK/both lanes alone");
   }
 }
 

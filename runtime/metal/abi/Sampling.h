@@ -219,18 +219,20 @@ static_assert(sizeof(ExcludedAfterParams) ==
 // The most runs of a draft step's logits (DraftTokenRun): two of each of the
 // three vocabularies a lane may propose from (model::DFlashDraft).
 #define SPLASH_DRAFT_TOKEN_RUNS 6u
-// The logits of the `tokens` tokens from `token` on for the lanes at places 0
-// to lanes - 1 of a draft step: token + c's at proposal position i of the lane
-// at place p lies at logits + (p * SPLASH_DRAFT_PROPOSAL_TOKENS + i) * stride
-// + c, a float. A lane's anchor, whose query row proposes nothing, has none.
+// The logits of the `tokens` tokens from `token` on for the lanes at places
+// `first_lane` to `first_lane + lanes - 1` of a draft step: token + c's at
+// proposal position i of the lane at place p lies at
+// logits + ((p - first_lane) * SPLASH_DRAFT_PROPOSAL_TOKENS + i) * stride + c,
+// a float. A lane's anchor, whose query row proposes nothing, has none.
 struct DraftTokenRun {
   uint32_t token;
   uint32_t tokens;
   uint32_t logits;
   uint32_t stride;
+  uint32_t first_lane;
   uint32_t lanes;
 };
-static_assert(sizeof(DraftTokenRun) == 20, "Draft token runs are 20 bytes on both sides");
+static_assert(sizeof(DraftTokenRun) == 24, "Draft token runs are 24 bytes on both sides");
 
 // The batched selector and acceptance kernels' grids cover exactly the
 // dispatch's lanes: per-lane arrays hold those lanes, and entries past them
@@ -253,7 +255,7 @@ struct SelectorBatchParams {
   uint32_t shards;
 };
 
-static_assert(sizeof(SelectorBatchParams) == 16 + 20 * SPLASH_DRAFT_TOKEN_RUNS + 5 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SelectorBatchParams) == 16 + 24 * SPLASH_DRAFT_TOKEN_RUNS + 5 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft selector parameters are the same size on both sides");
 
 // The most tokens a host chain proposes: a verify block's rows after its

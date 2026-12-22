@@ -737,7 +737,7 @@ def serve(args):
                     serve_record.UPGRADE,
                 ) from None
             model_dir = _prepare_start(args, locks)
-            if args.switch_models:
+            if args.switch_models or args.lazy_load:
                 command, environment = _router(args, model_dir)
             else:
                 command, environment = _server(args, model_dir, record)
@@ -993,6 +993,12 @@ def parse_args(argv=None):
         "names, stopping the one loaded first; --model is the first",
     )
     model.add_argument(
+        "--lazy-load",
+        action="store_true",
+        help="start the HTTP server without loading model weights until the "
+        "first inference request arrives (#783)",
+    )
+    model.add_argument(
         "--switch-config",
         type=Path,
         default=None,
@@ -1017,6 +1023,33 @@ def parse_args(argv=None):
         f"HTTP port (default: SPLASH_PORT or {serve_options.DEFAULT_PORT})",
     )
     serve_options.add_serve_arguments(server, groups)
+    listing = commands.add_parser(
+        "list",
+        help="list installed models",
+        description="List Splash-installed models in the default models directory "
+        "and any extra directories given via --models-dir or --switch-config.",
+        allow_abbrev=False,
+    )
+    listing.add_argument(
+        "--models-dir",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="DIRECTORY",
+        help="additional models directory to scan (repeatable)",
+    )
+    listing.add_argument(
+        "--switch-config",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="optional models.json whose models_dirs, models, and aliases are included",
+    )
+    listing.add_argument(
+        "--json",
+        action="store_true",
+        help="output installed models as JSON",
+    )
     for name in clients.INSTALL_URLS:
         client = commands.add_parser(
             name,
@@ -1037,12 +1070,13 @@ def parse_args(argv=None):
     else:
         args = parser.parse_args(argv)
     # An explicit --port wins; SPLASH_PORT is read only without one.
-    args.explicit_port = args.port is not None
-    if not args.explicit_port:
-        try:
-            args.port = _environment_port()
-        except argparse.ArgumentTypeError as error:
-            parser.error(f"SPLASH_PORT: {error}")
+    if hasattr(args, "port"):
+        args.explicit_port = args.port is not None
+        if not args.explicit_port:
+            try:
+                args.port = _environment_port()
+            except argparse.ArgumentTypeError as error:
+                parser.error(f"SPLASH_PORT: {error}")
     if args.command == "serve":
         if args.model_dir is not None:
             for flag, value in (
@@ -1072,8 +1106,8 @@ def parse_args(argv=None):
             args.models_dir = expanded
         if (args.switch_config is not None or args.model_option) and not args.switch_models:
             parser.error("--switch-config and --model-option require --switch-models")
-        if args.switch_models and unix_socket.path(args.host) is not None:
-            parser.error("--switch-models listens on a TCP port, not a UNIX socket")
+        if (args.switch_models or args.lazy_load) and unix_socket.path(args.host) is not None:
+            parser.error("--switch-models and --lazy-load listen on a TCP port, not a UNIX socket")
         checked = args
         if args.switch_models:
             from . import router
@@ -1134,6 +1168,53 @@ def _serve_port(argv):
         return None
 
 
+def list_models(args):
+    """Print installed Splash models (splash list, #1087)."""
+    from . import router
+
+    extra_dirs = tuple(p.expanduser().resolve() for p in args.models_dir)
+    if args.switch_config is not None:
+        overrides = router.ModelOverrides.load(
+            "",
+            (),
+            config_path=args.switch_config,
+            extra_models_dirs=extra_dirs,
+        )
+    else:
+        overrides = router.ModelOverrides.load("", (), extra_models_dirs=extra_dirs)
+    roots = tuple(dict.fromkeys((paths.MODELS, *overrides.models_dirs)))
+    found = router.installed_models_in(
+        roots,
+        preferred_roots=overrides.per_model_models_dir,
+        local_models=overrides.per_model_local_dir,
+    )
+    entries = []
+    for item in found:
+        aliases = list(overrides.aliases.for_model(item.model))
+        family = router._model_family(item.link)
+        entries.append(
+            {
+                "model": item.model,
+                "aliases": aliases,
+                "family": family,
+                "language_only": item.language_only,
+                "path": str(item.link),
+            }
+        )
+    if args.json:
+        print(json.dumps(entries, indent=2))
+        return 0
+    if not entries:
+        print("No installed models found.")
+        return 0
+    for entry in entries:
+        alias_text = f"  [{', '.join(entry['aliases'])}]" if entry["aliases"] else ""
+        family_text = f"  ({entry['family']})" if entry["family"] else ""
+        lang_text = "  [language-only]" if entry["language_only"] else ""
+        print(f"{entry['model']}{alias_text}{family_text}{lang_text}\n  {entry['path']}")
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -1145,7 +1226,11 @@ def main(argv=None):
             )
         raise
     try:
-        return serve(args) if args.command == "serve" else coding_client(args)
+        if args.command == "serve":
+            return serve(args)
+        if args.command == "list":
+            return list_models(args)
+        return coding_client(args)
     except LauncherError as error:
         if not error.said:
             subject = f"{error.subject}: " if error.subject else ""

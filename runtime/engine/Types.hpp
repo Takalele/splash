@@ -88,6 +88,7 @@ struct EngineRequest final {
   ConstraintMode constraint = ConstraintMode::None;
   double deadlineMilliseconds = 0.0;
   bool returnProgress = false;
+  bool noCache = false;
   // Nonempty selects score-only mode: prefill runs to completion, no token is
   // generated, and the raw final-position logits at these ids are returned in
   // the completion callback. maxNewTokens must be zero.

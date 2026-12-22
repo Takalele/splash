@@ -159,7 +159,7 @@ struct Store final : model::WeightMemory {
   uint64_t floorBytes = kFloorBytes;
   bool held = true;
   [[nodiscard]] bool released() const noexcept override { return !held; }
-  void release() override { held = false; }
+  void release(splash::model::WeightRelease = splash::model::WeightRelease::Discard) override { held = false; }
   bool restore(const metal::AllocationAdmission &admit) override {
     if (const metal::AllocationResult admitted = admit(floorBytes, [] {}); !admitted)
       throw metal::MetalAllocationError("the floor was refused", admitted.failure);

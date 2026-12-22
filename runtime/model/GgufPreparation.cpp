@@ -1372,7 +1372,7 @@ WeightFile loadImage(metal::MetalBackend &backend, WeightImages &images, std::st
   const auto uniform = tryUniformQ4K && !images.released() && std::ranges::any_of(plan->repacks, q4k)
                            ? std::make_shared<std::optional<bool>>() : nullptr;
   ImagePlan image{std::string(prefix) + plan->name, plan->magic, plan->layer, plan->type, plan->bytes,
-                  [&backend, plan, uniform, checkUnchanged = std::move(checkUnchanged)](
+                  [&backend, plan, uniform, checkUnchanged](
                       std::span<uint8_t> bytes, const metal::MetalBuffer &buffer) {
                     writeGgufImage(backend, buffer, *plan);
                     checkUnchanged();
@@ -1384,7 +1384,7 @@ WeightFile loadImage(metal::MetalBackend &backend, WeightImages &images, std::st
                     }
                   },
                   plan->residentBytes, std::shared_ptr<const std::vector<gguf::Fill>>(plan, &plan->fills),
-                  gguf::imageFormats(*plan)};
+                  gguf::imageFormats(*plan), std::move(checkUnchanged)};
   WeightFile file = images.load(std::move(image));
   file.uniformQ4K = uniform && uniform->value();
   return file;

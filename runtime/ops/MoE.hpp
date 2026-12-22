@@ -80,6 +80,7 @@ struct MoeShape final {
   uint32_t hiddenSize = 0;
   uint32_t experts = 0;
   uint32_t expertsPerToken = 0;
+  uint32_t routerPreserve = 0;
   uint32_t expertIntermediateSize = 0;
   MoeRouter router = MoeRouter::Softmax;
   uint32_t sharedSlices = 1;

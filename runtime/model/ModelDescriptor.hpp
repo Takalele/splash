@@ -160,6 +160,9 @@ inspectModelRoot(const std::filesystem::path &root);
 // too. std::invalid_argument for a target other than a Qwen4 one, or a
 // manifest whose loop or steps Splash does not run.
 [[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
+// Overrides the routed experts per token on Softmax SparseMoE targets (FLIP,
+// #1203), preserving the trained top-k route mass when raised above training.
+[[nodiscard]] ModelDescriptor withMoeTopK(ModelDescriptor model, uint32_t topK);
 
 // What a family's layout gives the options a start takes, which the
 // installer reports to the app (the engine's families command): whether its

@@ -29,6 +29,7 @@ CHAT_GENERATION_FIELDS = (
     "seed",
     "priority",
     "cache_salt",
+    "cache_prompt",
 )
 
 
@@ -96,7 +97,12 @@ def generation(body):
         raise APIError(
             400, "return_progress requires stream: true and must be a boolean"
         )
+    cache_prompt = body.get("cache_prompt", True)
+    if not isinstance(cache_prompt, bool):
+        raise APIError(400, "cache_prompt must be a boolean")
     flags = wire.RequestFlag.RETURN_PROGRESS if progress else wire.RequestFlag(0)
+    if not cache_prompt:
+        flags |= wire.RequestFlag.NO_CACHE
     return stream, flags
 
 

@@ -1345,7 +1345,7 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   withFamily(architecture, [&](auto family) { family.metadata(expect, expectFloat, expectArray, geometry); });
   if (geometry.ffnKind == QwenFfnKind::SparseMoe) {
     expect("expert_count", geometry.experts);
-    expect("expert_used_count", geometry.expertsPerToken);
+    expect("expert_used_count", geometry.moeEq4Preserve ? geometry.moeEq4Preserve : geometry.expertsPerToken);
     expect("expert_feed_forward_length", geometry.expertIntermediateSize);
     expect("expert_shared_feed_forward_length",
            uint64_t{geometry.sharedExpertSlices} * geometry.expertIntermediateSize);

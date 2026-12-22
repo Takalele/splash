@@ -11,23 +11,8 @@
 
 namespace splash::engine {
 
-// What the engine gives back while idle (EngineConfig::weights): the weight
-// memory's parts, which come back in this order,
-// - the weights' images,
-// - the runtime's step scratch (model::StepScratch), whose restore writes its
-//   constants again, some from the weights (Inkling2LoopSteps' relative
-//   bias tables), so after the images,
-// - any store of streamed weights (model::ExpertStore), whose elastic chunks
-//   the control pass grows once the store is back, into memory every step's
-//   scratch needs, so after the scratch,
-// and, when the prefill FFN splits with the Neural Engine, the split's
-// program in the ANE service (ops::AneFfn::release). release() releases
-// every part, then the program. restore() takes back the first part
-// released, a call at a time as the part does (an image per call, which its
-// thread writes until the next; a store or the scratch in one), then loads
-// the program in one more call, so a release during a restore gives back
-// what came back. A split that stopped gives its program back once more,
-// then nothing.
+// Releases each part with `how` then the ANE split program; restores one part
+// at a time, then reloads the program.
 class ReleasableMemory final : public model::WeightMemory {
 public:
   // The split's part: `release` unloads its program between commands, true
@@ -59,8 +44,8 @@ public:
   [[nodiscard]] bool released() const noexcept override {
     return std::ranges::any_of(parts_, &model::WeightMemory::released);
   }
-  void release() override {
-    for (model::WeightMemory *part : parts_) part->release();
+  void release(model::WeightRelease how = model::WeightRelease::Discard) override {
+    for (model::WeightMemory *part : parts_) part->release(how);
     if (!splitReleased_)
       splitReleased_ = split_ && split_->release();
   }

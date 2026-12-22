@@ -116,6 +116,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
   std::optional<std::filesystem::path> loopAdapter;
+  uint32_t moeTopK = 0;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -227,6 +228,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       relaunchContext = value;
     } else if (option == "--loop-adapter") {
       loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--moe-topk") {
+      if (!parsePositive(value, moeTopK)) throw UsageError("--moe-topk requires a positive integer");
     } else {
       throw UsageError("unexpected argument " + std::string(option));
     }
@@ -255,7 +258,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     if (!result.maxContext) result.maxContext = model::NemoChonk::maximumContext;
   } else {
     try {
-      result.model = model::servedFor(inspectModel(result.modelRoot, loopAdapter), result.maxContext);
+      result.model = model::withMoeTopK(model::servedFor(inspectModel(result.modelRoot, loopAdapter), result.maxContext), moeTopK);
     } catch (const std::invalid_argument &error) {
       throw UsageError(std::string("MAX_CONTEXT: ") + error.what());
     }

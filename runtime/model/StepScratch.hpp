@@ -27,7 +27,7 @@ public:
 
   [[nodiscard]] bool released() const noexcept override { return released_; }
 
-  void release() override {
+  void release(WeightRelease = WeightRelease::Discard) override {
     if (released_) return;
     for (const metal::MetalBuffer &buffer : buffers_) backend_.releaseMemory(buffer);
     released_ = true;

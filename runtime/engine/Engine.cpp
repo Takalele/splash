@@ -1416,6 +1416,7 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
   if (!active.stateBoundaries.empty() || active.stateBoundaryCursor != 0) {
     throw std::logic_error("request already has a composite-state plan");
   }
+  if (active.request.noCache) return {};
   const uint32_t latestReplayBoundary = replayStateBoundary(active);
   const uint32_t prompt = promptReplayBoundary(active);
   const uint32_t head = headBoundary(active);
@@ -1539,6 +1540,7 @@ bool Engine::retireCheckpoint(Request &active) {
 }
 
 void Engine::publishCommittedBlocks(Request &active, uint32_t committedTokens) {
+  if (active.request.noCache) return;
   // A replay owns only the complete pages published before suspension.
   const uint32_t replayed = std::min(committedTokens, active.publishedTokens);
   cache_.publishCommittedBlocks(active.request.id, active.exactTokens, replayed,
@@ -1728,6 +1730,7 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
 
 bool Engine::publishReply(Request &active, uint32_t tokens, std::shared_ptr<const CompositeState> state,
                           bool recycled, double now) {
+  if (active.request.noCache) return false;
   // A peer or an identical earlier turn can already hold a checkpoint here.
   const bool fresh = !cache_.checkpointState(cache_.blockAt(active.request.id, tokens));
   if (!publishStateBoundary(active, {.tokens = tokens, .disposable = true}, std::move(state), recycled, false, now) ||
@@ -2472,7 +2475,7 @@ uint32_t Engine::promptTokensHeld(uint64_t kvTokens) noexcept {
 bool Engine::saveStagedReply(Request &active) {
   const uint64_t id = active.request.id;
   const uint32_t at = model_.stagedReply(id);
-  if (!at || !active.lane || at > active.publishedTokens ||
+  if (active.request.noCache || !at || !active.lane || at > active.publishedTokens ||
       at < uint64_t{active.promptTokens} + KvCache::pageTokens || !uncontended(id) || checkpointPinned(active) ||
       cache_.stateResident(cache_.blockAt(id, at)) || governor().evaluate().pressure == MemoryPressure::Critical)
     return false;

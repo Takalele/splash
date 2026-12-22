@@ -1633,6 +1633,22 @@ ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens) {
   return model;
 }
 
+ModelDescriptor withMoeTopK(ModelDescriptor model, uint32_t topK) {
+  if (!topK) return model;
+  std::visit(
+      [&](auto &layout) {
+        if (layout.ffnKind != QwenFfnKind::SparseMoe || layout.moeRouter != ops::MoeRouter::Softmax)
+          throw std::invalid_argument("--moe-topk requires a Softmax MoE target");
+        if (topK > layout.experts)
+          throw std::invalid_argument("--moe-topk exceeds expert count " + std::to_string(layout.experts));
+        if (topK == layout.expertsPerToken) return;
+        layout.moeEq4Preserve = layout.expertsPerToken;
+        layout.expertsPerToken = topK;
+      },
+      model.target);
+  return model;
+}
+
 ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
   @autoreleasepool {
     const auto *target = std::get_if<Qwen4ExpLayout>(&model.target);

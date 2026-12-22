@@ -197,6 +197,36 @@ DFlashDraftStep DFlashDraft::step(std::span<const uint32_t> cacheLengths,
   DFlashDraftStep step{.cacheLengths = cacheLengths, .lanes = lanes};
   if (cacheLengths.size() != lanes.size() || tokens.size() != lanes.size() || lanes.size() > step.order.size())
     throw std::invalid_argument("a draft step's lanes, a batch's at most, each have a cache length, tokens and a tree");
+  if (vocabularies_.size() == 3 && vocabularies_[0].tokens.trailing == vocabularies_[1].tokens.trailing) {
+    // Three disjoint slices with shared trailing tokens (e.g. Qwen narrow, CJK
+    // middle block, and non-CJK multilingual tail): order lanes as
+    // [cjkOnly, both, nonCjkOnly, narrowOnly] so every slice covers one
+    // contiguous place range and non-CJK text skips the pure-CJK block.
+    const ops::DraftVocabulary nonCjk{vocabularies_[0].tokens.leading, vocabularies_[1].tokens.leading};
+    std::array<uint8_t, ExecutionLimits::maximumBatchWidth> bucket{};
+    for (size_t lane = 0; lane < lanes.size(); ++lane) {
+      if (proposesFrom(vocabularies_[0].tokens, tokens[lane], lanes[lane].anchor)) bucket[lane] = 3;
+      else if (proposesFrom(vocabularies_[1].tokens, tokens[lane], lanes[lane].anchor)) bucket[lane] = 0;
+      else if (proposesFrom(nonCjk, tokens[lane], lanes[lane].anchor)) bucket[lane] = 2;
+      else bucket[lane] = 1;
+    }
+    uint32_t place = 0;
+    std::array<uint32_t, 4> counts{};
+    for (uint8_t b = 0; b < 4; ++b) {
+      for (size_t lane = 0; lane < lanes.size(); ++lane)
+        if (bucket[lane] == b) {
+          step.order[place++] = static_cast<uint8_t>(lane);
+          ++counts[b];
+        }
+    }
+    step.first[0] = 0;
+    step.holding[0] = place;
+    step.first[1] = 0;
+    step.holding[1] = counts[0] + counts[1];
+    step.first[2] = counts[0];
+    step.holding[2] = counts[1] + counts[2];
+    return step;
+  }
   // The last of the vocabularies, the whole one, holds every token.
   std::array<size_t, ExecutionLimits::maximumBatchWidth> narrowest{};
   for (size_t lane = 0; lane < lanes.size(); ++lane)
@@ -214,9 +244,10 @@ ops::DraftLogits DFlashDraft::logits(const DFlashDraftStep &step) const {
   ops::DraftLogits result;
   for (size_t place = 0; place < step.lanes.size(); ++place) result.places[step.order[place]] = static_cast<uint8_t>(place);
   uint64_t first = 0;
-  for (size_t index = 0; index < vocabularies_.size() && step.holding[index]; ++index) {
+  for (size_t index = 0; index < vocabularies_.size(); ++index) {
+    if (!step.holding[index]) continue;
     const Vocabulary &vocabulary = vocabularies_[index];
-    result.add(vocabulary.added, vocabulary.head.outputSize, step.holding[index], first);
+    result.add(vocabulary.added, vocabulary.head.outputSize, step.holding[index], first, step.first[index]);
     first += logitFloats(step, index);
   }
   return result;
@@ -418,13 +449,25 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
   // rows, QUANT_TILE_ROWS, which need not end at its tokens), and the softcap
   // waits for the selector's edges (addSelection).
   uint64_t first = 0;
-  for (size_t index = 0; index < vocabularies_.size() && step.holding[index]; ++index) {
+  for (size_t index = 0; index < vocabularies_.size(); ++index) {
+    if (!step.holding[index]) continue;
     const uint64_t floats = logitFloats(step, index);
-    prepared = target.addHead(graph, backend_,
-                              {.input = buffers.finalHidden,
-                               .output = backend_.view(buffers.logits, first * sizeof(float), floats * sizeof(float)),
-                               .scratch = scratch, .prepared = prepared},
-                              vocabularies_[index].head, step.holding[index] * proposals);
+    const uint32_t blockRows = step.holding[index] * proposals;
+    metal::MetalBuffer input = buffers.finalHidden;
+    if (step.first[index]) {
+      // buffers.normalized is dead after finalNorm and has full headStorageRows
+      // capacity; pack shifted rows to row 0 so padded matrix tiles stay in bounds.
+      ops::RowCopy::add(graph, buffers.finalHidden, {step.first[index] * proposals, layout.hiddenSize, 0u},
+                        buffers.normalized, {0u, layout.hiddenSize, 0u}, blockRows, layout.hiddenSize);
+      input = buffers.normalized;
+    }
+    const ops::PreparedInput nextPrepared =
+        target.addHead(graph, backend_,
+                       {.input = input,
+                        .output = backend_.view(buffers.logits, first * sizeof(float), floats * sizeof(float)),
+                        .scratch = scratch, .prepared = step.first[index] ? ops::PreparedInput{} : prepared},
+                       vocabularies_[index].head, blockRows);
+    if (!step.first[index]) prepared = nextPrepared;
     first += floats;
     // The selector's rows follow the first block, which holds every lane's:
     // no later block has more, so a table one prepares holds the next one's.

@@ -1413,6 +1413,14 @@ class NativeBackend:
             flags |= wire.RequestFlag.THINKING_RETURNS
         if budget is not None and job.chat_format.think_header_ids:
             flags |= wire.RequestFlag.THINKING_HEADER
+        if (
+            not (flags & wire.RequestFlag.RETURN_PROGRESS)
+            and not job.score_tokens
+            and len(job.prompt_tokens) >= 4096
+        ):
+            # Request lightweight prefill progress frames on long prompts so
+            # SSE keepalives can report live `: prefilling X/Y` comments (#1226).
+            flags |= wire.RequestFlag.RETURN_PROGRESS
         frame = wire.RequestFrame(
             request_id=0,
             priority=job.priority,

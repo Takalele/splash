@@ -1698,12 +1698,11 @@ void invalidRequests(MetalBackend &backend) {
   // than the one before it or of none, and lanes that share a place.
   rejects([&] { laid(DraftLogits::of({}, vocabulary, vocabulary - 1, 2)); },
           "a draft's logits rows hold its tokens' columns", "logits rows narrower than the tokens were accepted");
-  for (const uint32_t later : {0U, 2U}) {
+  for (const std::pair<uint32_t, uint32_t> bad : {std::pair{0U, 0U}, std::pair{1U, 2U}}) {
     DraftLogits blocks = DraftLogits::of({64, 512}, vocabulary, 576, 2);
-    blocks.runs[1].lanes = 1;
-    blocks.add(std::array{Projection::RowRange{64, 448}}, 448, later, 0);
-    rejects([&] { laid(blocks); }, "a draft's later logits hold no more lanes",
-            "a block of more lanes than the one before it, or of none, was accepted");
+    blocks.add(std::array{Projection::RowRange{64, 448}}, 448, bad.second, 0, bad.first);
+    rejects([&] { laid(blocks); }, "a draft's logits runs lie within its batch",
+            "a block outside the batch, or of no lanes, was accepted");
   }
   DraftLogits shared = DraftLogits::of({}, vocabulary, vocabulary, 2);
   shared.places[1] = 0;

@@ -121,7 +121,14 @@ moe_route_selection(device const float *scores, device const float *bias, device
   for (uint rank = simd_lane; rank < moe_route_top_k(params); rank += 32) {
     float denominator = 0.0f;
     if constexpr (Router == MoeRouter::Softmax) {
-      for (uint other = 0; other < moe_route_top_k(params); ++other) {
+      // Eq. 4 route-mass preservation (FLIP, #1203): when routing more experts
+      // than the trained count `preserve`, normalizing by sum(top-preserve)
+      // equals scaling top-k softmax weights by 1 / sum(top-preserve).
+      const uint norm_k =
+          (params.preserve > 0 && moe_route_top_k(params) > params.preserve)
+              ? params.preserve
+              : moe_route_top_k(params);
+      for (uint other = 0; other < norm_k; ++other) {
         denominator +=
             fast::exp2((ordered[other] - ordered[0]) * 1.44269504089f);
       }

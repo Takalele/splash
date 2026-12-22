@@ -1336,9 +1336,9 @@ public:
   [[nodiscard]] bool released() const noexcept override {
     return storage_.released() || (store_ && store_->released());
   }
-  void release() override {
-    if (store_) store_->release();
-    storage_.release();
+  void release(WeightRelease how = WeightRelease::Discard) override {
+    if (store_) store_->release(how);
+    storage_.release(how);
   }
   [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override {
     if (storage_.released() || storage_.writing()) {
@@ -2613,7 +2613,11 @@ struct NemoChonk::Impl final {
   Impl(MetalBackend &device, const std::filesystem::path &directory, uint32_t window, uint32_t rows,
        uint32_t imagePatches, uint32_t laneCount, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
        std::optional<std::filesystem::path> draftDirectory, kv::Format kvFmt)
-      : backend(device), storage(device, {}), context(window), capacity(rows), numLanes(laneCount),
+      : backend(device),
+        storage(device, {},
+                !std::getenv("SPLASH_IDLE_IMAGES") ||
+                    std::string_view(std::getenv("SPLASH_IDLE_IMAGES")) != "discard"),
+        context(window), capacity(rows), numLanes(laneCount),
         poolPages(poolPageCount(window, laneCount)), kvFormat(kvFmt), hasExternalDraft(draftDirectory.has_value()),
         text(backend, rows, window) {
     if (!numLanes || numLanes > maximumLanes)

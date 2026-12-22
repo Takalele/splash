@@ -263,6 +263,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         # The native job submitted last, which a failure cancels.
         self._submitted = None
         self._last_sse_write = time.monotonic()
+        self._prefill_progress = None
         self._set_tcp_options(TCP_KEEPALIVE_OPTIONS)
         super().setup()
         self.connection.settimeout(HTTP_IO_TIMEOUT)
@@ -935,15 +936,22 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 (reasoning if field == "reasoning_content" else content).append(text)
                 publish([(field, text)])
 
+        self._prefill_progress = None
         while result is None:
             kind, value = self.next_event(job, on_idle)
-            if kind == "start" and on_start is not None:
-                on_start()
+            if kind == "start":
+                self._prefill_progress = None
+                if on_start is not None:
+                    on_start()
             elif kind == "text":
                 for field, text in splitter.put(value):
                     append(field, text)
-            elif kind == "progress" and on_progress is not None:
-                on_progress(value)
+            elif kind == "progress":
+                self._prefill_progress = value
+                if on_progress is not None and (
+                    job.flags & wire.RequestFlag.RETURN_PROGRESS
+                ):
+                    on_progress(value)
             elif kind == "done":
                 result = value
         for field, text in splitter.finish():
@@ -1014,6 +1022,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self.wfile.write(frame)
         self.wfile.flush()
         self._last_sse_write = time.monotonic()
+        self._prefill_progress = None
 
     def sse(self, payload):
         data = (
@@ -1035,7 +1044,12 @@ class FrontendHandler(BaseHTTPRequestHandler):
         # chat and text completion streams until the request starts, the
         # Responses stream once output has begun.
         self.start_event_stream()
-        self._write_sse(b": splash-keepalive\n\n")
+        if self._prefill_progress is not None:
+            processed = self._prefill_progress.get("processed", 0)
+            total = self._prefill_progress.get("total", 0)
+            self._write_sse(f": prefilling {processed}/{total}\n\n".encode())
+        else:
+            self._write_sse(b": splash-keepalive\n\n")
 
     def guarded_stream(self, job, run, send_error):
         """Run a dialect's stream. A failure cancels the job; once the
@@ -1792,6 +1806,7 @@ def main():
             default_reasoning_effort=args.default_reasoning_effort,
             default_thinking_token_budget=args.thinking_token_budget,
             strict_thinking=args.strict_thinking,
+            cache_min_tokens=args.cache_min_tokens,
         )
         server.app = app
         server.server_activate()

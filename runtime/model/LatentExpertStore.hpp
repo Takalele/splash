@@ -104,7 +104,7 @@ public:
 
   // WeightMemory
   [[nodiscard]] bool released() const noexcept override;
-  void release() override;
+  void release(WeightRelease = WeightRelease::Discard) override;
   [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override;
 
   // Elastic memory management (between commands only)

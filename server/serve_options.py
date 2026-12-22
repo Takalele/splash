@@ -552,6 +552,26 @@ def parse_thinking_token_budget(value):
     return tokens
 
 
+def parse_moe_topk(value):
+    try:
+        k = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive integer") from None
+    if k < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return k
+
+
+def parse_cache_min_tokens(value):
+    try:
+        tokens = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer") from None
+    if tokens < 0:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer")
+    return tokens
+
+
 # The help's option groups, in the order `splash serve --help` lists them:
 # each group's key and title. The launcher's own model options and --port
 # join "model" and "network".
@@ -1208,6 +1228,31 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--gpu-share"),
     ),
     ServeOption(
+        "--moe-topk",
+        "requests",
+        dict(
+            type=parse_moe_topk,
+            default=None,
+            metavar="K",
+            help="override active routed experts per token on Softmax MoE models "
+            "(FLIP, #1203); raising above training (e.g. 16 on Qwen4-35B-A3B) "
+            "preserves the trained top-k route mass via Eq. 4 rescale",
+        ),
+        engine=EngineArgument("--moe-topk"),
+        needs="experts",
+    ),
+    ServeOption(
+        "--cache-min-tokens",
+        "memory",
+        dict(
+            type=parse_cache_min_tokens,
+            default=0,
+            metavar="TOKENS",
+            help="skip publishing prefix KV and GDN state cache for prompts "
+            "shorter than TOKENS (default: 0, cache all prompts; #1219)",
+        ),
+    ),
+    ServeOption(
         "--disable-ane",
         "requests",
         dict(
@@ -1371,6 +1416,7 @@ RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--cached-states": None,
     "--disable-ane": True,
     "--recalibrate-ane": None,
+    "--moe-topk": None,
 }
 
 

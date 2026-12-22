@@ -673,11 +673,13 @@ class Models:
         overrides=None,
         announce_served_name=False,
         family_report=None,
+        default_model=None,
     ):
         self._spawn = spawn
         self._catalog = catalog
         self.socket_path = str(socket_path)
         self.record = Path(record)
+        self.default_model = default_model
         # The router's own, which the app follows.
         self._own_record = own_record
         self.max_context = _positive_int(max_context)
@@ -774,8 +776,8 @@ class Models:
                         self._active += 1
                         return
                     # Another model, or the loaded one again where its
-                    # server ended.
-                    goal = wanted or self.loaded
+                    # server ended, or the default model on lazy start.
+                    goal = wanted or self.loaded or self.default_model
                     if goal is None:
                         raise SwitchFailed(
                             serve_record.failure(
@@ -1013,6 +1015,8 @@ class RouterHandler(BaseHTTPRequestHandler):
                 503,
                 {"status": "switching", "model": target and target.model},
             )
+        if method == "GET" and path == "/status" and self.models.loaded is None:
+            return self._json(200, {"status": "idle", "loaded": False, "model": None})
         if method == "GET" and path == "/v1/models":
             return self._list()
         if method == "GET" and path.startswith("/v1/models/"):
@@ -1411,6 +1415,8 @@ def route(args, first_link, record, *, spawn=None, catalog=None):
     scan_roots = (models_root, *overrides.models_dirs)
 
     def every():
+        if getattr(args, "switch_models", True) is False:
+            return [first]
         found = (
             installed_models_in(
                 scan_roots,
@@ -1454,20 +1460,31 @@ def route(args, first_link, record, *, spawn=None, catalog=None):
         overrides=overrides,
         announce_served_name=getattr(args, "announce_served_name", False),
         family_report=family_report,
+        default_model=first,
     )
     server = None
+    lazy = bool(getattr(args, "lazy_load", False))
     try:
         server = RouterServer((args.host, args.port), models)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            models.start(first)
-        except SwitchFailed as error:
-            serve_record.failed(record, error.failure)
-            diagnostics.print_line(f"Error · {error}", error=True)
-            return 1
-        diagnostics.print_line(
-            f"Switching models on request · http://{args.host}:{args.port}"
-        )
+        if lazy:
+            serve_record.ready(record)
+            mode = (
+                "Switching models lazily on first request"
+                if getattr(args, "switch_models", False)
+                else f"Lazy-loading {first.model} on first request"
+            )
+            diagnostics.print_line(f"{mode} · http://{args.host}:{args.port}")
+        else:
+            try:
+                models.start(first)
+            except SwitchFailed as error:
+                serve_record.failed(record, error.failure)
+                diagnostics.print_line(f"Error · {error}", error=True)
+                return 1
+            diagnostics.print_line(
+                f"Switching models on request · http://{args.host}:{args.port}"
+            )
         while True:
             time.sleep(1)
             if models.failure is not None:
@@ -1476,7 +1493,7 @@ def route(args, first_link, record, *, spawn=None, catalog=None):
                     f"Error · {models.failure['message']}", error=True
                 )
                 return 1
-            if models.exited() and models.target is None:
+            if models.loaded is not None and models.exited() and models.target is None:
                 # Its server stopped serving: the router does too, as the
                 # server would have.
                 record_failure = _read_record(models.record) or {}

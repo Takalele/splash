@@ -32,6 +32,7 @@ UNUSABLE = {
         "--ple-memory",
         "--ple-file-cache",
         "--loop-adapter",
+        "--moe-topk",
     },
     "Qwen3.8-27B": {
         "--expert-memory",
@@ -40,6 +41,7 @@ UNUSABLE = {
         "--ple-file-cache",
         "--sparse-kv-memory",
         "--loop-adapter",
+        "--moe-topk",
     },
     "Qwen3.6-35B-A3B": {
         "--ple-memory",
@@ -101,6 +103,7 @@ UNUSABLE = {
         "--sparse-kv-memory",
         "--strict-thinking",
         "--loop-adapter",
+        "--moe-topk",
     },
 }
 # The context each family's models serve: their native window, and the most

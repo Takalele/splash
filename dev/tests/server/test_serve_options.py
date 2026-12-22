@@ -299,6 +299,16 @@ OPTIONS = {
         {"50": 50, "75": 75, "100": 100, "60": 60},
         ("49", "10", "9", "101", "0", "60.5", "60%", "half", ""),
     ),
+    "--moe-topk": values(
+        "--moe-topk",
+        {"4": 4, "8": 8, "16": 16},
+        ("0", "-1", "1.5", "auto", ""),
+    ),
+    "--cache-min-tokens": values(
+        "--cache-min-tokens",
+        {"0": 0, "512": 512, "4096": 4096},
+        ("-1", "1.5", "auto", ""),
+    ),
     "--allowed-host": values(
         "--allowed-host", {"proxy.example": "proxy.example"}, (), repeatable=True
     ),

@@ -26,10 +26,13 @@ struct MoeRouteParams {
   uint32_t input_size;
   uint32_t experts;
   uint32_t top_k;
+  // Eq. 4's preserved route mass (0 = router's own top-k weights): when
+  // top_k > preserve on a Softmax router, weights are scaled by 1 / sum(top-preserve).
+  uint32_t preserve;
 };
 
-static_assert(sizeof(MoeRouteParams) == 16,
-              "MoE routing parameters are 16 bytes on both sides");
+static_assert(sizeof(MoeRouteParams) == 20,
+              "MoE routing parameters are 20 bytes on both sides");
 
 // A biased selection's routing (ops::MoeShape::selectionBias): the scale of
 // its routing weights beside the routing's parameters.
@@ -38,8 +41,8 @@ struct MoeBiasedRouteParams {
   float scale;
 };
 
-static_assert(sizeof(MoeBiasedRouteParams) == 20,
-              "biased MoE routing parameters are 20 bytes on both sides");
+static_assert(sizeof(MoeBiasedRouteParams) == 24,
+              "biased MoE routing parameters are 24 bytes on both sides");
 
 // Every row carries top_k routed experts followed by the slices of the shared
 // expert, ids `experts` on, whose routing weight is the sigmoid of the

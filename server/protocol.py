@@ -252,6 +252,8 @@ class RequestFlag(IntFlag):
     # request that carries THINKING_RETURNS and whose start holds 2 tokens or
     # more can carry it.
     THINKING_HEADER = 1 << 4
+    # Do not publish new KV blocks or GDN states into the prefix cache (#1219).
+    NO_CACHE = 1 << 6
 
 
 # A request with any other bit set is a request error.
@@ -261,6 +263,7 @@ _REQUEST_FLAG_BITS = int(
     | RequestFlag.STRICT_THINKING
     | RequestFlag.THINKING_RETURNS
     | RequestFlag.THINKING_HEADER
+    | RequestFlag.NO_CACHE
 )
 # The flag the request frame sets itself when one of its image spans holds
 # more than one frame: the frame then ends with each span's frame count

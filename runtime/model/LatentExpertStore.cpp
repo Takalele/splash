@@ -1036,7 +1036,7 @@ bool LatentExpertStore::released() const noexcept {
   return impl_->released;
 }
 
-void LatentExpertStore::release() {
+void LatentExpertStore::release(WeightRelease) {
   const std::lock_guard lock(impl_->mutex);
   impl_->stopAheadLocked();
   impl_->pendingAhead = {};
