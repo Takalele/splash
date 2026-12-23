@@ -72,8 +72,8 @@ kernel void moe_trellis_rotate(device const bfloat *input [[buffer(0)]],
                                device const uint *shared_signs [[buffer(5)]], device uchar *output [[buffer(6)]],
                                constant MoeTrellisRotateParams &p [[buffer(7)]], constant ulong *chunks [[buffer(8)]],
                                uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-  const uint t = group.y;
-  if (t >= *tile_count) return;
+  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
+  if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
   if (group.z >= tile.rows) return;
   const uint row = tile.first_row + group.z;
@@ -268,8 +268,8 @@ kernel void moe_trellis_pass(device const bfloat *input [[buffer(0)]], device co
                              device bfloat *output [[buffer(11)]], constant MoeTrellisPassParams &p [[buffer(12)]],
                              constant ulong *chunks [[buffer(13)]], uint2 group [[threadgroup_position_in_grid]],
                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  const uint t = group.y;
-  if (t >= *tile_count) return;
+  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
+  if (t >= moe_end_tile(tile_count, p.tiles)) return;
   static_assert(!Wide || !Staged, "strips of 32 columns decode in registers");
   using Shared = TrellisPassShared<moe_trellis_parts(TileRows, Staged), Staged>;
   threadgroup conditional_t<Wide, TrellisWideSums, Shared> shared;
