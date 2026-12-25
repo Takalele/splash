@@ -1713,10 +1713,29 @@ void testReplannedPrefillClearsItsNewTail() {
           "the waiting request lost its shared prefix");
 }
 
+void testNoCachePreservesDraftContextPlanAndSkipsCache() {
+  test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 2; }});
+  const std::vector<uint32_t> prompt(5000, 77);
+  auto req = request(701, prompt);
+  req.noCache = true;
+  h.engine.submit(std::move(req));
+  h.runUntilIdle();
+  require(h.events.completedCount == 1 && h.events.failedCount == 0,
+          "noCache request failed");
+  const auto plan = h.model.plans.at(701);
+  require(plan.replayBegin == 0 && plan.replayEnd == prompt.size(),
+          "noCache draft context plan did not match request prompt length");
+  require(h.cache.snapshot().stateCache.entries == 0 &&
+              h.cache.lookup(prompt, {}).resumeBoundary() == 0,
+          "noCache request published blocks or states to prefix cache");
+}
+
 } // namespace
 
 std::span<const test::TestCase> checkpointsTests() {
   static constexpr test::TestCase kTests[] = {
+      {"testNoCachePreservesDraftContextPlanAndSkipsCache",
+       testNoCachePreservesDraftContextPlanAndSkipsCache},
       {"testReplannedPrefillClearsItsNewTail", testReplannedPrefillClearsItsNewTail},
       {"testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix",
        testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix},

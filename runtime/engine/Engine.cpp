@@ -1416,7 +1416,7 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
   if (!active.stateBoundaries.empty() || active.stateBoundaryCursor != 0) {
     throw std::logic_error("request already has a composite-state plan");
   }
-  if (active.request.noCache) return {};
+  if (active.request.noCache) return pendingDraftStatePlan(active, stateBoundary);
   const uint32_t latestReplayBoundary = replayStateBoundary(active);
   const uint32_t prompt = promptReplayBoundary(active);
   const uint32_t head = headBoundary(active);
@@ -1480,6 +1480,7 @@ bool Engine::addStateBoundary(Request &active, uint32_t after, uint32_t tokens,
 }
 
 bool Engine::addSharedPrefillBoundaries(Request &active, uint32_t after, bool completeAfter) {
+  if (active.request.noCache) return false;
   active.peersThrough = counters_.submitted;
   bool changed = false;
   for (const auto &[id, peer] : requests_) {
