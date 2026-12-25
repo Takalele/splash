@@ -527,7 +527,6 @@ void ResidentDecoder::clearPages(std::span<const uint32_t> pages) {
 
 CommandLimits ResidentDecoder::commandLimits() const noexcept {
   return {.commandRows = commandRows_,
-          .lanesPastChunk = lanes_,
           .lanes = lanes_,
           .streamsWeights = model_.streamsExperts()};
 }
@@ -661,10 +660,10 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       auto &s = *sequences_.at(item.requestId);
       const uint32_t lane = *s.lane;
       step->results[i].consumedPromptTokens = item.tokenCount;
-      workLanes.push_back({model_.length(lane), item.tokenCount, 0});
+      workLanes.push_back({model_.length(lane), item.tokenCount});
       captured[i].reserve(item.stateCaptures.size());
     }
-    step->timing.work = prefillWork(workLanes, 0, 1);
+    step->timing.work = prefillWork(workLanes);
 
     // Flush any mid-chunk state capture boundaries synchronously before
     // submitting the final tail asynchronously.

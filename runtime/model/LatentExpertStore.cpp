@@ -584,7 +584,6 @@ struct LatentExpertStore::Impl final {
       s.resident = residentCount;
       if (!failed) {
         if (liveChunkCount > plan.floorChunks) {
-          s.releaseUnitBytes = uint64_t{plan.slotsPerChunk[liveChunkCount - 1]} * plan.slotStride;
           for (uint32_t c = liveChunkCount; c > plan.floorChunks; --c)
             s.releaseUnits.push_back(uint64_t{plan.slotsPerChunk[c - 1]} * plan.slotStride);
         }

@@ -1,13 +1,11 @@
 #include "model/WeightImages.hpp"
 
-#include "Bfloat16.hpp"
 #include "StderrLine.hpp"
 
 #include <dispatch/dispatch.h>
 
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -19,6 +17,7 @@ namespace splash::model {
 
 metal::MetalBuffer WeightImages::allocate(const std::string &name, uint64_t bytes, const ImageWriter &write) {
   if (released_ && restored_) throw std::logic_error("weights load while a restore is under way");
+  if (deferral_ != Deferral::None) throw std::logic_error("weights load after the deferred image");
   if (released_) return backend_->reserveBuffer(bytes, metal::BufferStorage::Shared, name);
   auto buffer = backend_->allocateBuffer(bytes, metal::BufferStorage::Shared, name);
   write(contentsOf(buffer), buffer);
@@ -32,14 +31,38 @@ metal::MetalBuffer WeightImages::loadBuffer(std::string name, uint64_t bytes, Im
   return buffer;
 }
 
-WeightFile WeightImages::load(ImagePlan image) {
-  auto buffer = allocate(image.component, image.bytes, image.write);
+WeightFile WeightImages::load(ImagePlan image, bool deferred) {
+  // A restore's writer holds its image in place (restore()).
+  if (released_ && restored_) throw std::logic_error("weights load while a restore is under way");
+  if (deferral_ != Deferral::None) throw std::logic_error("weights load after the deferred image");
+  const bool reserve = released_ || deferred;
+  metal::MetalBuffer buffer =
+      reserve ? backend_->reserveBuffer(image.bytes, metal::BufferStorage::Shared, image.component)
+              : backend_->allocateBuffer(image.bytes, metal::BufferStorage::Shared, image.component);
+  if (!reserve) image.write(contentsOf(buffer), buffer);
   WeightFile file(*backend_, buffer, image.component, image.magic, image.layer, image.type,
                   image.declaredBytes ? image.declaredBytes : buffer.sizeBytes(), contentIdentity_,
                   std::move(image.planned), std::move(image.formats));
   images_.push_back({std::move(image.component), std::move(buffer), std::move(image.write),
                      std::move(image.validateSource)});
+  if (deferred) deferral_ = Deferral::Waits;
   return file;
+}
+
+metal::AllocationResult WeightImages::loadDeferred(const metal::AllocationAdmission &admit) {
+  if (deferral_ != Deferral::Waits || released_) throw std::logic_error("no deferred weights to load");
+  const Image &image = images_.back();
+  const metal::AllocationResult admitted =
+      admit(image.buffer.sizeBytes(), [&] { backend_->restoreMemory(image.buffer); });
+  if (!admitted) return admitted;
+  try {
+    image.write(contentsOf(image.buffer), image.buffer);
+  } catch (...) {
+    backend_->releaseMemory(image.buffer);
+    throw;
+  }
+  deferral_ = Deferral::Held;
+  return {};
 }
 
 WeightImages::~WeightImages() { static_cast<void>(endWrite()); }
@@ -58,7 +81,7 @@ void WeightImages::release(WeightRelease how) {
   static_cast<void>(endWrite());
   discardIdleCopies();
   // During a restore, only the images it took back hold memory.
-  const size_t held = released_ ? restored_ : images_.size();
+  const size_t held = released_ ? restored_ : undeferred();
   for (size_t index = 0; index < held; ++index) {
     const Image &image = images_[index];
     if (offer && image.validateSource) {
@@ -67,6 +90,10 @@ void WeightImages::release(WeightRelease how) {
     } else {
       backend_->releaseMemory(image.buffer);
     }
+  }
+  if (deferral_ == Deferral::Held) {
+    backend_->releaseMemory(images_.back().buffer);
+    deferral_ = Deferral::Waits;
   }
   released_ = true;
   restored_ = 0;
@@ -97,7 +124,7 @@ bool WeightImages::restore(const metal::AllocationAdmission &admit) {
       throw;
     }
   }
-  if (restored_ < images_.size()) {
+  if (restored_ < undeferred()) {
     Image &image = images_[restored_];
     bool intact = false;
     const metal::AllocationResult admitted = admit(image.buffer.sizeBytes(), [&] {
@@ -120,7 +147,7 @@ bool WeightImages::restore(const metal::AllocationAdmission &admit) {
       }
       ++reused_;
     } else {
-      // The image stays in place: allocate() refuses a restore under way.
+      // The image stays in place: load() refuses a restore under way.
       auto writing = std::make_unique<Writing>();
       writing->thread = std::thread([&image, &state = *writing, written = written_] {
         try {
@@ -128,8 +155,7 @@ bool WeightImages::restore(const metal::AllocationAdmission &admit) {
         } catch (...) {
           state.failure = std::current_exception();
         }
-        // Ended before the loop wakes, so that the restore() it wakes for finds
-        // the write over.
+        // Ended before the loop wakes: the restore() it wakes for must find the write over.
         state.ended.store(true, std::memory_order_release);
         if (written) written();
       });
@@ -137,9 +163,9 @@ bool WeightImages::restore(const metal::AllocationAdmission &admit) {
     }
     ++restored_;
   }
-  released_ = restored_ < images_.size() || writing_ != nullptr;
+  released_ = restored_ < undeferred() || writing_ != nullptr;
   if (!released_ && offered_) {
-    logLine("Idle weight images reused: ", reused_, "/", images_.size());
+    logLine("Idle weight images reused: ", reused_, "/", undeferred());
     offered_ = false;
   }
   return !released_;
@@ -166,8 +192,6 @@ void parallelFor(size_t count, const std::function<void(size_t index, unsigned t
     std::mutex failureMutex;
     std::exception_ptr failure;
   } work(task, count);
-  // Each worker takes indices until none is left; libdispatch runs the
-  // workers on its own threads.
   dispatch_apply_f(std::min<size_t>(count, loadThreads()), DISPATCH_APPLY_AUTO, &work, [](void *context, size_t thread) {
     auto &work = *static_cast<Work *>(context);
     for (size_t index; !work.failed.load(std::memory_order_relaxed) && (index = work.next++) < work.count;) {
@@ -181,22 +205,6 @@ void parallelFor(size_t count, const std::function<void(size_t index, unsigned t
     }
   });
   if (work.failure) std::rethrow_exception(work.failure);
-}
-
-void writeGdnDecay(const uint8_t *values, uint64_t count, bool bfloat16, uint8_t *to) {
-  for (uint64_t i = 0; i < count; ++i) {
-    float logarithm;
-    if (bfloat16) {
-      uint16_t bits;
-      std::memcpy(&bits, values + 2 * i, 2);
-      logarithm = widenBfloat16(bits);
-    } else {
-      std::memcpy(&logarithm, values + 4 * i, 4);
-    }
-    const auto decay = static_cast<float>(-std::exp(static_cast<double>(logarithm)));
-    if (!std::isfinite(decay)) throw std::runtime_error("non-finite GDN decay");
-    std::memcpy(to + 4 * i, &decay, 4);
-  }
 }
 
 void zeroUnwritten(std::span<uint8_t> image, std::vector<std::pair<uint64_t, uint64_t>> extents) {
