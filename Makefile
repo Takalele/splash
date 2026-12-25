@@ -249,6 +249,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/DraftSelector.cpp \
 	runtime/ops/Embedding.cpp \
 	runtime/ops/ExecutionPlans.cpp \
+	runtime/ops/Fv51.cpp \
 	runtime/ops/GDN.cpp \
 	runtime/ops/InklingVision.cpp \
 	runtime/ops/MuseGlimmerVision.cpp \
@@ -365,6 +366,7 @@ ENGINE_MM_SOURCES := \
 	runtime/ane/Program.mm \
 	runtime/model/NemoChonk.mm \
 	runtime/model/SafetensorsCheckpoint.mm \
+	runtime/model/Fv51File.mm \
 	runtime/model/ModelDescriptor.mm \
 	runtime/engine/ThermalState.mm \
 	runtime/engine/RuntimeResources.mm \
