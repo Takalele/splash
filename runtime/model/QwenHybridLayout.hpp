@@ -160,7 +160,6 @@ struct QwenTargetDimensions {
     return {.hiddenSize = hiddenSize,
             .experts = experts,
             .expertsPerToken = expertsPerToken,
-            .routerPreserve = moeEq4Preserve,
             .expertIntermediateSize = expertIntermediateSize,
             .router = moeRouter,
             .sharedSlices = sharedExpertSlices,
@@ -168,7 +167,8 @@ struct QwenTargetDimensions {
             .selectionBias = expertSelectionBias,
             .routedScale = expertRoutedScale,
             .gateSoftcap = expertGateSoftcap,
-            .upSoftcap = expertUpSoftcap};
+            .upSoftcap = expertUpSoftcap,
+            .routerPreserve = moeEq4Preserve};
   }
   // Rounded, so that a factor taken as a context over the native window serves that context.
   [[nodiscard]] uint32_t servedContextTokens(const RopeScaling &scaling) const noexcept {

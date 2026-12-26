@@ -60,7 +60,6 @@ struct MoeShape final {
   uint32_t hiddenSize = 0;
   uint32_t experts = 0;
   uint32_t expertsPerToken = 0;
-  uint32_t routerPreserve = 0;
   uint32_t expertIntermediateSize = 0;
   MoeRouter router = MoeRouter::Softmax;
   uint32_t sharedSlices = 1;
@@ -77,6 +76,8 @@ struct MoeShape final {
   uint32_t upSoftcap = 0;
   // In at least one layer.
   bool trellisExperts = false;
+  // Number of top-k experts preserved before EQ4 truncation (0 = keep all expertsPerToken).
+  uint32_t routerPreserve = 0;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     // The intermediate width fills 64-column tiles.
