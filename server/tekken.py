@@ -251,14 +251,19 @@ class Tekken:
         if len(positions) != len(images):
             raise APIError(400, "Unexpected image placeholders", "invalid_messages")
         return RenderedPrompt(
-            text,
-            array("I", ids),
-            images,
-            media_urls(messages, "image_url"),
-            positions,
-            thinking and add_generation_prompt,
-            len(suffix),
-            _head_tokens(
+            text=text,
+            tokens=array("I", ids),
+            images=images,
+            image_urls=media_urls(messages, "image_url"),
+            image_positions=positions,
+            thinking=thinking and add_generation_prompt,
+            generation_prompt_tokens=len(suffix),
+            head_tokens=_head_tokens(
                 messages, prompt.tools, ids, self._turn_openings or turn_openings
             ),
+            videos=[],
+            video_urls=[],
+            video_positions=[],
+            answering=False,
+            turn=None,
         )

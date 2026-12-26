@@ -252,16 +252,22 @@ class Frontend:
             served.max_concurrent_requests,
             quote_literals=chat_format.quote_literals,
             turn=(
-                chat_format.turn_openings[1],
+                chat_format.turn_openings[1]
+                if len(chat_format.turn_openings) > 1
+                else "",
                 chat_format.stop_tokens,
                 chat_format.implied_closes,
                 chat_format.call_syntax.call_tag,
                 chat_format.call_syntax.value_open,
             ),
         )
-        self.call_opening = wire.call_opening(
-            self.prompt_tokenizer.turns.call_id,
-            self.prompt_tokenizer.tokens(chat_format.call_mark),
+        self.call_opening = (
+            wire.call_opening(
+                self.prompt_tokenizer.turns.call_id,
+                self.prompt_tokenizer.tokens(chat_format.call_mark),
+            )
+            if self.prompt_tokenizer.turns.call_id is not None
+            else wire.call_opening()
         )
         # As tokens; a prompt's head ends at the first of them.
         self.turn_openings = tuple(
