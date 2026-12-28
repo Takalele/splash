@@ -43,7 +43,7 @@ Inkling2LoopTarget::Inkling2LoopTarget(const Inkling2LoopWeights &weights, const
   if (weights_.layers.size() != schedule_.weightLayers || !ops::RelativeAttention::stores(geometry_.kvLayout))
     throw std::invalid_argument("Inkling-2-Mini weights do not match its loop and attention");
   // The draft was trained on the rows passed into its applications and its normed token rows.
-  requireDraftRows(true, true);
+  requireDraftRows(DraftReads::LayerInputs, true);
   // Messages mix the pass before's block states and its output, the last of the previous planes.
   static_assert(MESSAGE_GATE_MESSAGE_STATES == 2);
   if (schedule_.previousPlanes() != MESSAGE_GATE_MESSAGE_STATES)
@@ -428,23 +428,17 @@ metal::MetalBuffer Inkling2LoopTarget::addPrefillEnd(PrefillStep &step) const {
   return output;
 }
 
-void Inkling2LoopTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer,
-                                      metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const {
-  addHead(graph, operators_.linear(), std::move(hidden), std::move(logits), rows, scratch, {});
-}
-
 void Inkling2LoopTarget::addEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
-                                      metal::MetalBuffer hidden, uint32_t rows) const {
+                                      metal::MetalBuffer hidden, uint32_t rows, ops::StepKind step) const {
   if (weights_.fv51) {
     ops::Fv51::addEmbedding(graph, *weights_.fv51, std::move(tokens), std::move(hidden), rows);
     return;
   }
-  QwenTarget::addEmbedding(graph, std::move(tokens), std::move(hidden), rows);
+  QwenTarget::addEmbedding(graph, std::move(tokens), std::move(hidden), rows, step);
 }
-
 void Inkling2LoopTarget::addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
                                            metal::MetalBuffer hidden, uint32_t rows) const {
-  addEmbedding(graph, std::move(tokens), hidden, rows);
+  addEmbedding(graph, std::move(tokens), hidden, rows, ops::StepKind::Decode);
   ops::Normalization::addRms(graph, hidden, weights_.embeddingNorm, hidden, geometry_.hiddenSize, rows);
 }
 

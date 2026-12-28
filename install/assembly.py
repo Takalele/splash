@@ -46,9 +46,10 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import os
+import secrets
 import shutil
 import tempfile
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from . import families, gguf, hub, models
@@ -214,6 +215,7 @@ def _read(assembly):
     record["files"] = {
         name: current_file_record(entry) for name, entry in record["files"].items()
     }
+    record["family"] = families.recorded_name(record)
     return record
 
 
@@ -225,17 +227,21 @@ def current_file_record(entry):
 
 def _well_formed(record):
     gguf_target = record.get("target_format") == "gguf"
-    mistral = record.get("target_format") == "mistral"
-    family = families.named(record.get("family"))
-    embedded_predictor = mistral or (
-        family is not None and family.draft_repo is None
-    )
+    family = families.named(families.recorded_name(record))
+    embedded_predictor = family is not None and family.draft_repo is None
     sources = record.get("sources")
     files = record.get("files")
-    has_metadata = "metadata" in record
+    derived_tekken = (
+        record.get("target_format") == "mlx-affine"
+        and families.recorded_name(record) == families.RESIDENT_NANO
+        and isinstance(files, dict)
+        and "tokenizer/tekken.json" in files
+        and "metadata" in record
+    )
+    has_metadata = gguf_target or derived_tekken
     return (
         set(record) - OPTIONAL_RECORD_KEYS
-        == RECORD_KEYS | ({"metadata"} if (gguf_target or has_metadata) else set())
+        == RECORD_KEYS | ({"metadata"} if has_metadata else set())
         and isinstance(record.get("vision_unavailable", ""), str)
         and type(record.get("tower_sources", 1)) is int
         and (
@@ -254,7 +260,7 @@ def _well_formed(record):
         and isinstance(record["family"], str)
         and record["target_format"] in TARGET_FORMATS
         and record["vision_format"] in VISION_FORMATS
-        and (not (gguf_target or has_metadata) or models.is_hex_digest(record["metadata"], 64))
+        and (not has_metadata or models.is_hex_digest(record["metadata"], 64))
         and isinstance(sources, dict)
         and (
             set(sources) in ({"target"}, {"target", "draft"})
@@ -284,14 +290,23 @@ def _well_formed(record):
     )
 
 
-def _source_files(record):
-    """Local components never become Hub-owned just because they are in
-    a subdirectory of a source's snapshot."""
+def source_files(record):
+    """The records of record's files but for local components, which never become
+    Hub-owned just because they are in a subdirectory of a source's snapshot."""
     local_draft = record["sources"].get("draft", {}).get("revision") is None
     for name, entry in record["files"].items():
         if name.startswith("lora/") or (local_draft and name.startswith("draft/")):
             continue
         yield entry
+
+
+def lacks_files(record):
+    """Whether a file the assembly was made of is gone, as the app looks for them
+    (installedModels in Runtime.swift): a start derives a GGUF's metadata again."""
+    return any(
+        "/.metadata/" not in file["path"] and not os.path.exists(file["path"])
+        for file in record["files"].values()
+    )
 
 
 def _snapshots(record):
@@ -306,7 +321,7 @@ def _snapshots(record):
         if source["revision"] is not None
     }
     snapshots = {}
-    for entry in _source_files(record):
+    for entry in source_files(record):
         path = hub.snapshot_of(entry["path"])
         key = path and (path.parent.parent.name, path.name)
         if key in sources:
@@ -463,12 +478,14 @@ def derived_metadata(models_root: Path, files, records):
     inputs = [files[name] for name in names]
     sources = [records[path] for path in inputs]
     key = _metadata_key(sources)
-    # A split target's metadata is its first file's (split order is name
-    # order); the vision projector comes last.
-    derive = [inputs[0]] + ([files[GGUF_VISION]] if GGUF_VISION in files else [])
 
     def write(stage):
-        contents = gguf.derived_files(*derive)
+        # Split order is name order; the vision projector comes last.
+        contents = gguf.derived_files(
+            inputs[0],
+            files.get(GGUF_VISION),
+            parts=(files[name] for name in names if name not in (names[0], GGUF_VISION)),
+        )
         # A source written while it was read no longer has its record's times.
         current = [
             file_record(path, source)
@@ -557,8 +574,33 @@ def hold(path: Path):
     return assembly, record
 
 
+@contextmanager
+def keeping(models_root: Path, paths):
+    """Keep paths, there yet or not, from collect_garbage during the block, in which an
+    installation downloads what it links beside them: an entry held as a server's names
+    them. One a killed installer left goes as an assembly no server holds."""
+    names = {str(n): {"path": str(path)} for n, path in enumerate(sorted(paths))}
+    entry = models_root / ".resolved" / f"installing-{secrets.token_hex(8)}"
+    models_root.mkdir(parents=True, exist_ok=True)
+    with models.installation_lock(models_root):
+        _reuse_or_write(
+            entry,
+            lambda stage: _write_durably(
+                stage / "model.json", models.json_bytes({"files": names})
+            ),
+            lambda entry: None,
+        )
+        held = hold_locked(entry)
+    try:
+        yield
+    finally:
+        with models.installation_lock(models_root):
+            held.close()
+            shutil.rmtree(entry, ignore_errors=True)
+
+
 def is_held(assembly: Path) -> bool:
-    """Whether a server holds the assembly (hold)."""
+    """Whether a server holds the assembly (hold), or an installation (keeping)."""
     try:
         with (assembly / "model.json").open("rb") as record:
             fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -685,7 +727,7 @@ def _hub_entries(record):
     snapshots = set(_snapshots(record).values())
     return {
         Path(entry["path"])
-        for entry in _source_files(record)
+        for entry in source_files(record)
         if hub.snapshot_of(entry["path"]) in snapshots
         and _stays_in_its_snapshot(entry["path"])
     }

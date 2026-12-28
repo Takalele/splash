@@ -15,9 +15,8 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <functional>
-#include <memory>
 #include <numeric>
+#include <string_view>
 #include <vector>
 
 using namespace splash;
@@ -26,6 +25,8 @@ using splash::test::require;
 using splash::test::Weights;
 
 namespace {
+
+constexpr std::string_view testArea = "release-cache";
 
 using splash::test::HarnessOptions;
 using splash::test::TierOptions;
@@ -72,17 +73,13 @@ struct ReleasedFixture {
           HarnessOptions options{.pages = 256};
           options.engine.weights = WeightResidencyConfig{
               .weights = &weights,
-              .admit = [](uint64_t, const std::function<void()> &allocate) -> metal::AllocationResult {
-                allocate();
-                return {};
-              },
+              .admit = test::admitAll,
               .idleReleaseMilliseconds = idleReleaseMilliseconds};
           options.tier = TierOptions{.capacity = 256, .transferLimit = 4,
                                      .bytesPerMillisecond = kSlowBytesPerMillisecond, .persistent = persistent};
           return std::move(options);
         }()) {
-    harness.model.keptTier = std::make_shared<test::OffloadControl>();
-    harness.model.keptTier->ready = true;
+    harness.model.keptTier = test::OffloadControl::landing();
     EngineRequest first = harness.request(1, promptOf(kPromptTokens));
     first.maxNewTokens = 4;
     first.deadlineMilliseconds = 1e9;
@@ -123,12 +120,12 @@ void testIdleReleaseWaitsForTheCopy() {
           "the idle release did not release the weights once the copy landed");
 }
 
-void testIdleReleaseWaitsForTheTemporaryCopy() { testIdleReleaseWaitsForTheCopy<false>(); }
-void testIdleReleaseWaitsForThePersistentCopy() { testIdleReleaseWaitsForTheCopy<true>(); }
+TEST(IdleReleaseWaitsForTheTemporaryCopy) { testIdleReleaseWaitsForTheCopy<false>(); }
+TEST(IdleReleaseWaitsForThePersistentCopy) { testIdleReleaseWaitsForTheCopy<true>(); }
 
 // After the eventual release the next turn reads its prefix back, from the
 // SSD cache's copy, instead of prefilling it again.
-void testPrefixReuseAfterTheEventualRelease() {
+TEST(PrefixReuseAfterTheEventualRelease) {
   ReleasedFixture<true> fixture;
   require(fixture.releaseUntil() && fixture.weights.released(),
           "the idle release did not release the weights");
@@ -147,7 +144,7 @@ void testPrefixReuseAfterTheEventualRelease() {
 
 // A request that arrives while the flush is pending runs on the held weights;
 // the release stays deferred until it is idle again.
-void testARequestDuringThePendingFlush() {
+TEST(ARequestDuringThePendingFlush) {
   ReleasedFixture<false> fixture;
   require(!fixture.harness.engine.releaseIdleWeights(fixture.harness.now()) &&
               !fixture.weights.released(),
@@ -169,7 +166,7 @@ void testARequestDuringThePendingFlush() {
 
 // A release request with the idle release off frees the weights at once,
 // without waiting for a restore point's copy: only the idle release waits.
-void testExplicitReleaseWithIdleReleaseOff() {
+TEST(ExplicitReleaseWithIdleReleaseOff) {
   ReleasedFixture<false> fixture(1e18);
   require(fixture.harness.engine.snapshot().writeBehind.waiting > 0,
           "the first request did not publish a restore point");
@@ -179,16 +176,13 @@ void testExplicitReleaseWithIdleReleaseOff() {
 
 // With the write budget spent the tier takes no writes, so the idle release
 // goes at once and drops the waiting points, as documented.
-void testIdleReleaseGoesAtOnceWithASpentWriteBudget() {
+TEST(IdleReleaseGoesAtOnceWithASpentWriteBudget) {
   test::WriteBudget budget;
   Weights weights;
   HarnessOptions options{.pages = 256};
   options.engine.weights = WeightResidencyConfig{
       .weights = &weights,
-      .admit = [](uint64_t, const std::function<void()> &allocate) -> metal::AllocationResult {
-        allocate();
-        return {};
-      },
+      .admit = test::admitAll,
       .idleReleaseMilliseconds = kIdleReleaseMilliseconds};
   options.tier = TierOptions{.capacity = 256, .transferLimit = 4,
                              .bytesPerMillisecond = kSlowBytesPerMillisecond, .persistent = true};
@@ -196,8 +190,7 @@ void testIdleReleaseGoesAtOnceWithASpentWriteBudget() {
   test::EngineHarness harness(std::move(options));
   if (harness.tier)
     harness.tier->budget = budget.budget;
-  harness.model.keptTier = std::make_shared<test::OffloadControl>();
-  harness.model.keptTier->ready = true;
+  harness.model.keptTier = test::OffloadControl::landing();
   EngineRequest first = harness.request(1, promptOf(kPromptTokens));
   first.maxNewTokens = 4;
   first.deadlineMilliseconds = 1e9;
@@ -214,15 +207,3 @@ void testIdleReleaseGoesAtOnceWithASpentWriteBudget() {
 }
 
 } // namespace
-
-std::span<const test::TestCase> releaseCacheTests() {
-  static constexpr test::TestCase kTests[] = {
-      {"testIdleReleaseWaitsForTheTemporaryCopy", testIdleReleaseWaitsForTheTemporaryCopy},
-      {"testIdleReleaseWaitsForThePersistentCopy", testIdleReleaseWaitsForThePersistentCopy},
-      {"testPrefixReuseAfterTheEventualRelease", testPrefixReuseAfterTheEventualRelease},
-      {"testARequestDuringThePendingFlush", testARequestDuringThePendingFlush},
-      {"testExplicitReleaseWithIdleReleaseOff", testExplicitReleaseWithIdleReleaseOff},
-      {"testIdleReleaseGoesAtOnceWithASpentWriteBudget", testIdleReleaseGoesAtOnceWithASpentWriteBudget},
-  };
-  return kTests;
-}

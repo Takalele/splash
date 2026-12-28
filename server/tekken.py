@@ -22,6 +22,7 @@ from tokenizers import Tokenizer, decoders, models
 
 from .chat_format import TEKKEN
 from .chat_messages import media_urls
+from .chat_templates import NATIVE, TOP_LEVEL
 from .errors import APIError, remaining_request_time
 from .frontend import RenderedPrompt, _head_tokens
 
@@ -82,7 +83,12 @@ class Tekken:
         "xhigh": "max",
         "max": "max",
     }
-    reasoning = {"thinks": False, "default": None, "efforts": ["low", "high", "max"]}
+    reasoning = {
+        "thinks": False,
+        "default": None,
+        "efforts": list(TEKKEN.efforts),
+        "off": True,
+    }
 
     def __init__(self, path: Path):
         mistral = MistralTokenizer.from_file(path)
@@ -169,7 +175,11 @@ class Tekken:
         return "mistral-common Tekken v15"
 
     def status(self):
-        return {"name": self.describe()}
+        return {
+            "name": self.describe(),
+            "later_system": NATIVE,
+            "later_tools": TOP_LEVEL,
+        }
 
     def render(
         self,
@@ -196,9 +206,6 @@ class Tekken:
         try:
             messages = []
             for item in prompt.messages:
-                # The frontend has already merged inline tool declarations.
-                if "tools" in item:
-                    continue
                 message = {"role": item["role"], "content": item["content"]}
                 if "tool_call_id" in item:
                     message["tool_call_id"] = item["tool_call_id"]
@@ -264,6 +271,5 @@ class Tekken:
             videos=[],
             video_urls=[],
             video_positions=[],
-            answering=False,
             turn=None,
         )

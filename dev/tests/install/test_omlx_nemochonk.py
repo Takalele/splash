@@ -281,9 +281,29 @@ class TestOmlxNemochonk(unittest.TestCase):
             (root / "config.json").write_text(
                 json.dumps({"model_type": "mistral_large5"}), encoding="utf-8"
             )
+            self.assertFalse(
+                upstream.is_omlx_mistral_large5(hub.Repository.local_directory(root))
+            )
+            (root / "config.json").write_text(
+                json.dumps({"model_type": "mistral_large5", "omlx_oqh": {"version": 2}}),
+                encoding="utf-8",
+            )
             self.assertTrue(
                 upstream.is_omlx_mistral_large5(hub.Repository.local_directory(root))
             )
+
+    def test_legacy_trellis_is_distinct_from_affine_mlx(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.json").write_text('{"model_type":"mistral_large5"}')
+            index = root / "model.safetensors.index.json"
+            for suffix, resident in (("weight", False), ("tq_words", True)):
+                weights = {f"layer.proj.{suffix}": "model-00001.safetensors"}
+                index.write_text(json.dumps({"weight_map": weights}))
+                self.assertEqual(
+                    upstream.is_omlx_mistral_large5(hub.Repository.local_directory(root)),
+                    resident,
+                )
 
     def test_prepare_local_model_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

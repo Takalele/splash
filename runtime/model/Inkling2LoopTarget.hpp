@@ -29,12 +29,8 @@ public:
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
                                                            QwenPrefillLayers layers, ops::AneFfn *aneFfn,
                                                            ops::AneMoe *aneMoe) override;
-  // The hidden rows already are the output norm of the final mix.
-  void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
-                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override;
-  // The token table's rows into the residual stream.
   void addEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,
-                    uint32_t rows) const override;
+                    uint32_t rows, ops::StepKind step) const override;
   // The token table's rows through its norm, in place.
   void addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,
                          uint32_t rows) const override;

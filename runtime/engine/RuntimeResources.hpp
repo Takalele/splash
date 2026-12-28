@@ -4,8 +4,7 @@
 #include "engine/AneFfnStartup.hpp"
 #include "engine/MemoryPlan.hpp"
 #include "engine/Cache.hpp"
-#include "engine/CacheDirectory.hpp"
-#include "engine/DiskSpace.hpp"
+#include "engine/DiskTier.hpp"
 #include "engine/Engine.hpp"
 #include "engine/MemoryGovernor.hpp"
 #include "engine/KvPageTier.hpp"
@@ -67,6 +66,11 @@ struct RuntimeCacheIdentity {
   // How every cached page and state was computed.
   std::string_view cachedStates = "int8";
   ops::Int8Activations activations = ops::Int8Activations::On;
+  // The split settings on targets where the Neural Engine can take part in prefill.
+  bool aneOff = false;
+  ops::AneFfn::Precision aneWeights = ops::AneFfn::Precision::Int8;
+  // Zero for the trained route count.
+  uint32_t moeTopK = 0;
 };
 
 [[nodiscard]] RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
@@ -77,13 +81,6 @@ struct RuntimeCacheIdentity {
 // By all that its copies depend on, but not the build: a change to what a copy holds must bump the cache's format.
 [[nodiscard]] std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
                                                    const model::CompositeStateLayout &states);
-
-// `kv` holds one file per kv::Component, base first.
-struct PersistentCacheFiles final {
-  std::unique_ptr<CacheDirectory> directory;
-  std::vector<std::shared_ptr<model::SlotFile>> kv;
-  std::shared_ptr<model::SlotFile> states;
-};
 
 [[nodiscard]] std::string startMemoryRefusal(std::string_view why);
 
@@ -109,11 +106,14 @@ struct RuntimeResourcesConfig {
   // Zero for no write budget.
   uint64_t cacheDiskWritesPerDay = 0;
   uint32_t cacheHistorySpacingTokens = Cache::kSparseHistoryTokens;
-  // Holds the persistent caches; every start removes those unused for two weeks. Empty for none.
+  // Holds the persistent caches; empty for none.
   std::filesystem::path cacheRoot;
-  bool persistentCache = false;
-  // How many models are expected to share the persistent cache root from the
-  // start (--cache-model-slots, set by install/router.py under --switch-models).
+  // Holds them where the user names no root. Every start removes the caches in plain text or unused for two weeks from
+  // both.
+  std::filesystem::path defaultCacheRoot;
+  // The key file of a cache that outlives the process; empty for temporary files.
+  std::filesystem::path persistentCacheKey;
+  // How many models the router expects to share the persistent cache root from the start.
   uint32_t cacheModelSlots = 1;
   // Called for each place the tier may keep its files, and again at every reading of the volume.
   std::function<std::optional<DiskVolume>(const std::filesystem::path &directory)> diskVolume =
@@ -173,7 +173,7 @@ struct ModelFiles final {
 
 class RuntimeResourcesError final : public std::runtime_error {
 public:
-  // Of the kind the stage fails with.
+  // Of the kind the stage fails with, or ContextBudget with a shortfall that names a context.
   RuntimeResourcesError(RuntimeResourceStage stage, std::string message, std::string budgetDescription = {},
                         std::optional<protocol::StartShortfall> shortfall = std::nullopt);
   // Of the error's startFailureKind if it is Metal's, else of the stage's.
@@ -184,7 +184,7 @@ public:
   [[nodiscard]] const std::string &budgetDescription() const noexcept {
     return budgetDescription_;
   }
-  // Set only when the budget cannot hold the plan's minimum.
+  // Set only when the budget cannot hold the plan's minimum or the context asked for.
   [[nodiscard]] const std::optional<protocol::StartShortfall> &
   shortfall() const noexcept {
     return shortfall_;
@@ -208,7 +208,7 @@ memoryBound(uint64_t configuredLimitBytes, uint64_t hardBudgetBytes) noexcept {
 // Destroyed in reverse: readers of spilled KV before cache and tier, the tier before its pages, the lock last.
 class RuntimeResources final {
 public:
-  // requestedContextTokens: zero for the automatic context. Returns only after a persistent tier has been read back.
+  // requestedContextTokens: zero for the automatic context; refused past what the plan holds, except in a relaunch.
   [[nodiscard]] static std::unique_ptr<RuntimeResources>
   create(const RuntimeResourcesConfig &config, uint32_t requestedContextTokens);
 
@@ -244,9 +244,7 @@ public:
     using Steps = ops::AneFfn::Steps;
     return aneFfn_ ? std::max(aneFfn_->share(Steps::One), aneFfn_->share(Steps::Two)) : 0.0;
   }
-  [[nodiscard]] uint32_t aneFfnMinimumRows() const noexcept {
-    return aneFfn_ ? aneFfn_->minimumRows() : (aneMoe_ ? ops::AneFfn::kMinimumRows : 0);
-  }
+  [[nodiscard]] uint32_t aneFfnMinimumRows() const noexcept;
   [[nodiscard]] bool aneMoeActive() const noexcept { return aneMoe_ != nullptr; }
   [[nodiscard]] ops::AneFfn::Precision aneFfnPrecision() const noexcept { return aneFfnWeights_; }
   [[nodiscard]] const AneFfnOutcome &aneFfnOutcome() const noexcept { return aneFfnOutcome_; }
@@ -268,27 +266,12 @@ public:
   actualMemoryReport(const model::ModelMemoryActual &modelMemory) const;
 
 private:
-
-  RuntimeResources(PersistentCacheFiles persistentCache,
-                   std::unique_ptr<metal::MetalBackend> backend,
-                   std::shared_ptr<model::SsdReaders> readers,
-                   model::LoadedModel model, ops::ExecutionPlans operators,
-                   EngineMemoryPlan memoryPlan,
-                   RuntimeCacheIdentity cacheIdentity,
+  RuntimeResources(const RuntimeResourcesConfig &config, std::unique_ptr<metal::MetalBackend> backend,
+                   std::shared_ptr<model::SsdReaders> readers, model::LoadedModel model, ops::ExecutionPlans operators,
+                   const EngineMemoryPlan &memoryPlan, RuntimeCacheIdentity cacheIdentity,
+                   const model::CompositeStateLayout &states, DiskTier disk,
                    std::unique_ptr<MemoryGovernor> memoryGovernor, ClaimId startClaim,
-                   std::unique_ptr<MemoryGovernor::Scope> startScope,
-                   std::unique_ptr<kv::PageStorage> kvPages,
-                   std::unique_ptr<model::QwenStateStorage> stateStorage,
-                   std::unique_ptr<KvPageTier> kvTier,
-                   std::unique_ptr<DiskSpace> diskSpace,
-                   std::unique_ptr<KvPool> kvPool,
-                   std::unique_ptr<engine::Cache> cache,
-                   AneFfnStart aneFfn, bool aneMoePlanned, ops::AneFfn::Precision aneFfnWeights, kv::Format kvFormat,
-                   std::string buildId,
-                   std::function<bool()> cancelled,
-                   std::unique_ptr<model::KvBlockCache> blockCache,
-                   std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
-                   model::VerifyRows verifyRows);
+                   std::unique_ptr<MemoryGovernor::Scope> startScope, AneFfnStart aneFfn, bool aneMoePlanned);
   // Takes back what the last process left in a persistent tier, and opens its files for this one.
   void adoptPersistentCache();
   void stopProbation() noexcept;
@@ -331,18 +314,5 @@ private:
   std::condition_variable probationWake_;
   bool probationStopped_ = false;
 };
-
-// In the engine's own prefill buffers, lent by `buffers`, else in an arena a call. `cancelled` ends the wait.
-struct AneFfnTiming final {
-  using Use = std::function<void(const ops::PrefillFfnBuffers &, const std::array<metal::MetalBuffer, 2> &)>;
-  std::function<bool()> cancelled;
-  std::function<void(const Use &)> buffers;
-  ops::AneFfn::Precision weights = ops::AneFfn::Precision::Int8;
-};
-
-// Valid while `backend`, `loaded` and `operators` are. Calibrations are cached by shape, device, macOS and `buildId`.
-[[nodiscard]] AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &loaded,
-                                      const ops::ExecutionPlans &operators, kv::Format format,
-                                      std::string_view buildId, AneFfnTiming timing);
 
 } // namespace splash::engine

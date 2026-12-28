@@ -1,4 +1,5 @@
 import http.client
+import io
 import json
 import os
 import subprocess
@@ -488,6 +489,17 @@ class InstalledModelsTest(unittest.TestCase):
             self.assertEqual(overrides.models_dir_for("owner/shared:Q4"), usb_root)
             self.assertEqual(overrides.local_dir_for("custom/local"), local_gguf)
 
+            # The list command's router view uses those same roots, paths and aliases.
+            with (
+                mock.patch.object(router.paths, "MODELS", default_root),
+                mock.patch("sys.stdout", io.StringIO()) as output,
+            ):
+                status = router.launcher.main(["list", "--switch-config", str(config), "--json"])
+            self.assertEqual(status, 0)
+            entries = {item["model"]: item for item in json.loads(output.getvalue())}
+            self.assertEqual(entries["owner/on-usb:Q2"]["aliases"], ["USB-Model"])
+            self.assertEqual(entries["custom/local"]["path"], str(local_gguf))
+
 
 class LauncherTest(unittest.TestCase):
     def test_switch_models_runs_the_router_with_the_serve_command_line(self):
@@ -810,7 +822,7 @@ class LauncherTest(unittest.TestCase):
             nemo = root / "nemochonk"
             nemo.mkdir()
             (nemo / "model.json").write_text(
-                json.dumps({"family": "NemoChonk-Nano-95B-A7B"}), encoding="utf-8"
+                json.dumps({"family": "NemoChonk-Nano-95B-A7B-Resident"}), encoding="utf-8"
             )
             commands = []
 

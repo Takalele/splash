@@ -192,7 +192,7 @@ def _model_family(link):
         record = json.loads((Path(link) / "model.json").read_text())
     except (OSError, ValueError, TypeError):
         return None
-    family = record.get("family") if isinstance(record, dict) else None
+    family = families.recorded_name(record) if isinstance(record, dict) else None
     return family if isinstance(family, str) and family else None
 
 
@@ -561,7 +561,7 @@ def _adapt_served_args(served, installed, family_info, overrides, family_name=No
     served.served_model_name = list(model_aliases)
     if not model_aliases:
         served.announce_served_name = False
-    # Resident targets (e.g. NemoChonk-Nano-95B-A7B) enforce a fixed layout
+    # Resident targets enforce a fixed layout
     # (server.serve_options.RESIDENT_OPTIONS) and at most 4 concurrent lanes;
     # adapt inherited router flags automatically so switching works smoothly.
     fam = families.named(family_name) if family_name else None
@@ -1403,6 +1403,10 @@ def _spawner(
         if installed.local_source:
             import contextlib
 
+            # The first model's local components do not belong to another GGUF
+            # or MLX checkpoint selected through the router.
+            if installed.model != args.model:
+                served.draft_model = served.mmproj = served.lora = None
             per_model = active_overrides.for_model(installed.model)
             for prep_dest in ("draft_model", "mmproj", "lora", "language_only"):
                 if prep_dest in per_model:
@@ -1475,6 +1479,8 @@ def route(args, first_link, record, *, spawn=None, catalog=None):
     signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGINT, signal.SIGTERM))
     if app := os.environ.get("SPLASH_APP_PID"):
         _watch(int(app))
+    from . import assembly
+
     models_root = paths.MODELS
     config_path = getattr(args, "switch_config", None)
     extra_dirs = (
@@ -1487,6 +1493,8 @@ def route(args, first_link, record, *, spawn=None, catalog=None):
         cli_options=getattr(args, "model_option", ()),
         extra_models_dirs=extra_dirs,
     )
+    for root in (models_root, *overrides.models_dirs):
+        assembly.relink(root)
     reload_lock = threading.Lock()
     config_state = {"stamp": None, "raw": None}
     if config_path is not None:
@@ -1527,6 +1535,8 @@ def route(args, first_link, record, *, spawn=None, catalog=None):
                     error=True,
                 )
                 return None
+            for root in updated.models_dirs:
+                assembly.relink(root)
             config_state["stamp"] = stamp
             config_state["raw"] = raw
             diagnostics.print_status(f"Config reloaded · {path}")

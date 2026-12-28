@@ -178,7 +178,11 @@ SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &direct
     for (const auto &path : shardPaths(directory)) {
       @autoreleasepool {
         auto file = std::make_unique<WeightSource>(path);
-        indexShard(*file, impl_->tensors, metadataBytes, contents);
+        try {
+          indexShard(*file, impl_->tensors, metadataBytes, contents);
+        } catch (const WeightStoreError &error) {
+          throw WeightStoreError(std::string(error.what()) + ": " + path.string());
+        }
         impl_->files.push_back(std::move(file));
       }
     }
@@ -242,6 +246,9 @@ const SourceTensor &SafetensorsCheckpoint::require(std::string_view name) const 
 const OqhProjection *SafetensorsCheckpoint::oqh(std::string_view module) const noexcept {
   const auto found = impl_->projections.find(module);
   return found == impl_->projections.end() ? nullptr : &found->second;
+}
+bool SafetensorsCheckpoint::hasTrellisWords() const noexcept {
+  return std::ranges::any_of(impl_->tensors, [](const auto &entry) { return entry.first.ends_with(".tq_words"); });
 }
 std::vector<std::string> SafetensorsCheckpoint::names(std::string_view prefix) const {
   std::vector<std::string> result;

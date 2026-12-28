@@ -46,11 +46,12 @@ void requirePlaneViews(const Projection &p) {
   throw std::invalid_argument("a view of leading inputs takes one unrotated quantized tensor, not a view");
 }
 
-LinearInput int8RowInput(const Projection &p) {
+LinearInput int8RowInput(const KernelCalibration &calibration, const Projection &p, uint32_t rows) {
   LinearInput layout = LinearInput::Plain;
   for (const QuantizedSegment &s : p.blocks().segments) {
-    const LinearInput own = s.isFloat() ? LinearInput::Plain : int8PrefillInput(s.kernelFormat());
-    if (own == LinearInput::Plain || (layout != LinearInput::Plain && own != layout)) return LinearInput::Plain;
+    if (!int8PrefillTakes(calibration, s, rows)) return LinearInput::Plain;
+    const LinearInput own = int8PrefillInput(s.kernelFormat());
+    if (layout != LinearInput::Plain && own != layout) return LinearInput::Plain;
     layout = own;
   }
   return layout;
@@ -80,7 +81,7 @@ std::optional<Projection> Projection::sideBySide(std::span<const Projection *con
     const QuantizedSegment &tensor = p->blocks().segments.front();
     if (p->outputSize != first.outputSize || p->inputSize != first.inputSize || tensor.outputSize != p->outputSize ||
         tensor.kernelFormat() != lead.kernelFormat() || tensor.layout != lead.layout || p->destination != first.destination ||
-        p->rotation || p->planeInputs_ || p->planOutputs_)
+        p->bf16Inputs != first.bf16Inputs || p->rotation || p->planeInputs_ || p->planOutputs_)
       return std::nullopt;
     QuantizedSegment segment = tensor;
     segment.columnOffset = columns;
@@ -89,6 +90,7 @@ std::optional<Projection> Projection::sideBySide(std::span<const Projection *con
   }
   Projection result(columns, first.inputSize, std::move(weights));
   result.destination = first.destination;
+  result.bf16Inputs = first.bf16Inputs;
   result.planOutputs_ = first.outputSize;
   return result;
 }
@@ -170,6 +172,7 @@ Projection Projection::rows(const metal::MetalBackend &backend, std::initializer
   }
   Projection result(columns, inputSize, std::move(weights));
   result.destination = destination;
+  result.bf16Inputs = bf16Inputs;
   result.rotation = rotation;
   result.lora = std::move(update);
   return result;
@@ -206,6 +209,7 @@ Projection Projection::leadingInputs(uint32_t inputs) const {
   QuantizedSegment view = segment;
   view.inputSize = inputs;
   Projection result(outputSize, inputs, BlockWeights{{std::move(view)}});
+  result.bf16Inputs = bf16Inputs;
   result.planeInputs_ = inputSize;
   return result;
 }
@@ -253,6 +257,7 @@ LinearPlan LinearPlan::sums() const {
   const LinearWorkload w{workload_.matrix, workload_.rows, LinearEpilogue::None};
   LinearPlan plan(w, config_, FloatOutput::Float32);
   plan.rotated_ = rotated_;
+  plan.chunkRows_ = chunkRows_;
   return plan;
 }
 
@@ -306,12 +311,18 @@ LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection 
   const LinearWorkload selected = selectedWorkload(w, p.planOutputs());
   validate(selected);
   const std::array<const Projection *, 2> projections{&p, gate};
-  LinearConfig selection = selectProjection(calibration_, int8Activations_, step_, selected, unitFormats(projections));
+  const bool bf16 = p.bf16Inputs || (gate && gate->bf16Inputs);
+  LinearConfig selection = selectProjection(calibration_, bf16 ? Int8Activations::Off : int8Activations_, step_,
+                                            selected, unitFormats(projections));
   // Only the prefill tiles can run a view of leading inputs.
   if (p.planeInputs() && selection.tile != LinearTile::GgufPrefillInt8) selection = {.tile = LinearTile::GgufPrefill};
   LinearPlan plan(w, selection, p.destination);
   plan.rotated_ = static_cast<bool>(p.rotation);
-  if (selection.tile == LinearTile::GgufPrefillInt8 && !p.rotation && !p.lora) plan.int8Input_ = int8RowInput(p);
+  if (selection.tile == LinearTile::GgufPrefillInt8 && !p.rotation && !p.lora) {
+    const LinearInput layout = int8RowInput(calibration_, p, w.rows);
+    if (!gate || (!gate->rotation && !gate->lora && int8RowInput(calibration_, *gate, w.rows) == layout))
+      plan.int8Input_ = layout;
+  }
   if (const LinearConfig &config = plan.configuration(); taken_ && config.tile == LinearTile::GgufMatrixInt8)
     Int8PathsTaken::mark(taken_->everyStep);
   else if (taken_ && config.tile == LinearTile::GgufPrefillInt8)
@@ -330,6 +341,7 @@ LinearPlan Linear::plan(const Projection &p, uint32_t rows, LinearEpilogue epilo
   LinearPlan part(w, chunk.configuration(), chunk.destination(), chunk.block_);
   part.rotated_ = chunk.rotated_;
   part.int8Input_ = chunk.int8Input_;
+  part.chunkRows_ = chunkRows;
   return part;
 }
 
@@ -451,7 +463,9 @@ void Linear::addResidualProjection(metal::CommandGraph &graph, metal::MetalBuffe
 }
 // The chunk's rows decide, so that a plan of some of them computes the same values as the chunk's.
 bool Linear::pairs(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {
-  if (ffn.gate->lora || ffn.up->lora || ffn.gate->isTrellis() || ffn.up->isTrellis()) return false;
+  if (ffn.gate->lora || ffn.up->lora || ffn.gate->isTrellis() || ffn.up->isTrellis() ||
+      ffn.gate->bf16Inputs != ffn.up->bf16Inputs)
+    return false;
   if (chunkRows) rows = chunkRows;
   return rows <= kMaximumDecodeTileRows ||
          (int8PairTakes(calibration_, rows, *ffn.gate, *ffn.up) &&

@@ -2,6 +2,7 @@
 
 import bisect
 import functools
+import json
 import math
 import re
 import threading
@@ -11,7 +12,6 @@ from jsonschema.exceptions import ValidationError
 from referencing.exceptions import Unresolvable
 
 from . import json_codec
-from .chat_format import TEKKEN
 from .errors import APIError
 from .schema_validation import SchemaEvaluationError
 from .tool_schema import (
@@ -202,7 +202,11 @@ def _arguments_object(text):
 
 def convert_value(text, types):
     """A parameter's text as the JSON it spells, if that is of a declared type or no
-    declared type is a string; otherwise the text. `types` must hold at least one."""
+    declared type is a string; otherwise the text. A whole number has no fraction, unless
+    the text could be a string. `types` must hold at least one, or be the values that the
+    parameter lists, by their texts."""
+    if isinstance(types, dict):
+        return types.get(text, text)
     value = _json_value(text)
     if value is _NOT_JSON:
         value = _PYTHON_LITERALS.get(text.strip(), _NOT_JSON)
@@ -216,7 +220,9 @@ def convert_value(text, types):
         kind = JSON_TYPES[type(value)]
         declared = kind in types or (kind == "integer" and "number" in types)
         return value if declared and kind != "string" else text
-    return value
+    # A client that reads a whole number refuses 2.0; a double holds each below 2**53.
+    whole = isinstance(value, float) and value.is_integer() and abs(value) < 2**53
+    return int(value) if whole else value
 
 
 def _call_name(value):
@@ -237,7 +243,6 @@ class OutputReader:
         policy,
         request_id,
         thinking=False,
-        answering=False,
         structured=False,
         streaming=False,
     ):
@@ -252,9 +257,7 @@ class OutputReader:
         self.length = 0
         self.pending = ""
         if chat_format.text_frames and not thinking:
-            self.pending = (
-                chat_format.text_frames[0] if answering else chat_format.prompt_opens
-            )
+            self.pending = chat_format.prompt_opens
         # "opening" while the output may yet start with think_open, which opens its reasoning.
         self.state = (
             "opening"
@@ -351,9 +354,6 @@ class OutputReader:
             if len(said) < len(text):
                 self.reasoning_space.append(text[len(said) :])
             return
-        if self.separator:
-            text = text.lstrip("\n")
-            self.separator = not text
         if not text:
             return
         if not self.in_call_message:
@@ -435,16 +435,17 @@ class OutputReader:
         self.parameter_names = set()
         self.written_name = written or ""
         self._name_call(self.written_name)
-        # Some Mistral clients keep only the first 9 alphanumeric characters.
-        # Separate the index from the request with a letter they retain.
+        number = len(self.calls)
         self.call_id = (
-            f"{len(self.calls)}x{self.request_id}"
-            if self.syntax == TEKKEN.call_syntax
-            else f"call_{self.request_id}_{len(self.calls)}"
+            f"{number}x{self.request_id}"
+            if self.format.short_call_ids
+            else f"call_{self.request_id}_{number}"
         )
         self.arguments_read = False
-        if syntax.arguments != "tags":
+        if syntax.arguments == "json":
             self.state = "body_open"
+        elif syntax.arguments == "object":
+            self.state = "header"
         elif not syntax.block_open:
             self.state = "opened"
         elif self.written_name in self.policy.names:
@@ -554,6 +555,23 @@ class OutputReader:
             self._emit_argument(text.strip() or "{}", events)
         self._finish_call(events)
 
+    def _end_object(self, events):
+        """End a call of the "object" kind, which nothing closes: what follows its object is
+        text. A stream gives arguments that begin as an object but are none as written, for
+        the client to refuse, as "json" ones."""
+        text = "".join(self.argument_fragments).lstrip()
+        try:
+            _, end = json.JSONDecoder().raw_decode(text)
+        except (ValueError, RecursionError):
+            end = len(text)
+        arguments = text[:end].rstrip() or "{}"
+        self.pending = text[end:] + self.pending
+        self.argument_fragments = [arguments]
+        if self.streaming and arguments.startswith("{"):
+            self._start_call(events)
+        self._finish_call(events)
+        self._leave_call(events)
+
     def _finish_call(self, events):
         """Close the open call. One that was held is returned if it names a function and
         its arguments are a JSON object; otherwise it is text."""
@@ -569,10 +587,7 @@ class OutputReader:
                 self._start_call(events)
             self._keep_call(arguments)
             self.text_visible = False
-        if self.syntax.arguments == "object":
-            self._leave_call(events)
-        else:
-            self.state = "closing"
+        self.state = "closing"
 
     def _keep_call(self, arguments):
         function = {"name": self.function_name, "arguments": unmark(arguments)}
@@ -614,6 +629,9 @@ class OutputReader:
 
     def _read_text(self, events):
         """Read the text outside calls through its next tag; False if that is yet to come."""
+        if self.separator:
+            self.pending = self.pending.lstrip("\n")
+            self.separator = not self.pending
         tags = self._text_tags()
         start, tag = self._next_tag(*tags)
         if tag is None:
@@ -742,7 +760,9 @@ class OutputReader:
             self._not_a_call(events)
             return True
         self.pending = self.pending[len(close) :]
-        if self.syntax.invoke_open:
+        if self.syntax.arguments == "object":
+            self.state = "object"
+        elif self.syntax.invoke_open:
             self.state = "invoke"
         else:
             self._open_arguments(events)
@@ -761,50 +781,12 @@ class OutputReader:
         close = self.syntax.name_close
         if len(self.pending) < len(close) and close.startswith(self.pending):
             return False
-        if (
-            not self.written_name or self.syntax.arguments == "object"
-        ) and not self.pending.startswith(close):
+        if not self.written_name and not self.pending.startswith(close):
             self._not_a_call(events)
             return True
         self.pending = self.pending.removeprefix(close)
-        if self.syntax.arguments == "object":
-            self.state = "object"
-            self.object_depth = 0
-            self.quoted = self.escaped = False
-        else:
-            self.state = "body_prefix"
+        self.state = "body_prefix"
         return True
-
-    def _read_object(self, events):
-        # A bare object ends at its matching brace, even when a parallel call follows.
-        if not self.object_depth:
-            self.pending = self.pending.lstrip()
-            if not self.pending:
-                return False
-            if not self.pending.startswith("{"):
-                self._not_a_call(events)
-                return True
-            if self.streaming:
-                self._start_call(events)
-        for i, char in enumerate(self.pending):
-            if self.escaped:
-                self.escaped = False
-            elif char == "\\" and self.quoted:
-                self.escaped = True
-            elif char == '"':
-                self.quoted = not self.quoted
-            elif not self.quoted and char == "{":
-                self.object_depth += 1
-            elif not self.quoted and char == "}":
-                self.object_depth -= 1
-                if not self.object_depth:
-                    self._emit_argument(self.pending[: i + 1], events)
-                    self.pending = self.pending[i + 1 :]
-                    self._finish_call(events)
-                    return True
-        self._emit_argument(self.pending, events)
-        self.pending = ""
-        return False
 
     def _read_body_prefix(self, events):
         """Arguments stream if the object is laid out as the template writes it; any other is
@@ -846,6 +828,19 @@ class OutputReader:
             return False
         self._end_body(self.pending[:end], events)
         self.pending = self.pending[end:]
+        return True
+
+    def _read_object(self, events):
+        # It is read once the next call opens or the output ends.
+        opening = self.syntax.call_open
+        end = self.pending.find(opening)
+        if end < 0:
+            ready, self.pending = hold_partial(self.pending, opening)
+            self.argument_fragments.append(ready)
+            return False
+        self.argument_fragments.append(self.pending[:end])
+        self.pending = self.pending[end:]
+        self._end_object(events)
         return True
 
     def _read_arguments(self, events):
@@ -927,8 +922,7 @@ class OutputReader:
             name, self.pending = self.pending, ""
             self._begin_call(name, events)
         elif self.state == "header" or (
-            self.state == "body_open"
-            and (not self.written_name or self.syntax.arguments == "object")
+            self.state == "body_open" and not self.written_name
         ):
             self._not_a_call(events)
         elif self.state in ("opened", "invoke"):
@@ -936,9 +930,13 @@ class OutputReader:
         elif self.state == "value":
             self.pending = ""
             self._end_parameter("", events)
-        elif self.state in ("arguments", "parameter", "object"):
+        elif self.state in ("arguments", "parameter"):
             self.pending = ""
             self._finish_call(events)
+        elif self.state == "object":
+            self.argument_fragments.append(self.pending)
+            self.pending = ""
+            self._end_object(events)
         else:
             text = self.pending if self.state in ("body_arguments", "body") else ""
             self.pending = ""
@@ -958,6 +956,14 @@ class OutputReader:
             self.in_call_message = self._names_something(self.pending)
             if not self.in_call_message:
                 self.pending = ""
+        elif (
+            cut
+            and self.state == "text"
+            and not (self.reasoning or self.message_tags)
+            and self.pending.startswith(self.syntax.call_tag)
+        ):
+            # Where no message opens with the call's tag, the tag alone opens the call.
+            self.pending = self.syntax.call_open
         elif self.state == "opened" and self.reasoning and cut:
             self._not_a_call(events)
         self._read(events)

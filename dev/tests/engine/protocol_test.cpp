@@ -927,6 +927,7 @@ void testPromptAndImageSpanRejections() {
   RequestFrame rows = image;
   rows.promptTokens.resize(34, 7);
   rows.imageSpans = {ImageSpan{28, 4, 4, 4, 1, 2}};
+  rows.imageSpans[0].pixelsOmitted = true;
   ProtocolLimits pixtral = kLimits;
   pixtral.imageRowSeparators = true;
   const auto wire = peer::serialize(rows);
@@ -934,6 +935,17 @@ void testPromptAndImageSpanRejections() {
   const auto marked = decodeClient(wire, pixtral);
   CHECK(test, plain && std::get<RequestFrame>(*plain.value).imageSpans[0].end() == 32);
   CHECK(test, marked && std::get<RequestFrame>(*marked.value).imageSpans[0].end() == 34);
+
+  // Common Mistral spans count the break between rows in tokens, without a trailing marker.
+  ProtocolLimits mistral = kLimits;
+  mistral.imageRowBreaks = true;
+  expectRequestIssue(test, rows, IssueCode::InvalidCount, mistral);
+  RequestFrame counted = rows;
+  counted.imageSpans[0].tokens = 5;
+  counted.promptTokens.resize(33);
+  CHECK(test, roundTrip(counted, mistral) == counted);
+  expectRequestIssue(test, counted, IssueCode::InvalidCount, pixtral);
+  expectRequestIssue(test, counted, IssueCode::InvalidCount, kLimits);
   rows.promptTokens.pop_back();
   expectRequestIssue(test, rows, IssueCode::InvalidCount, pixtral);
   rows.promptTokens.resize(36, 7);

@@ -39,6 +39,7 @@ public:
   // Module names omit the tensor suffix, e.g. ".tq_words".
   [[nodiscard]] const OqhProjection *oqh(std::string_view module) const noexcept;
   [[nodiscard]] std::vector<std::string> names(std::string_view prefix) const;
+  [[nodiscard]] bool hasTrellisWords() const noexcept;
   void checkUnchanged() const;
 private:
   struct Impl;

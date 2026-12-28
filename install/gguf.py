@@ -97,6 +97,9 @@ class Metadata:
                 else:
                     self.values[key] = None
                     self.skip(self.scalar("I"))
+            # Nano's first routed experts distinguish resident and DFlash2 targets.
+            if self.values.get("general.architecture") == "nemochonk":
+                tensors = True
             for _ in range(tensor_count if tensors else 0):
                 name = self.string()
                 dimensions = self.scalar("I")
@@ -112,6 +115,13 @@ class Metadata:
                 self.tensors[name] = kind
                 self.extents[name] = extents
                 self.offsets[name] = offset
+
+    def include_nano_part(self, part):
+        """The resident loader and its MTP selection also need these tensor types
+        when a split puts them in a later part."""
+        for name in (NANO_EXPERT, "blk.0.ffn_up.weight", "blk.40.nextn.eh_proj.weight"):
+            if name in part.tensors:
+                self.tensors[name] = part.tensors[name]
 
     def read(self, size):
         if size > self.MAX_BYTES - len(self.raw):
@@ -197,6 +207,13 @@ INKLING2_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+# Tekken's: o200k's without contractions, a run of digits split by threes from its right.
+TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 # Each profile (tokenizer.ggml.pre) -> its patterns, in order; whether text is
 # NFC-normalized first; and whether its BPE takes a piece the vocabulary holds whole
 # before any merge (ignore_merges). llama4 is the converter's label of any o200k
@@ -207,6 +224,7 @@ TOKENIZER_PROFILES = {
     "flint": (FLINT_PATTERNS, False, False),
     "inkling2": ((INKLING2_PATTERN,), False, True),
     "llama4": ((INKLING2_PATTERN,), False, False),
+    "tekken-num3": ((TEKKEN_NUM3_PATTERN,), False, True),
 }
 # The token types (llama_token_type) of a byte-level BPE vocabulary.
 NORMAL_TOKEN = 1
@@ -215,9 +233,14 @@ USER_DEFINED_TOKEN = 4
 UNUSED_TOKEN = 5
 
 
-def derived_files(target, vision=None):
+def derived_files(target, vision=None, *, parts=()):
     """DERIVED_FILES' contents, from a target GGUF and its vision projector."""
     metadata = Metadata(target)
+    if metadata.values.get("general.architecture") == "nemochonk":
+        for part in parts:
+            if NANO_EXPERT in metadata.tensors:
+                break
+            metadata.include_nano_part(Metadata(part, tensors=True, values=False))
     # A projector's tensors state sizes its metadata does not.
     config = model_config(
         metadata, None if vision is None else Metadata(vision, tensors=True)
@@ -225,14 +248,7 @@ def derived_files(target, vision=None):
     return {"config.json": models.json_bytes(config), **tokenizer_files(metadata)}
 
 
-# The tekken-num3 profile: Mistral's Tekken v15 regex (digit runs of 1-3
-# grouped from the right, matching tekken.json's pattern).
-TEKKEN_NUM3_PATTERN = (
-    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
-    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
-    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}"
-    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-)
+# Resident Nano uses mistral-common directly rather than the transformers tokenizer.
 TEKKEN_SPECIAL_TOKENS = 1000
 TEKKEN_REQUIRED_CONTROLS = {
     0: "<unk>",
@@ -442,7 +458,7 @@ def tekken_from_hf_tokenizer(tokenizer_json_bytes):
 def tokenizer_files(metadata):
     model_kind = metadata.require("tokenizer.ggml.model", str)
     pre = metadata.require("tokenizer.ggml.pre", str)
-    if model_kind == "gpt2" and pre == "tekken-num3":
+    if model_kind == "gpt2" and pre == "tekken-num3" and resident_nano(metadata):
         return tekken_files(metadata)
     from tokenizers import (
         AddedToken,
@@ -466,7 +482,7 @@ def tokenizer_files(metadata):
     ):
         raise ModelError(
             "unsupported GGUF tokenizer profile; expected gpt2/"
-            + " or gpt2/".join((*TOKENIZER_PROFILES, "tekken-num3"))
+            + " or gpt2/".join(TOKENIZER_PROFILES)
         )
     patterns, nfc, ignore_merges = profile
     tokens = metadata.require("tokenizer.ggml.tokens", list)
@@ -612,26 +628,30 @@ def model_config(metadata, vision=None):
     """The configuration of the target metadata describes, in the keys and the shape of
     its family's own config.json."""
     arch = text_architecture(metadata)
-    architecture = ARCHITECTURES[arch]
+    architecture = RESIDENT_NANO if resident_nano(metadata) else ARCHITECTURES[arch]
     fields = {
         "hidden_size": "embedding_length",
         "max_position_embeddings": "context_length",
         "num_attention_heads": "attention.head_count",
         "head_dim": "attention.key_length",
+        "num_key_value_heads": "attention.head_count_kv",
     }
-    if not architecture.per_layer_kv:
-        fields["num_key_value_heads"] = "attention.head_count_kv"
     if architecture.moe:
         # A pruned release keeps fewer than its family.
         fields["num_experts"] = "expert_count"
-    text = {name: layer_size(metadata, arch, key) for name, key in fields.items()}
+    stated = (
+        architecture.text_config(metadata, arch) if architecture.text_config else {}
+    )
+    text = {
+        name: stated[name] if name in stated else layer_size(metadata, arch, key)
+        for name, key in fields.items()
+    }
     text.update(
         num_hidden_layers=loaded_layers(metadata, arch),
         model_type=architecture.model_type,
         vocab_size=len(metadata.require("tokenizer.ggml.tokens", list)),
     )
-    if architecture.text_config is not None:
-        text.update(architecture.text_config(metadata, arch))
+    text.update(stated)
     if architecture.flat:
         return text
     config = {
@@ -639,8 +659,11 @@ def model_config(metadata, vision=None):
         "text_config": text,
     }
     if vision is not None:
-        config["vision_config"] = vision_config(vision)
-        config.update(projector_config(vision))
+        if architecture is RESIDENT_NANO:
+            config["vision_config"] = resident_pixtral_config(vision)
+        else:
+            config["vision_config"] = vision_config(vision)
+            config.update(projector_config(vision))
     return config
 
 
@@ -678,15 +701,16 @@ def layer_pattern(metadata, arch, name):
 
 
 def layer_size(metadata, arch, name, layers=None):
-    """The positive size at the header's `name`, stated once or per loaded layer: the
-    one value that `layers`, by default all, share."""
+    """The positive size at the header's `name`, stated once or per layer: the one value
+    that `layers`, by default all the loaded ones, share."""
     key = f"{arch}.{name}"
     values = metadata.values.get(key)
     if type(values) is not list:
         return metadata.positive(key)
     count = loaded_layers(metadata, arch)
     shared = set()
-    if len(values) == count:
+    # An array may state the MTP layers' too.
+    if len(values) in (count, metadata.values[arch + ".block_count"]):
         chosen = range(count) if layers is None else layers
         shared = {values[layer] for layer in chosen}
     if len(shared) != 1 or type(size := shared.pop()) is not int or size <= 0:
@@ -897,13 +921,76 @@ def muse_glimmer_text_config(metadata, arch):
     }
 
 
+def nemochonk_text_config(metadata, arch):
+    """What Mistral 5 Nano's text_config states beyond the sizes every architecture's
+    does. A layer is a mixer and its FFN, if it has one."""
+
+    def key(name):
+        return f"{arch}.{name}"
+
+    def layers_with(name):
+        """The loaded layers where the header's array `name` is not 0."""
+        values = metadata.require(key(name), list)
+        # An array may state the MTP layers' too (layer_size).
+        if len(values) not in (layers, metadata.values[key("block_count")]):
+            raise ModelError("invalid GGUF metadata: " + key(name))
+        return [layer for layer, size in enumerate(values[:layers]) if size]
+
+    gating = metadata.require(key("expert_gating_func"), int)
+    if gating not in EXPERT_GATING_FUNCTIONS:
+        raise ModelError(f"unsupported GGUF expert gating function: {gating}")
+    layers = loaded_layers(metadata, arch)
+    attention, dense, mixture = (
+        "attention.head_count_kv",
+        "feed_forward_length",
+        "expert_feed_forward_length",
+    )
+    marks = {"*": attention, "-": dense, "E": mixture}
+    marked = {mark: layers_with(name) for mark, name in marks.items()}
+    if set(marked["-"]) & set(marked["E"]):
+        raise ModelError("invalid GGUF metadata: " + key(dense))
+    pattern = "".join(
+        ("*" if layer in marked["*"] else "M")
+        + "".join(mark for mark in "-E" if layer in marked[mark])
+        for layer in range(layers)
+    )
+    heads = metadata.positive(key("ssm.group_count"))
+    return {
+        "num_key_value_heads": layer_size(metadata, arch, attention, marked["*"]),
+        "v_head_dim": metadata.positive(key("attention.value_length")),
+        "intermediate_size": layer_size(metadata, arch, dense, marked["-"]),
+        "rms_norm_eps": real(metadata, key("attention.layer_norm_rms_epsilon")),
+        "hybrid_layer_pattern": pattern,
+        "num_residual_streams": metadata.positive(key("hyper_connection.count")),
+        "linear_num_key_heads": heads,
+        "linear_key_head_dim": metadata.positive(key("ssm.state_size")),
+        "linear_value_head_dim": metadata.positive(key("ssm.inner_size")) // heads,
+        "linear_conv_kernel_dim": metadata.positive(key("ssm.conv_kernel")),
+        "n_routed_experts": metadata.positive(key("expert_count")),
+        "num_experts_per_tok": metadata.positive(key("expert_used_count")),
+        "moe_intermediate_size": layer_size(metadata, arch, mixture, marked["E"]),
+        "moe_latent_size": metadata.positive(key("moe_latent_size")),
+        "n_shared_experts": metadata.positive(key("expert_shared_count")),
+        "routed_scaling_factor": real(metadata, key("expert_weights_scale")),
+        "router_bias_space": metadata.require(key("router_bias_space"), str),
+        "scoring_func": EXPERT_GATING_FUNCTIONS[gating],
+        "norm_topk_prob": metadata.require(key("expert_weights_norm"), bool),
+        "index_topk": metadata.positive(key("attention.indexer.top_k")),
+        "index_n_heads": metadata.positive(key("attention.indexer.head_count")),
+        "index_head_dim": metadata.positive(key("attention.indexer.key_length")),
+        "indexer_norm_eps": real(metadata, key("attention.layer_norm_epsilon")),
+        "eos_token_id": metadata.require("tokenizer.ggml.eos_token_id", int),
+    }
+
+
 # The projector types of the towers Splash loads (ModelFamily.projector_type). An
 # earlier muse-glimmer does not load: its header cannot tell 1.0's tower from 1.5's, and
 # its patch embedding, two frames' summed, holds values BF16 does not.
 QWEN_PROJECTOR = "qwen3vl_merger"
 INKLING_PROJECTOR = "inkling2v"
-PIXTRAL_PROJECTOR = "pixtral"
 MUSE_GLIMMER_PROJECTOR = "muse-glimmer-1.5"
+# With a patch merger, as every release since Mistral Small 3.1 has.
+PIXTRAL_PROJECTOR = "pixtral"
 
 
 def projector_type(vision):
@@ -953,18 +1040,18 @@ def _per_layer_nonnegative(metadata, arch, name):
     count = loaded_layers(metadata, arch)
     if (
         type(values) is not list
-        or len(values) != count
+        or len(values) not in (count, metadata.values[arch + ".block_count"])
         or any(type(v) is not int or v < 0 for v in values)
     ):
         raise ModelError("missing or invalid GGUF metadata: " + key)
-    active = [i for i, v in enumerate(values) if v > 0]
+    active = [i for i in range(count) if values[i] > 0]
     sizes = {values[i] for i in active}
     if not active or len(sizes) != 1:
         raise ModelError("invalid GGUF metadata: " + key)
     return active, sizes.pop()
 
 
-def nemochonk_text_config(metadata, arch):
+def resident_nano_text_config(metadata, arch):
     """NemoChonk Nano's hybrid GDP + Sparse Attention + Latent MoE geometry
     from its GGUF header."""
 
@@ -1011,9 +1098,9 @@ def nemochonk_text_config(metadata, arch):
     }
 
 
-def pixtral_vision_config(vision):
-    """Pixtral's vision_config from a clip/pixtral mmproj GGUF header."""
-    if vision.require("clip.use_silu", bool) is not True:
+def resident_pixtral_config(vision):
+    """The resident loader reads the merge and projection inside vision_config."""
+    if projector_type(vision) != PIXTRAL_PROJECTOR or not vision.require("clip.use_silu", bool):
         raise ModelError("unsupported Pixtral GGUF activation")
     patch = vision.positive("clip.vision.patch_size")
     image_size = vision.positive("clip.vision.image_size")
@@ -1066,6 +1153,8 @@ def muse_glimmer_vision_config(vision):
     if vision.values.get("clip.use_gelu", True) is not True:
         raise ModelError("unsupported GGUF vision architecture")
     layers = result["num_hidden_layers"]
+    if layers > len(vision.tensors):
+        raise ModelError("invalid GGUF metadata: clip.vision.block_count")
     result.update(
         model_type="muse_glimmer_vision",
         hidden_act="gelu",
@@ -1087,10 +1176,40 @@ def muse_glimmer_vision_config(vision):
     return result
 
 
+def pixtral_vision_config(vision):
+    """A Pixtral tower's vision_config as Mistral 5's config.json states it."""
+    fields = {
+        "num_hidden_layers": "block_count",
+        "hidden_size": "embedding_length",
+        "num_attention_heads": "attention.head_count",
+        "intermediate_size": "feed_forward_length",
+        "patch_size": "patch_size",
+        "image_size": "image_size",
+    }
+    if vision.require("clip.use_silu", bool) is not True:
+        raise ModelError("unsupported GGUF vision architecture")
+    return {
+        name: vision.positive("clip.vision." + key) for name, key in fields.items()
+    } | {
+        "model_type": "pixtral",
+        "hidden_act": "silu",
+        "rope_theta": 10000.0,
+        "rms_norm_eps": real(vision, "clip.vision.attention.layer_norm_epsilon"),
+    }
+
+
 def projector_config(vision):
-    """The keys Muse Glimmer 1.5's config.json states of its adapter beside its
-    vision_config; none for another projector's."""
-    if projector_type(vision) != MUSE_GLIMMER_PROJECTOR:
+    """The keys a config.json states of its projector beside its vision_config: Mistral
+    5's and Muse Glimmer 1.5's; none for another's."""
+    kind = projector_type(vision)
+    if kind == PIXTRAL_PROJECTOR:
+        return {
+            "spatial_merge_size": vision.positive("clip.vision.spatial_merge_size"),
+            "projector_gelu_tanh_approximate": True,
+            "add_pre_mm_projector_layer_norm": "mm.input_norm.weight" in vision.tensors,
+            "adapter_bias": "mm.1.bias" in vision.tensors,
+        }
+    if kind != MUSE_GLIMMER_PROJECTOR:
         return {}
     adapter = vision.extents.get("mm.0.weight")
     if adapter is None or len(adapter) != 2:
@@ -1106,10 +1225,10 @@ def vision_config(vision):
     kind = projector_type(vision)
     if kind == INKLING_PROJECTOR:
         return inkling_vision_config(vision)
-    if kind == PIXTRAL_PROJECTOR:
-        return pixtral_vision_config(vision)
     if kind == MUSE_GLIMMER_PROJECTOR:
         return muse_glimmer_vision_config(vision)
+    if kind == PIXTRAL_PROJECTOR:
+        return pixtral_vision_config(vision)
     if kind != QWEN_PROJECTOR or vision.require("clip.use_gelu", bool) is not True:
         raise ModelError("unsupported GGUF vision architecture")
     fields = {
@@ -1143,11 +1262,21 @@ def vision_config(vision):
 def processor_config(vision):
     """How the projector's tower takes images."""
     config = vision_config(vision)
+    normalization = {
+        "image_mean": vision.require("clip.vision.image_mean", list),
+        "image_std": vision.require("clip.vision.image_std", list),
+    }
+    if config.get("model_type") == "pixtral":
+        # As transformers' PixtralImageProcessor states it.
+        side = config["patch_size"]
+        return {
+            "patch_size": {"height": side, "width": side},
+            "size": {"longest_edge": config["image_size"]},
+            **normalization,
+        }
     if config.get("model_type") == "inkling2_vision":
         patch, temporal = config["native_patch_size"], {}
         merge = config["adapter_merge_size"]
-    elif config.get("model_type") == "pixtral":
-        patch, merge, temporal = config["patch_size"], config["spatial_merge_size"], {}
     elif config.get("model_type") == "muse_glimmer_vision":
         patch, merge = config["patch_size"], config["merge_size"]
         temporal = {"temporal_patch_size": config["patch_temporal"]}
@@ -1158,8 +1287,7 @@ def processor_config(vision):
         "patch_size": patch,
         **temporal,
         "merge_size": merge,
-        "image_mean": vision.require("clip.vision.image_mean", list),
-        "image_std": vision.require("clip.vision.image_std", list),
+        **normalization,
     }
 
 
@@ -1208,9 +1336,25 @@ class Architecture:
     text_config: Callable | None = None
     # Whether config.json holds those keys at its top, not under text_config.
     flat: bool = False
-    # Whether attention.head_count_kv is a per-layer array with zeros on
-    # non-attention layers, decoded by text_config instead of layer_size.
-    per_layer_kv: bool = False
+
+
+NANO_EXPERT = "blk.3.ffn_up_exps.weight"
+RESIDENT_NANO = Architecture(
+    "nemochonk", moe=True, text_config=resident_nano_text_config
+)
+
+
+def resident_nano(metadata):
+    """Resident Nano reads MXFP4 experts and older Tekken releases without merges.
+    Other Nano quantizations use Mistral 5's loader and transformers tokenizer."""
+    if metadata.values.get("general.architecture") != "nemochonk":
+        return False
+    if NANO_EXPERT in metadata.tensors:
+        return TENSOR_TYPES.get(metadata.tensors[NANO_EXPERT]) == "MXFP4"
+    return (
+        metadata.values.get("tokenizer.ggml.pre") == "tekken-num3"
+        and "tokenizer.ggml.merges" not in metadata.values
+    )
 
 
 # The GGUF text architectures Splash serves, by general.architecture.
@@ -1231,13 +1375,10 @@ ARCHITECTURES = {
     "inkling2": Architecture(
         "inkling2_loop_text", moe=True, text_config=inkling2_text_config
     ),
-    "nemochonk": Architecture(
-        "nemochonk",
-        moe=True,
-        text_config=nemochonk_text_config,
-        per_layer_kv=True,
-    ),
     "muse-glimmer": Architecture(
         "muse_glimmer_text", moe=False, text_config=muse_glimmer_text_config
+    ),
+    "nemochonk": Architecture(
+        "mistral_large5", moe=True, text_config=nemochonk_text_config
     ),
 }

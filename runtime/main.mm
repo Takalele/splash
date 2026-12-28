@@ -3,8 +3,9 @@
 #include "StderrLine.hpp"
 #include "Supervision.hpp"
 #include "VideoFrames.hpp"
-#include "engine/FdTransport.hpp"
 #include "engine/Bootstrap.hpp"
+#include "engine/DiskTier.hpp"
+#include "engine/FdTransport.hpp"
 #include "engine/Json.hpp"
 #include "engine/MemoryPlan.hpp"
 #include "engine/NativeArguments.hpp"
@@ -130,11 +131,11 @@ void printUsage(std::string_view executable) {
       " MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto [MAX_CACHE_DISK_BYTES]"
       " [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--state-format fp32|bf16] [--cached-states int8|exact] [--decode-share SHARE]"
       " [--decode-gap MS] [--gpu-share PERCENT]"
-      " [--max-image-patches PATCHES] [--max-video-bytes BYTES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
+      " [--max-image-patches PATCHES] [--max-video-bytes BYTES] [--persistent-cache KEY_FILE] [--cache-dir DIRECTORY]"
       " [--cache-model-slots COUNT]"
       " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off] [--ane-calibration again]"
-      " [--ane-weights int8|int4]"
+      " [--ane-weights int8|int4] [--moe-topk COUNT]"
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--sparse-kv-memory BYTES|auto]"
@@ -192,9 +193,10 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.metallibPath =
       executablePath().parent_path() / "splash.metallib";
   config.resources.buildId = SPLASH_BUILD_ID;
-  if (const std::filesystem::path caches = splashCaches();
-      config.resources.cacheRoot.empty() && !caches.empty())
-    config.resources.cacheRoot = caches / "prefix-cache";
+  if (const std::filesystem::path caches = splashCaches(); !caches.empty())
+    config.resources.defaultCacheRoot = caches / "prefix-cache";
+  if (config.resources.cacheRoot.empty())
+    config.resources.cacheRoot = config.resources.defaultCacheRoot;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.scheduling = arguments.scheduling;
   config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;
@@ -361,6 +363,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
   KvPool pool(*target, target->pageCount());
   Cache cache(pool, nullptr, {});
+  cache.setPlainDeleted(removeStaleCaches(resources));
   core.prefillCheckpointTokens = 0;
   core.vocabularySize = ResidentModel::vocabulary;
   core.weights = WeightResidencyConfig{&target->weightMemory(), admit, resources.idleReleaseSeconds * 1000};
@@ -571,7 +574,7 @@ int printFamilies(int argc) {
       w.object(json::Key(facts.family), [&] {
         w.field("experts", facts.experts)
             .field("recurrent_state", facts.recurrentState)
-            .field("ple_table", facts.pleTable)
+            .field("streamed_table", facts.streamedTable)
             .field("sparse_kv", facts.sparseKv)
             .field("dense_ffn", facts.denseFfn)
             .field("ane_split", facts.aneSplit)

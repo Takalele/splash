@@ -12,7 +12,7 @@ from pathlib import Path
 
 from tokenizers import Tokenizer
 
-from install.gguf import FLINT_PATTERNS, INKLING2_PATTERN, QWEN35_PATTERN
+from install.gguf import TOKENIZER_PROFILES
 
 from .lru import LRUCache
 from .replies import GeneratedTurns
@@ -180,7 +180,7 @@ def _segmentable(backend, added):
     if any(p.get("behavior") != "Isolated" or p.get("invert") for p in parts[:-1]):
         return False
     patterns = tuple(p["pattern"].get("Regex") for p in parts[:-1])
-    if patterns not in ((QWEN35_PATTERN,), (INKLING2_PATTERN,), FLINT_PATTERNS):
+    if all(patterns != known for known, *_ in TOKENIZER_PROFILES.values()):
         return False
     if backend.post_processor is None:
         return True
@@ -252,7 +252,7 @@ class PromptTokenizer:
         lanes,
         *,
         quote_literals=(),
-        turn=("", (), {}, "", ""),
+        chat_format=None,
     ):
         self.tokenizer = tokenizer
         self.marker = marker
@@ -293,7 +293,7 @@ class PromptTokenizer:
         )
         self.hits = self.misses = self.reused_tokens = 0
         self.lock = threading.Lock()
-        self.turns = GeneratedTurns(tokenizer, self.added, QUOTE, *turn)
+        self.turns = GeneratedTurns(tokenizer, self.added, QUOTE, chat_format)
 
     @staticmethod
     def _marked(begun):

@@ -404,7 +404,7 @@ struct DeltaFusedStage {
   float norm_partial[8];
 };
 
-kernel void delta_product_gate(device const float4 *query [[buffer(0)]],
+kernel void delta_product_snapshot_gate(device const float4 *query [[buffer(0)]],
                                device const float4 *key [[buffer(1)]],
                                device const float *value [[buffer(2)]],
                                device const bfloat *strength [[buffer(3)]],

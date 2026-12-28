@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Serve in the foreground, or connect an installed agent to the local server."""
+"""Serve in the foreground, list or remove installed models, or connect an installed
+agent to the local server."""
 
 import argparse
 import contextlib
@@ -190,6 +191,17 @@ def _ensure_runtime():
         raise LauncherError(str(error), serve_record.DEVICE) from None
 
 
+def _hub_environment(models_root):
+    """A custom root's Hub cache serves both downloads and cached local drafts."""
+    if (
+        models_root.expanduser().resolve() != paths.MODELS.expanduser().resolve()
+        and not os.environ.get("HF_HUB_CACHE")
+        and not os.environ.get("HF_HOME")
+    ):
+        return {"HF_HUB_CACHE": str(models_root / ".hub-cache")}
+    return {}
+
+
 def _ensure_installed(selection):
     _ensure_runtime()
     command = [
@@ -224,18 +236,8 @@ def _ensure_installed(selection):
         else:
             diagnostics.print_line(line.removesuffix("\n"))
 
-    # When preparing into a custom models root (different from the default
-    # paths.MODELS), keep the downloaded Hub blobs inside that root too unless
-    # the user explicitly chose HF_HUB_CACHE or HF_HOME.
-    extra = {}
-    if (
-        selection.models_root.expanduser().resolve() != paths.MODELS.expanduser().resolve()
-        and not os.environ.get("HF_HUB_CACHE")
-        and not os.environ.get("HF_HOME")
-    ):
-        extra["env"] = dict(
-            os.environ, HF_HUB_CACHE=str(selection.models_root / ".hub-cache")
-        )
+    cache = _hub_environment(selection.models_root)
+    extra = {"env": dict(os.environ, **cache)} if cache else {}
     if _run_held(command, cwd=ROOT, relay=relay, **extra):
         if failure is None:
             raise LauncherError(
@@ -282,7 +284,7 @@ def _prepare_local_model(args, locks, *, installed=None, models_root=None):
             cwd=ROOT,
             stdout=result,
             pass_fds=pass_fds,
-            env=dict(os.environ, PYTHONPATH=str(ROOT)),
+            env=dict(os.environ, PYTHONPATH=str(ROOT), **_hub_environment(root)),
         )
         result.seek(0)
         output = result.read().strip()
@@ -428,28 +430,6 @@ def _installed_base(model, *, models_root=None, **options):
     return found
 
 
-def _models_root_for(args):
-    """The models root for the initial --model: per-model models-dir from
-    --switch-config / --model-option first, else --models-dir, else paths.MODELS."""
-    if getattr(args, "switch_models", False):
-        from . import router
-
-        overrides = router.ModelOverrides.load(
-            args.model,
-            getattr(args, "served_model_name", ()),
-            config_path=getattr(args, "switch_config", None),
-            cli_options=getattr(args, "model_option", ()),
-            extra_models_dirs=(
-                (args.models_dir,) if getattr(args, "models_dir", None) is not None else ()
-            ),
-        )
-        if (configured := overrides.models_dir_for(args.model)) is not None:
-            return configured
-    if getattr(args, "models_dir", None) is not None:
-        return Path(args.models_dir).expanduser()
-    return paths.MODELS
-
-
 def _prepare_start(args, locks):
     # The HTTP server also binds before loading weights, closing the race.
     try:
@@ -463,22 +443,9 @@ def _prepare_start(args, locks):
         raise LauncherError(
             f"cannot bind {address}: {error}", serve_record.PORT
         ) from None
-    models_root = _models_root_for(args)
-    local_dir = args.model_dir
-    if local_dir is None and getattr(args, "switch_models", False):
-        from . import router
-
-        overrides = router.ModelOverrides.load(
-            args.model,
-            getattr(args, "served_model_name", ()),
-            config_path=getattr(args, "switch_config", None),
-            cli_options=getattr(args, "model_option", ()),
-        )
-        local_dir = overrides.local_dir_for(args.model)
-    if local_dir is not None:
+    models_root = args.initial_models_dir or args.models_dir or paths.MODELS
+    if args.model_dir is not None:
         _ensure_runtime()
-        if local_dir != args.model_dir:
-            args = argparse.Namespace(**{**vars(args), "model_dir": local_dir})
         return _prepare_local_model(args, locks, models_root=models_root)
     selection = model_artifacts.Selection.of(
         models_root,
@@ -790,7 +757,7 @@ def parse_args(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     client_args = []
     is_client = bool(argv and argv[0] in clients.INSTALL_URLS)
-    if not is_client and "--" in argv:
+    if argv[:1] == ["serve"] and "--" in argv:
         boundary = argv.index("--")
         argv, client_args = argv[:boundary], argv[boundary + 1 :]
     parser = _Parser(
@@ -810,6 +777,11 @@ def parse_args(argv=None):
     )
     parser.add_argument("--version", action="version", version=_version())
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser(
+        "remove", help="delete an installed model's files that no other model uses"
+    ).add_argument(
+        "model", type=serve_options.parse_model_id, metavar="OWNER/REPO[:VARIANT]"
+    )
     server = commands.add_parser(
         "serve",
         help="run the local server; Ctrl+C stops it",
@@ -928,7 +900,7 @@ def parse_args(argv=None):
     serve_options.add_serve_arguments(server, groups)
     listing = commands.add_parser(
         "list",
-        help="list installed models",
+        help="list the installed models, their sizes and commits",
         description="List Splash-installed models in the default models directory "
         "and any extra directories given via --models-dir or --switch-config.",
         allow_abbrev=False,
@@ -971,14 +943,54 @@ def parse_args(argv=None):
             client_args = client_args[1:]
     else:
         args = parser.parse_args(argv)
-    if hasattr(args, "port"):
-        args.explicit_port = args.port is not None
-        if not args.explicit_port:
-            try:
-                args.port = _environment_port()
-            except argparse.ArgumentTypeError as error:
-                parser.error(f"SPLASH_PORT: {error}")
+    if args.command in ("list", "remove"):
+        return args
+    args.explicit_port = args.port is not None
+    if not args.explicit_port:
+        try:
+            args.port = _environment_port()
+        except argparse.ArgumentTypeError as error:
+            parser.error(f"SPLASH_PORT: {error}")
     if args.command == "serve":
+        if args.models_dir is not None:
+            expanded = args.models_dir.expanduser()
+            if not expanded.is_absolute():
+                parser.error(
+                    f"--models-dir must be an absolute path, not {str(args.models_dir)!r}"
+                )
+            args.models_dir = expanded
+        if (args.switch_config is not None or args.model_option) and not args.switch_models:
+            parser.error("--switch-config and --model-option require --switch-models")
+        if (args.switch_models or args.lazy_load) and unix_socket.path(args.host) is not None:
+            parser.error("--switch-models and --lazy-load listen on a TCP port, not a UNIX socket")
+        checked = args
+        args.initial_models_dir = None
+        if args.switch_models:
+            from . import router
+
+            try:
+                overrides = router.ModelOverrides.load(
+                    args.model,
+                    args.served_model_name,
+                    config_path=args.switch_config,
+                    cli_options=args.model_option,
+                    extra_models_dirs=(
+                        (args.models_dir,) if args.models_dir is not None else ()
+                    ),
+                )
+            except ValueError as error:
+                parser.error(str(error))
+            # A local path from the switch config has the same constraints as
+            # --model-dir. A per-model root must not replace the global one.
+            args.initial_models_dir = overrides.models_dir_for(args.model)
+            if args.model_dir is None:
+                args.model_dir = overrides.local_dir_for(args.model)
+            if (
+                args.announce_served_name
+                and not args.served_model_name
+                and overrides.aliases.by_model
+            ):
+                checked = argparse.Namespace(**(vars(args) | {"served_model_name": ["_"]}))
         if args.model_dir is not None:
             for flag, value in (
                 ("--revision", args.revision),
@@ -998,39 +1010,6 @@ def parse_args(argv=None):
             parser.error(model_artifacts.DRAFT_REVISION_OF_A_DIRECTORY)
         if args.mmproj is not None and args.language_only:
             parser.error("--mmproj cannot be used with --language-only")
-        if args.models_dir is not None:
-            expanded = args.models_dir.expanduser()
-            if not expanded.is_absolute():
-                parser.error(
-                    f"--models-dir must be an absolute path, not {str(args.models_dir)!r}"
-                )
-            args.models_dir = expanded
-        if (args.switch_config is not None or args.model_option) and not args.switch_models:
-            parser.error("--switch-config and --model-option require --switch-models")
-        if (args.switch_models or args.lazy_load) and unix_socket.path(args.host) is not None:
-            parser.error("--switch-models and --lazy-load listen on a TCP port, not a UNIX socket")
-        checked = args
-        if args.switch_models:
-            from . import router
-
-            try:
-                overrides = router.ModelOverrides.load(
-                    args.model,
-                    args.served_model_name,
-                    config_path=args.switch_config,
-                    cli_options=args.model_option,
-                    extra_models_dirs=(
-                        (args.models_dir,) if args.models_dir is not None else ()
-                    ),
-                )
-            except ValueError as error:
-                parser.error(str(error))
-            if (
-                args.announce_served_name
-                and not args.served_model_name
-                and overrides.aliases.by_model
-            ):
-                checked = argparse.Namespace(**vars(args), served_model_name=["_"])
         serve_options.check_serve_arguments(parser, checked)
     if client_args and args.command == "serve":
         parser.error("arguments after -- are only supported for coding clients")
@@ -1065,21 +1044,21 @@ def _serve_port(argv):
         return None
 
 
-def list_models(args):
-    """Print installed Splash models (splash list, #1087)."""
-    from . import router
+def _list_router_models(args):
+    """List the router's selectable models, including aliases and local paths."""
+    from . import assembly, router
 
-    extra_dirs = tuple(p.expanduser().resolve() for p in args.models_dir)
-    if args.switch_config is not None:
+    try:
         overrides = router.ModelOverrides.load(
             "",
-            (),
             config_path=args.switch_config,
-            extra_models_dirs=extra_dirs,
+            extra_models_dirs=tuple(p.expanduser().resolve() for p in args.models_dir),
         )
-    else:
-        overrides = router.ModelOverrides.load("", (), extra_models_dirs=extra_dirs)
+    except ValueError as error:
+        raise LauncherError(str(error)) from None
     roots = tuple(dict.fromkeys((paths.MODELS, *overrides.models_dirs)))
+    for root in roots:
+        assembly.relink(root)
     found = router.installed_models_in(
         roots,
         preferred_roots=overrides.per_model_models_dir,
@@ -1112,6 +1091,68 @@ def list_models(args):
     return 0
 
 
+def _files(links):
+    """The bytes, by its real path, of each file here the installations at links use, but
+    for a LoRA adapter or draft of the user's own."""
+    from . import assembly
+
+    records = filter(None, map(assembly.recorded, links))
+    return {
+        os.path.realpath(file["path"]): file["bytes"]
+        for record in records
+        for file in assembly.source_files(record)
+        if os.path.exists(file["path"])
+    }
+
+
+def list_models(args):
+    if args.json or args.models_dir or args.switch_config is not None:
+        return _list_router_models(args)
+    from . import assembly, upstream
+
+    assembly.relink(paths.MODELS)
+    installed, whole = {}, set()
+    for link in model_artifacts.selection_links(paths.MODELS):
+        record = assembly.recorded(link)
+        # Files of the user's own have no commit.
+        if record and (commit := record["sources"]["target"]["revision"]):
+            installed.setdefault(record["model"], {})[link] = commit[:12]
+            if not assembly.lacks_files(record):
+                whole.add(record["model"])
+    if not installed:
+        print("No installed models.")
+    width = max(map(len, installed), default=0)
+    for model, links in sorted(installed.items()):
+        size = upstream.gigabytes(sum(_files(links).values()))
+        commits = ", ".join(sorted(set(links.values())))
+        gone = "" if model in whole else "  files missing"
+        print(f"{model:{width}}  {size}  {commits}{gone}")
+    return 0
+
+
+def remove_model(args):
+    from . import assembly, upstream
+
+    model_artifacts.take_stop_signals()
+    assembly.relink(paths.MODELS)
+    selection = model_artifacts.Selection.of(paths.MODELS, args.model)
+    links = upstream.removable(selection)
+    installed = model_artifacts.selection_links(selection.models_root)
+    others = _files(set(installed) - set(links))
+    size = sum(size for path, size in _files(links).items() if path not in others)
+    question = (
+        f"Delete {args.model}? This removes the model's files (about "
+        f"{upstream.gigabytes(size)}) from the Hugging Face cache used by other apps "
+        "too. [y/N] "
+    )
+    print(question, end="", flush=True)
+    if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+        return 1
+    freed = upstream.remove(selection)
+    print(f"Deleted {args.model}; {upstream.gigabytes(freed)} freed.")
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -1123,17 +1164,19 @@ def main(argv=None):
             )
         raise
     try:
-        if args.command == "serve":
-            return serve(args)
-        if args.command == "list":
-            return list_models(args)
-        return coding_client(args)
+        run = {"serve": serve, "list": list_models, "remove": remove_model}
+        return run.get(args.command, coding_client)(args)
     except LauncherError as error:
         if not error.said:
             subject = f"{error.subject}: " if error.subject else ""
             diagnostics.print_line(f"error: {subject}{error}", error=True)
         return 1
-    except (clients.ClientError, OSError, serve_record.NotRecorded) as error:
+    except (
+        clients.ClientError,
+        model_artifacts.ModelError,
+        OSError,
+        serve_record.NotRecorded,
+    ) as error:
         diagnostics.print_line(f"error: {error}", error=True)
         return 1
     except model_artifacts.Stopped as stop:

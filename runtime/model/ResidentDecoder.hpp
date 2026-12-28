@@ -1,7 +1,7 @@
 #pragma once
 
 #include "model/Model.hpp"
-#include "model/NemoChonk.hpp"
+#include "model/ResidentNemoChonk.hpp"
 #include "model/WeightMemory.hpp"
 
 #include <unordered_map>

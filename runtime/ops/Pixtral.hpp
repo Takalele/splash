@@ -23,7 +23,7 @@ public:
   uint32_t maximumPatches() const noexcept override { return patches_; }
   uint64_t arenaBytes() const noexcept override { return bytes_; }
   void encode(metal::CommandGraph &graph, ImageGrid grid, const metal::MetalBuffer &pixels,
-              const metal::MetalBuffer &embeddings) const override;
+              const metal::MetalBuffer &embeddings, EncoderBlocks blocks) const override;
   static void inject(metal::CommandGraph &graph, const metal::MetalBuffer &rows, const metal::MetalBuffer &streams,
                      uint32_t start, uint32_t count);
 

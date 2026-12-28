@@ -1,187 +1,253 @@
 #pragma once
 
-#include "metal/MetalBackend.hpp"
-#include "metal/abi/LatentExperts.h"
-#include "model/ElasticPool.hpp"
-#include "model/ExpertStoreStats.hpp"
-#include "model/GgufImage.hpp"
-#include "model/WeightSource.hpp"
-#include "ops/AneFfn.hpp"
-#include "ops/PagedKv.hpp"
+// NemoChonk (Mistral 5 Nano): layout, weights and target factory. A layer is a block: a mixer, a gated delta
+// product or attention over selected tokens, then a mixture, a dense FFN or nothing. The residual is three streams.
+
+#include "QwenHybridLayout.hpp"
+#include "QwenTarget.hpp"
+#include "QwenTargetFiles.hpp"
+#include "ops/DeltaProduct.hpp"
+#include "ops/Linear.hpp"
+#include "ops/MoE.hpp"
+#include "ops/Normalization.hpp"
+#include "ops/TokenAttention.hpp"
+#include "ops/TokenIndexer.hpp"
 
 #include <array>
 #include <cstdint>
-#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
-
-namespace splash {
-struct ModelRequest;
-}
+#include <string_view>
+#include <variant>
+#include <vector>
 
 namespace splash::model {
 
-class WeightMemory;
+struct GgufTargetPlan;
+struct SafetensorsTargetPlan;
+struct SparseRowStoreOptions;
 
-struct NemoDraftOptions final {
-  uint32_t allowMask = 0;
-  float invTemperature = 0.0f;
-  uint64_t seed = 0;
-  float filterCutoffOffset = 0.0f;
-  bool gpuFilterLogits = false;
+// What a file states. The masks have a bit a block; one in neither FFN mask has no FFN.
+struct NemoChonkSizes final {
+  std::string_view family;
+  uint32_t blocks = 0;
+  uint64_t attention = 0;
+  uint64_t mixture = 0;
+  uint64_t dense = 0;
+  uint32_t contextTokens = 0;
+  uint32_t hiddenSize = 0;
+  uint32_t vocabularySize = 0;
+  uint32_t intermediateSize = 0;
+  uint32_t deltaHeads = 0;
+  uint32_t queryHeads = 0;
+  uint32_t indexerHeads = 0;
+  uint32_t selectedTokens = 0;
+  uint32_t experts = 0;
+  uint32_t expertsPerToken = 0;
+  uint32_t latentSize = 0;
+  uint32_t expertIntermediateSize = 0;
+  float routedScale = 0.0F;
+  // Whether the sizes agree with each other and with what the kernels take.
+  [[nodiscard]] constexpr bool valid() const noexcept;
+  bool operator==(const NemoChonkSizes &) const = default;
 };
+inline constexpr NemoChonkSizes kNemoChonkNano{.family = "NemoChonk-Nano-95B-A7B",
+                                               .blocks = 40,
+                                               .attention = 0x11'0842'1088,
+                                               .mixture = 0x37'7BDE'F7B8,
+                                               .dense = 0xC0'0000'0003,
+                                               .contextTokens = 1'048'576,
+                                               .hiddenSize = 3072,
+                                               .vocabularySize = 262'144,
+                                               .intermediateSize = 12'288,
+                                               .deltaHeads = 24,
+                                               .queryHeads = 16,
+                                               .indexerHeads = 4,
+                                               .selectedTokens = 2048,
+                                               .experts = 512,
+                                               .expertsPerToken = 10,
+                                               .latentSize = 768,
+                                               .expertIntermediateSize = 4096,
+                                               .routedScale = 3.16F};
 
-struct NemoFilteredLogits final {
-  float maxVal = 0.0f;
-  bool nonfinite = false;
-  bool overflow = false;
-  double sumExp = 0.0;
-  std::span<const TextCandidate> candidates;
-};
+struct NemoChonkLayout final : QwenHybridLayout {
+  static constexpr std::string_view modelType = "mistral_large5";
+  static constexpr std::string_view ggufArchitecture = "nemochonk";
+  static constexpr ops::VisionTower visionTower = ops::VisionTower::Pixtral;
+  // Its layers rotate nothing by position.
+  static constexpr bool sequentialImagePositions = true;
+  static constexpr uint32_t kStreams = 3;
 
-struct NemoProposalDist final {
-  uint32_t token = 0;
-  std::span<const uint32_t> candidates;
-  std::span<const float> probs;
-};
+  NemoChonkSizes sizes;
 
-struct OmlxWeightStats final {
-  uint64_t totalBytes = 0;
-  uint64_t expertWordsBytes = 0;
-  uint64_t slotStride = 0;
-  uint32_t expertLayers = 0;
-};
-
-struct NemoAneOptions final {
-  bool enabled = true;
-  ops::AneFfn::Precision weights = ops::AneFfn::Precision::Int8;
-};
-
-struct NemoAneStatus final {
-  bool active = false;
-  bool stopped = false;
-  std::string reason;
-  uint32_t minimumRows = 0;
-  uint64_t commands = 0;
-  uint64_t evaluations = 0;
-  double milliseconds = 0.0;
-};
-
-struct NemoExpertStreaming final {
-  // 0 disables streaming (all routed experts stay resident).
-  uint64_t memoryBytes = 0;
-  // Minimum floor retained under pressure (0 -> automatic 85% floorShare).
-  uint64_t floorBytes = 0;
-};
-
-struct NemoLaneSubmit final {
-  uint32_t lane = 0;
-  std::span<const uint32_t> tokens;
-  bool last = false;
-  std::span<const uint32_t> pages;
-  uint32_t proposals = 0;
-  NemoDraftOptions options = {};
-  uint32_t externalProposals = 0;
-};
-
-// Resident causal text model supporting up to NemoChonk::maximumLanes
-// concurrent lanes. Each lane owns its recurrent state and final logits.
-class NemoChonk final {
-public:
-  static constexpr std::string_view family = "NemoChonk-Nano-95B-A7B";
-  static constexpr uint32_t hiddenWidth = WIDE_WIDTH;
-  static constexpr uint32_t vocabulary = 262144;
-  static constexpr uint32_t maximumContext = 1048576;
-  static constexpr uint32_t maximumLanes = 8;
-  static constexpr uint32_t predictionDepth = 3;
-  static constexpr uint32_t firstTextToken = 1000;
-  static constexpr uint32_t maxExternalProposals = 7;
-  static constexpr std::array<uint32_t, 5> draftTapLayers = {5u, 21u, 39u, 57u, 72u};
-  static constexpr bool imageRowSeparators = true;
-  static constexpr uint32_t imagePatchPixels = 14;
-  static constexpr uint32_t expertLayers = 29;
-  static bool isResidentRoot(const std::filesystem::path &root);
-  static bool trunkIsQ8(const std::filesystem::path &directory);
-  static void inspect(const std::filesystem::path &directory, bool vision);
-  static void inspectOmlx(const std::filesystem::path &directory, bool vision);
-  static std::optional<OmlxWeightStats> omlxWeightStats(const std::filesystem::path &directory,
-                                                        bool externalDraft = false, bool vision = false);
-  static std::optional<uint64_t> omlxWeightBytes(const std::filesystem::path &directory, bool externalDraft = false,
-                                                 bool vision = false);
-  static void inspectGguf(const std::filesystem::path &targetHeaders, bool vision,
-                          std::optional<gguf::WeightModes> *weights = nullptr);
-  static void inspectVisionGguf(const std::filesystem::path &visionDirectory, SourceContents contents);
-  static void inspectDraft(const std::filesystem::path &configPath);
-  static uint64_t minimumExpertMemoryBytes() noexcept;
-  static uint64_t minimumExpertMemoryBytes(uint32_t layers, uint64_t slotStride) noexcept;
-  static uint64_t totalExpertMemoryBytes() noexcept;
-  static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                 bool externalDraft = false, bool vision = false,
-                                 kv::Format kvFormat = kv::Format::Int8);
-  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                uint64_t expertMemoryBytes = 0, bool externalDraft = false, bool vision = false,
-                                kv::Format kvFormat = kv::Format::Int8);
-  NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
-            uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
-            NemoExpertStreaming expertStreaming = {},
-            std::optional<std::filesystem::path> draftDirectory = std::nullopt,
-            kv::Format kvFormat = kv::Format::Int8, NemoAneOptions aneOptions = {});
-  ~NemoChonk();
-  WeightMemory &weightMemory() noexcept;
-  [[nodiscard]] NemoAneStatus aneStatus() const;
-  [[nodiscard]] kv::Format kvFormat() const noexcept;
-  [[nodiscard]] std::span<ElasticPool *const> pools() noexcept;
-  [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const;
-  [[nodiscard]] bool streamsExperts() const noexcept;
-  [[nodiscard]] bool hasPredictor() const noexcept;
-  [[nodiscard]] bool hasExternalDraft() const noexcept;
-  [[nodiscard]] uint32_t maxProposals() const noexcept;
-  [[nodiscard]] metal::AllocationResult growExpertChunk(const metal::AllocationAdmission &admit);
-  uint64_t visionArenaBytes() const noexcept;
-  [[nodiscard]] uint32_t lanes() const noexcept;
-  [[nodiscard]] uint32_t context() const noexcept;
-  [[nodiscard]] uint32_t poolPages() const noexcept;
-  void reset(bool predict = false, uint32_t lane = 0);
-  void prepareImages(const ModelRequest &request, uint32_t lane = 0);
-  void dropImages(uint32_t lane = 0);
-  using DraftOptions = NemoDraftOptions;
-  using LaneSubmit = NemoLaneSubmit;
-  enum class Phase { Prefill, Decode };
-  [[nodiscard]] metal::CommandTicket submitBatch(std::span<const LaneSubmit> batch, metal::CommandCompletion completion,
-                                                 Phase phase);
-  [[nodiscard]] uint32_t proposal(uint32_t index, uint32_t lane = 0) const;
-  [[nodiscard]] uint32_t dflashProposalCount(uint32_t lane = 0) const;
-  [[nodiscard]] NemoProposalDist proposalDist(uint32_t index, uint32_t lane = 0) const;
-  [[nodiscard]] uint32_t verifiedArgmax(uint32_t index, uint32_t lane = 0) const;
-  [[nodiscard]] std::span<const float> verifiedLogits(uint32_t index, uint32_t lane = 0) const;
-  [[nodiscard]] std::optional<NemoFilteredLogits> verifiedFiltered(uint32_t index, uint32_t lane = 0) const;
-  void commit(uint32_t acceptedProposals, uint32_t lane = 0, bool copyLogits = true);
-  void finishStep(uint32_t lane = 0, bool copyLogits = true);
-  [[nodiscard]] std::span<const float> logits(uint32_t lane = 0) const;
-  static uint64_t pageBytes(kv::Format kvFormat = kv::Format::Int8);
-  static uint64_t stateSnapshotBytes(bool externalDraft = false);
-  [[nodiscard]] uint64_t snapshotBytes() const noexcept;
-  void captureState(uint32_t lane, std::span<uint8_t> dst) const;
-  void restoreState(uint32_t lane, uint32_t boundary, std::span<const uint8_t> src, bool predict);
-  static constexpr uint32_t pageCount(uint32_t context) {
-    // The engine reserves a complete verify block at the last position,
-    // even for a target that uses only its first row.
-    return (context + SPLASH_SPECULATIVE_SCRATCH_TOKENS + kv::kPageTokens - 1) / kv::kPageTokens;
+  constexpr explicit NemoChonkLayout(const NemoChonkSizes &sizes = kNemoChonkNano)
+      : QwenHybridLayout{{.nativeContextTokens = sizes.contextTokens,
+                          .layers = sizes.blocks,
+                          .hiddenSize = sizes.hiddenSize,
+                          .vocabularySize = sizes.vocabularySize,
+                          .packedFullWidth = ops::TokenAttentionShape{sizes.queryHeads}.packedWidth(),
+                          .deltaProduct = {sizes.deltaHeads, packedDeltaWidth(sizes.deltaHeads)},
+                          .attentionWidth = sizes.queryHeads * TOKEN_ATTENTION_HEAD_DIMENSION,
+                          .attentionQueryHeads = sizes.queryHeads,
+                          .attentionKvHeads = 1,
+                          .attentionHeadDimension = TOKEN_ATTENTION_HEAD_DIMENSION,
+                          .attentionGate = false,
+                          .float32NormsOnly = true,
+                          // Never read: there are no attention q and k norms.
+                          .attentionNormMean = 1.0F,
+                          .attentionLayerMask = sizes.attention,
+                          .rmsEpsilon = SPLASH_RMS_EPSILON_E5,
+                          .maskToken = 999,
+                          .stopTokens = {2},
+                          .draftReads = DraftReads::MixerInputs,
+                          .ffnKind = QwenFfnKind::SparseMoe,
+                          .intermediateSize = sizes.intermediateSize,
+                          .experts = sizes.experts,
+                          .expertsPerToken = sizes.expertsPerToken,
+                          .expertIntermediateSize = sizes.expertIntermediateSize,
+                          .expertInputSize = sizes.latentSize,
+                          .expertActivation = ops::ExpertActivation::ClampedSquare,
+                          .moeRouter = ops::MoeRouter::SigmoidNormalized,
+                          .sharedExpertSlices = 0,
+                          .sharedExpertGate = false,
+                          .expertSelectionBias = true,
+                          .expertRoutedScale = sizes.routedScale,
+                          .mixtureLayerMask = sizes.mixture,
+                          .residualStreams = kStreams,
+                          .indexerHeads = sizes.indexerHeads,
+                          .indexerHeadDimension = TOKEN_INDEXER_DIMENSION,
+                          .indexerTopBlocks = sizes.selectedTokens,
+                          .indexerBlockTokens = 1,
+                          .streamsTokenTable = true},
+                         sizes.family},
+        sizes(sizes) {
+    unrotatedLayers = (uint64_t{1} << attentionLayerCount()) - 1;
+    loraAdapters = false;
   }
-  static constexpr uint32_t poolPageCount(uint32_t context, uint32_t lanes = 1) {
-    const uint64_t maxPages = pageCount(maximumContext);
-    const uint64_t scaled = uint64_t{lanes ? lanes : 1u} * pageCount(context);
-    return static_cast<uint32_t>(scaled < maxPages ? scaled : maxPages);
+
+  [[nodiscard]] constexpr bool mixes(uint32_t block) const noexcept { return sizes.mixture >> block & 1; }
+  [[nodiscard]] constexpr bool dense(uint32_t block) const noexcept { return sizes.dense >> block & 1; }
+  // Where the block's mixer stands among the sublayers, by which drafts name what they read; past the last block the
+  // readout.
+  [[nodiscard]] constexpr uint32_t sublayer(uint32_t block) const noexcept {
+    return block + bitsBelow(sizes.mixture | sizes.dense, block);
   }
-  void copyPage(uint32_t from, uint32_t to);
-  void clearPage(uint32_t page);
-  [[nodiscard]] std::span<const float> append(std::span<const uint32_t> tokens);
-  [[nodiscard]] uint32_t length(uint32_t lane = 0) const noexcept;
+  [[nodiscard]] constexpr uint32_t draftLayers() const noexcept { return sublayer(layers); }
+  [[nodiscard]] constexpr std::optional<uint32_t> draftLayer(uint32_t id) const noexcept {
+    for (uint32_t block = 0; block <= layers; ++block)
+      if (sublayer(block) == id) return block;
+    return std::nullopt;
+  }
+  [[nodiscard]] constexpr ops::TokenIndexerShape indexer() const noexcept {
+    return {hiddenSize, sizes.indexerHeads, sizes.selectedTokens};
+  }
+  [[nodiscard]] constexpr ops::TokenAttentionShape attention() const noexcept {
+    return {sizes.queryHeads, sizes.selectedTokens};
+  }
+  [[nodiscard]] constexpr GdnStateLayout gdnStateLayout() const noexcept {
+    return {.layers = gdnLayerCount(),
+            .convolutionHistory = kGdnConvolutionTaps - 1,
+            .convolutionChannels = deltaProduct.channels(),
+            .recurrentGroups = deltaProduct.heads,
+            .recurrentRows = DELTA_PRODUCT_VALUE,
+            .recurrentColumns = DELTA_PRODUCT_KEY,
+            .tapeLayerBytes = ops::DeltaProduct::tapeLayerBytes(deltaProduct)};
+  }
+  bool operator==(const NemoChonkLayout &) const = default;
 
 private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
+  [[nodiscard]] static constexpr uint32_t packedDeltaWidth(uint32_t heads) noexcept {
+    const uint32_t values = ops::DeltaProductShape{heads}.packedValues();
+    return (values + GGUF_TILE_COLUMNS - 1) / GGUF_TILE_COLUMNS * GGUF_TILE_COLUMNS;
+  }
 };
+
+constexpr bool NemoChonkSizes::valid() const noexcept {
+  const uint64_t every = blocks < 64 ? (uint64_t{1} << blocks) - 1 : ~uint64_t{0};
+  if (!blocks || blocks > 64 || !attention || attention == every || !mixture || mixture & dense ||
+      (attention | mixture | dense) & ~every || !contextTokens || !hiddenSize || !vocabularySize || !intermediateSize ||
+      !indexerHeads || !selectedTokens || !latentSize || !(routedScale > 0.0F))
+    return false;
+  const NemoChonkLayout layout(*this);
+  return layout.deltaProduct.valid() && layout.moeBlockShape().valid() && layout.kvLayout().valid() &&
+         layout.gdnStateLayout().valid();
+}
+
+static_assert([] {
+  constexpr NemoChonkLayout nano;
+  const auto reads = [&](uint32_t id, uint32_t block) { return nano.draftLayer(id) == block; };
+  return kNemoChonkNano.valid() && nano.gdnLayerCount() == 32 && nano.attentionLayerCount() == 8 &&
+         nano.moeBlock(39) == 28 && nano.deltaProduct.packedWidth == 18'560 &&
+         nano.gdnStateLayout().tapeLayerBytes == 989'184 && nano.draftLayers() == 72 && reads(5, 3) && reads(21, 12) &&
+         reads(39, 22) && reads(57, 32) && reads(72, 40) && !nano.draftLayer(6);
+}());
+
+struct NemoChonkDeltaWeights final {
+  ops::Projection inputProjection;  // q | k | v | z | beta | alpha, a head's updates side by side
+  ops::DeltaProductWeights rule;
+  ops::Projection outputProjection;
+};
+struct NemoChonkAttentionWeights final {
+  ops::Projection inputProjection;  // q | k | v
+  ops::TokenIndexerWeights indexer;
+  ops::Projection outputProjection;
+};
+// down(clampedSquare(up x))
+struct NemoChonkFfnWeights final {
+  ops::Projection up;
+  ops::Projection down;
+};
+struct NemoChonkMixtureWeights final {
+  metal::MetalBuffer read;  // F32 [kStreams], of the streams before the mixer
+  ops::NormWeights norm;
+  ops::Projection latentDown;
+  ops::Projection latentUp;
+  ops::NormWeights routedNorm;  // [latent]
+  ops::BlockMoeWeights experts;
+};
+// A read weighs the streams by F32 [kStreams]; a write is h_s = keep_s h_s + gain_s u, F32 [2][kStreams] of keep, then
+// gain.
+struct NemoChonkLayerWeights final {
+  metal::MetalBuffer mixerRead;
+  ops::NormWeights mixerNorm;
+  std::variant<NemoChonkDeltaWeights, NemoChonkAttentionWeights> mixer;
+  metal::MetalBuffer mixerWrite;
+  // Empty in a block without FFN; `ffn` is the dense FFN or the mixture's shared expert.
+  metal::MetalBuffer ffnRead;
+  ops::NormWeights ffnNorm;
+  metal::MetalBuffer ffnWrite;
+  std::optional<NemoChonkFfnWeights> ffn;
+  std::optional<NemoChonkMixtureWeights> mixture;
+};
+struct NemoChonkWeights final : QwenTargetWeightsBase {
+  NemoChonkLayout layout;
+  std::vector<NemoChonkLayerWeights> layers;
+  metal::MetalBuffer headRead;
+  ops::NormWeights finalNorm;
+};
+
+// Throws unless the layout's values agree with each other and with the kernels' constants.
+void requireQwenLayout(const NemoChonkLayout &layout);
+[[nodiscard]] NemoChonkWeights loadTargetWeights(metal::MetalBackend &backend, NemoChonkLayout layout,
+                                                 const QwenTargetFiles &files);
+[[nodiscard]] GgufTargetPlan ggufTargetPlan(const NemoChonkLayout &layout);
+[[nodiscard]] SafetensorsTargetPlan safetensorsTargetPlan(const NemoChonkLayout &layout);
+
+[[nodiscard]] QwenTargetGeometry qwenTargetGeometry(const NemoChonkWeights &weights,
+                                                    std::span<const uint32_t> captureLayers);
+[[nodiscard]] std::unique_ptr<QwenTarget> makeQwenTarget(const NemoChonkWeights &weights,
+                                                         const QwenTargetGeometry &geometry,
+                                                         metal::MetalBackend &backend,
+                                                         const ops::ExecutionPlans &operators, uint32_t prefillChunks);
+// `tableRowBytes`: a streamed token table's row; zero when the table loads.
+[[nodiscard]] QwenTargetScratchBytes qwenTargetScratchBytes(const NemoChonkLayout &layout,
+                                                            const QwenTargetGeometry &geometry,
+                                                            uint32_t prefillChunks, uint64_t tableRowBytes);
+[[nodiscard]] ops::AttentionWorkspace qwenTargetAttentionWorkspace(const NemoChonkLayout &layout,
+                                                                   const ops::ExecutionPlans &operators,
+                                                                   const QwenTargetGeometry &geometry,
+                                                                   ops::StepKind step);
+[[nodiscard]] SparseRowStoreOptions streamedTableRows(const NemoChonkLayout &layout);
 
 } // namespace splash::model

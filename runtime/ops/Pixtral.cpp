@@ -35,7 +35,7 @@ Pixtral::Pixtral(metal::MetalBackend &backend, PixtralWeights weights, uint32_t 
 }
 
 void Pixtral::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffer &pixels,
-                     const MetalBuffer &embeddings) const {
+                     const MetalBuffer &embeddings, EncoderBlocks blocks) const {
   if (!grid.valid() || grid.height > maxSide || grid.width > maxSide || grid.patches() > patches_)
     throw std::invalid_argument("image exceeds Pixtral grid");
   const auto rows = static_cast<uint32_t>(grid.patches()), merged = grid.mergedTokens();
@@ -55,13 +55,16 @@ void Pixtral::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffer &pix
     linear_.add(graph, matrix, outputs, inputs, x, out, count, epilogue);
   };
   auto add = [&] { graph.add("shared_routed_sum", {residual_, q_}, {rows * hidden / 256, 1, 1}); };
-  graph.add("pixtral_patches", {pixels, gate_}, size, {rows * 3, 1, 1}, {196, 1, 1});
-  graph.add("text_project_bf16", {gate_, w.patches, norm_}, TextProjectionParams{588, hidden, rows},
-            {hidden / 8, (rows + 7) / 8, 1});
-  norm(norm_, w.inputNorm, residual_);
+  if (!blocks.first) {
+    graph.add("pixtral_patches", {pixels, gate_}, size, {rows * 3, 1, 1}, {196, 1, 1});
+    graph.add("text_project_bf16", {gate_, w.patches, norm_}, TextProjectionParams{588, hidden, rows},
+              {hidden / 8, (rows + 7) / 8, 1});
+    norm(norm_, w.inputNorm, residual_);
+  }
   const auto heads = [](MetalBuffer b) { return HeadTensor{b, 128, hidden}; };
   const DenseAttentionTensors attention{heads(q_), heads(k_), heads(v_), heads(norm_)};
-  for (const auto &block : w.blocks) {
+  for (uint32_t index = blocks.first; index < blocks.end; ++index) {
+    const auto &block = w.blocks[index];
     norm(residual_, block.attentionNorm, norm_);
     project(norm_, block.q, q_, hidden, hidden, rows);
     project(norm_, block.k, k_, hidden, hidden, rows);
@@ -77,6 +80,7 @@ void Pixtral::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffer &pix
     project(gate_, block.down, q_, intermediate, hidden, rows);
     add();
   }
+  if (blocks.end != w.blocks.size()) return;
   norm(residual_, w.mergerNorm, norm_);
   graph.add("pixtral_merge", {norm_, gate_}, size, {rows * hidden / 256, 1, 1});
   project(gate_, w.merge, norm_, hidden * 4, hidden, merged);

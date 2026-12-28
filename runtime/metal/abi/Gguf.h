@@ -28,13 +28,15 @@ inline constexpr uint32_t gguf_fragment_simdgroups(uint32_t rows) {
 #define GGUF_CONSTANT_INT8_ROW_GROUPS 3
 // What a one-tensor decode dispatch stores of its sums, one of GGUF_DECODE_*.
 #define GGUF_CONSTANT_DECODE_EPILOGUE 4
-// bf16 of the sum, of the sum plus the residual, or of its bf16 value times silu(gate); or the sum in fp32.
+// bf16 of the sum, of the sum plus the residual, of its bf16 value times silu(gate); the sum in fp32; or bf16 of
+// relu(16 tanh(sum / 16))^2.
 #define GGUF_DECODE_PLAIN 0u
 #define GGUF_DECODE_RESIDUAL 1u
 #define GGUF_DECODE_UP_WITH_GATE 2u
 #define GGUF_DECODE_FLOAT32 3u
-// Whether the int8 prefill tiles overlap: those of looked-up codes load the next inputs beside a product or start two
-// before they read either's sums, and uniform Q4_K's loads its scales beside one.
+#define GGUF_DECODE_CLAMPED_SQUARE 4u
+// Whether a staged int8 tile reads the next group's activations beside its products, or uniform Q4_K's loads all
+// four activation words together before its products.
 #define GGUF_CONSTANT_PREFILL_INT8_AHEAD 5
 // The simdgroups that share a tile, each a part of its inputs, or two its gate and its up, and whether a last tile of
 // one fragment computes that alone.
@@ -182,7 +184,8 @@ static_assert(sizeof(GgufPrefillMixParams) == 32, "GGUF prefill mix parameters a
 #define GGUF_PREFILL_INT8_THREADS (GGUF_PREFILL_INT8_SIMDGROUPS * 32u)
 // The width of a dispatch grid of more than one row, which the threadgroups' indices fill row by row.
 #define GGUF_PREFILL_INT8_GRID 16u
-// The quantize kernel's threadgroup: this many simdgroups, each a pair of groups over this many rows.
+// The quantize kernels' threadgroup: this many simdgroups, each a pair of groups over this many rows, or by row tiles
+// 1,024 inputs of every eighth row of a tile.
 #define GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS 8u
 #define GGUF_PREFILL_INT8_QUANTIZE_ROWS 4u
 // The most row tiles a threadgroup looks codes up for, and the inputs it looks up at a time.
@@ -235,16 +238,17 @@ inline constexpr uint64_t gguf_int8_tiles_codes(uint32_t groups, uint32_t m, uin
 }
 // The same words with a row's side by side: the byte of input k in its row.
 inline constexpr uint32_t gguf_int8_row_words(uint32_t k) { return k / 32 * 32 + k / 4 % 4 * 8 + k / 16 % 2 * 4 + k % 4; }
-// After the scales comes a float per 512 inputs and row, the largest scale among them, and then, as halves of it, what
-// weights' mins multiply: a scale times the sum of 32 of its codes, or of 16 where it covers 64 inputs.
+// After the scales come what weights' mins multiply: a scale times the sum of 32 of its codes, or of 16 where it covers
+// 64 inputs. Reserve room for the latter. These are halves in units of the largest scale per 512 inputs and row,
+// stored as floats after the terms.
 #define GGUF_PREFILL_INT8_TERMS 16u
 inline constexpr uint32_t gguf_int8_tiles_units(uint32_t k) { return (k + 511) / 512; }
 static_assert(GGUF_PREFILL_INT8_TERMS * GGUF_PREFILL_INT8_TILES_GROUP == 512, "a product of terms takes one unit");
-inline constexpr uint64_t gguf_int8_tiles_terms_offset(uint32_t k, uint64_t storage) {
-  return gguf_prefill_int8_scale_bytes(k, storage) + gguf_int8_tiles_units(k) * storage * 4;
+inline constexpr uint64_t gguf_int8_tiles_units_offset(uint32_t k, uint64_t storage) {
+  return gguf_prefill_int8_scale_bytes(k, storage) + k / 16 * storage * 2;
 }
 inline constexpr uint64_t gguf_int8_tiles_sums_bytes(uint32_t k, uint64_t storage) {
-  return gguf_int8_tiles_terms_offset(k, storage) + k / 16 * storage * 2;
+  return gguf_int8_tiles_units_offset(k, storage) + gguf_int8_tiles_units(k) * storage * 4;
 }
 
 // One tensor per dispatch: grid.x its column tiles, grid.y K partitions, grid.z row groups.

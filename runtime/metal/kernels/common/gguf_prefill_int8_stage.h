@@ -13,8 +13,6 @@ template <uint Scales> struct Int8WeightStage {
   float4 scales[(Scales ? kInt8StageGroups * Scales : 1) * kInt8FragN / 4];
 };
 template <class F> constant constexpr uint kInt8StageScales = 32 / quant_prefill_int8_inputs(F::Id);
-// Whether a tile that overlaps its products holds the scales in halves, less the tensor's g: NVFP4's take 10% less time.
-template <class F> constant constexpr bool kInt8HalfScales = F::Id == GGUF_FMT_NVFP4;
 
 // The codes of a quant_prefill_int8_scaled_format times their 16 inputs' scale, and the superblock's scale.
 template <class F> struct Int8Scaled;
@@ -47,8 +45,8 @@ inline void int8_stage_weights(threadgroup Int8WeightStage<kInt8StageScales<F>> 
                                device uchar *w1, device uchar *meta, uint first, uint simd_group, uint simdgroups,
                                ushort lane) {
   constexpr uint Scales = kInt8StageScales<F>;
-  static_assert((F::MetaGroups == 1 || F::MetaGroups % kInt8StageGroups == 0) &&
-                    (Scales ? F::Group * Scales >= 32 : quant_prefill_int8_scaled_format(F::Id)),
+  static_assert((F::MetaGroups == 1 || F::MetaGroups % kInt8StageGroups == 0) && Scales <= 2 &&
+                    (Scales ? F::Group * Scales == 32 : quant_prefill_int8_scaled_format(F::Id)),
                 "a meta unit holds a 32-group or whole stages, and a 32-group the scales the format lists");
   threadgroup uint2 *codes = (threadgroup uint2 *)stage.codes;
   threadgroup float *scales = (threadgroup float *)stage.scales;
@@ -65,16 +63,12 @@ inline void int8_stage_weights(threadgroup Int8WeightStage<kInt8StageScales<F>> 
     }
     if constexpr (Scales == 0) {
       if (h == 0) scales[lane] = Int8Scaled<F>::scale(m);
-      continue;
+    } else if constexpr (quant_prefill_int8_half_scales(F::Id)) {
+      const half2 s = quant_e4m3_pair(quant_byte_pairs(quant_scale_pair(m.sc, j)).x);
+      threadgroup half *halves = (threadgroup half *)stage.scales;
+      halves[h * 2 * kInt8FragN + lane] = s.x;
+      halves[(h * 2 + 1) * kInt8FragN + lane] = s.y;
     } else {
-      if constexpr (kInt8HalfScales<F>)
-        if (kInt8Ahead) {
-          const half2 s = quant_e4m3_pair(quant_byte_pairs(quant_scale_pair(m.sc, j)).x);
-          threadgroup half *halves = (threadgroup half *)stage.scales;
-          halves[h * 2 * kInt8FragN + lane] = s.x;
-          halves[(h * 2 + 1) * kInt8FragN + lane] = s.y;
-          continue;
-        }
       QuantCoef k;
       if constexpr (F::ScaleInChunk) k = F::coef(m, F::chunk(w, 0));
       else k = F::coef(m, j);
@@ -163,9 +157,9 @@ inline void prefill_int8_stage_tile(device const uint4 *codes, device const floa
   const bool live = row0 < p.rows;
   device uchar *column = meta + quant_tile_index(column0, 0, p.plane_input_size / 256) * F::MetaBytes;
   device const half4 *terms =
-      reinterpret_cast<device const half4 *>(scales + gguf_int8_tiles_terms_offset(p.input_size, p.storage_rows) / 16) +
+      reinterpret_cast<device const half4 *>(scales + gguf_prefill_int8_scale_bytes(p.input_size, p.storage_rows) / 16) +
       gguf_int8_tiles_scale(kInt8MinStages<F> == 1 ? 2 * groups : groups, row0 + y, 0) / 4;
-  device const float4 *units = scales + gguf_prefill_int8_scale_bytes(p.input_size, p.storage_rows) / 16 +
+  device const float4 *units = scales + gguf_int8_tiles_units_offset(p.input_size, p.storage_rows) / 16 +
                                gguf_int8_tiles_scale(gguf_int8_tiles_units(p.input_size), row0 + y, 0) / 4;
   codes += gguf_int8_tiles_codes(groups, row0 + y, 4 * x) / 16;
   scales += gguf_int8_tiles_scale(groups, row0 + y, 0) / 4;
@@ -181,17 +175,24 @@ inline void prefill_int8_stage_tile(device const uint4 *codes, device const floa
                           simd_group, simdgroups, lane);
   };
   constexpr int Scales = kInt8StageScales<F>;
-  // A product's operands: four columns' inputs 16 t to 16 t + 15 of the 32-group whose codes b0 and b1 are, and two rows.
+  // A product's operands: two rows, and four columns' inputs from 16 t on of the 32-group whose codes b0 and b1 are.
   const auto put = [&](uint4 b0, uint4 b1, uint2 a, int t) __attribute__((always_inline)) {
     int8_put(ct_b, 0, b0[t]), int8_put(ct_b, 4, b0[2 + t]), int8_put(ct_b, 8, b1[t]), int8_put(ct_b, 12, b1[2 + t]);
     int8_put(ct_a, 0, a.x), int8_put(ct_a, 4, a.y);
+  };
+  // Both fragments' product of the same four columns, added to their sums unless `first`.
+  const auto multiply = [&](uint4 b0, uint4 b1, uint4 a, int t, bool first) __attribute__((always_inline)) {
+    put(b0, b1, a.xy, t);
+    if (first) op_set.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc0);
+    put(b0, b1, a.zw, t);
+    if (first) op_set.run(ct_a, ct_b, acc1); else op.run(ct_a, ct_b, acc1);
   };
   struct Rows { uint4 t0, t1; float4 sa; };
   const auto rows = [&](uint h) __attribute__((always_inline)) {
     return Rows{codes[h * 64], codes[h * 64 + 1], scales[h * 8]};
   };
   Rows next = {};
-  if (live && kInt8Ahead) next = rows(0);
+  if (Scales == 1 && live && kInt8Ahead) next = rows(0);
   look_up(0);
   for (uint step = 0; step < steps; ++step) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -211,25 +212,19 @@ inline void prefill_int8_stage_tile(device const uint4 *codes, device const floa
         const uint4 a0 = codes[at * 64], a1 = codes[at * 64 + 1], a2 = codes[at * 64 + 64], a3 = codes[at * 64 + 65],
                     b0 = weights[h * 64], b1 = weights[h * 64 + 1], b2 = weights[h * 64 + 64],
                     b3 = weights[h * 64 + 65];
-        const auto both = [&](uint4 l, uint4 r, uint4 a, int t, bool first) __attribute__((always_inline)) {
-          put(l, r, a.xy, t);
-          if (first) op_set.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc0);
-          put(l, r, a.zw, t);
-          if (first) op_set.run(ct_a, ct_b, acc1); else op.run(ct_a, ct_b, acc1);
-        };
-        both(b0, b1, a0, 0, true);
-        both(b0, b1, a1, 1, false);
-        both(b2, b3, a2, 0, false);
-        both(b2, b3, a3, 1, false);
+        multiply(b0, b1, a0, 0, true);
+        multiply(b0, b1, a1, 1, false);
+        multiply(b2, b3, a2, 0, false);
+        multiply(b2, b3, a3, 1, false);
 #pragma unroll
         for (int f = 0; f < kInt8RowFrags; ++f)
 #pragma unroll
           for (int e = 0; e < kInt8Elements; ++e)
             sums[f][e] = fma(sa[2 * f + e / 4 % 2] * (e / 8 ? s1 : s0)[e % 4], float(f ? acc1[e] : acc0[e]), sums[f][e]);
       }
-    } else if (Scales == 2 && kInt8Ahead) {
+    } else if constexpr (Scales == 2) {
       // Both products of an activation scale's 32 inputs start before either's sums are read, for one fold.
-      typedef conditional_t<kInt8HalfScales<F>, half, float> Scale;
+      typedef conditional_t<quant_prefill_int8_half_scales(F::Id), half, float> Scale;
       threadgroup const vec<Scale, 4> *of = reinterpret_cast<threadgroup const vec<Scale, 4> *>(stage.scales) + x;
 #pragma clang loop unroll(disable)
       for (int h = 0; h < int(kInt8StageGroups); ++h) {
@@ -251,41 +246,25 @@ inline void prefill_int8_stage_tile(device const uint4 *codes, device const floa
           }
         }
       }
-    } else
+    } else {
 #pragma clang loop unroll(disable)
-    for (int pair = 0; pair < int(kInt8StageGroups); pair += 2) {
+      for (int pair = 0; pair < int(kInt8StageGroups); pair += 2) {
 #pragma unroll
-      for (int i = 0; i < 2; ++i) {
-        const int h = pair + i;
-        const uint at = step * kInt8StageGroups + h;
-        if (!kInt8Ahead) next = rows(at);
-        const uint4 a[2] = {next.t0, next.t1}, b[2] = {weights[h * 64], weights[h * 64 + 1]};
-        const float4 sa = next.sa;
-        if (kInt8Ahead) next = rows(min(at + 1, groups - 1));
-        float4 s[Scales][2];
-#pragma unroll
-        for (int k = 0; k < Scales; ++k) {
-          s[k][0] = runs[(h * Scales + k) * 8];
-          s[k][1] = runs[(h * Scales + k) * 8 + 4];
-        }
-#pragma unroll
-        for (int t = 0; t < 2; ++t) {
-          const bool first = Scales == 2 || t == 0, last = Scales == 2 || t == 1;
-#pragma unroll
-          for (int j = 0; j < 4; ++j) int8_put(ct_b, 4 * j, b[j / 2][2 * (j % 2) + t]);
-#pragma unroll
-          for (int f = 0; f < kInt8RowFrags; ++f) {
-#pragma unroll
-            for (int r = 0; r < 2; ++r) int8_put(ct_a, 4 * r, a[t][2 * f + r]);
-            if (first) { if (f == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1); }
-            else { if (f == 0) op.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc1); }
-          }
-          if (!last) continue;
+        for (int i = 0; i < 2; ++i) {
+          const int h = pair + i;
+          const uint at = step * kInt8StageGroups + h;
+          if (!kInt8Ahead) next = rows(at);
+          const Rows own = next;
+          const uint4 b0 = weights[h * 64], b1 = weights[h * 64 + 1];
+          if (kInt8Ahead) next = rows(min(at + 1, groups - 1));
+          const float4 s0 = runs[h * 8], s1 = runs[h * 8 + 4];
+          multiply(b0, b1, own.t0, 0, true);
+          multiply(b0, b1, own.t1, 1, false);
 #pragma unroll
           for (int e = 0; e < kInt8Elements; ++e)
 #pragma unroll
             for (int f = 0; f < kInt8RowFrags; ++f)
-              sums[f][e] = fma(sa[2 * f + e / 4 % 2] * s[t % Scales][e / 8][e % 4], float(f ? acc1[e] : acc0[e]),
+              sums[f][e] = fma(own.sa[2 * f + e / 4 % 2] * (e / 8 ? s1 : s0)[e % 4], float(f ? acc1[e] : acc0[e]),
                                sums[f][e]);
         }
       }
@@ -302,8 +281,8 @@ inline void prefill_int8_stage_tile(device const uint4 *codes, device const floa
       const uint m = row0 + y + f * GGUF_FRAGMENT_ROWS + offset.y;
       if (m >= p.rows) continue;
       const uint n = coord.x + offset.x;
-      if constexpr (kInt8HalfScales<F>)
-        if (kInt8Ahead) sums[f][e] *= 128.0f * F::loadMeta(column + n * F::MetaBytes).g;
+      if constexpr (quant_prefill_int8_half_scales(F::Id))
+        sums[f][e] *= 128.0f * F::loadMeta(column + n * F::MetaBytes).g;
       const ulong o = ulong(m) * p.out_stride + p.out_offset + column0 + n;
       output[o] = gguf_epilogue<Ep, Out>(sums[f][e], aux, o);
     }

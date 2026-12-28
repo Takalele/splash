@@ -1,4 +1,4 @@
-#include "model/NemoChonk.hpp"
+#include "model/ResidentNemoChonk.hpp"
 
 #include "AwakeClock.hpp"
 #include "StderrLine.hpp"
@@ -52,7 +52,7 @@ constexpr std::string_view kLayers = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EM
 
 struct Delta final {
   TextMatrix input, output;
-  ops::DeltaProductWeights weights;
+  ops::DeltaSnapshotWeights weights;
   TextMatrix decayBeta{};
 };
 
@@ -2426,10 +2426,15 @@ bool NemoChonk::isResidentRoot(const std::filesystem::path &root) {
     NSData *data = [NSData dataWithContentsOfFile:@(configPath.c_str())];
     id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     if (![parsed isKindOfClass:NSDictionary.class]) return false;
-    if ([parsed[@"model_type"] isEqual:@"nemochonk"] || [parsed[@"model_type"] isEqual:@"mistral_large5"]) return true;
+    const auto resident = [&](id type) {
+      return [type isEqual:@"nemochonk"] ||
+             ([type isEqual:@"mistral_large5"] &&
+              ([parsed[@"omlx_oqh"] isKindOfClass:NSDictionary.class] ||
+               std::filesystem::is_regular_file(root / "tokenizer/tekken.json", error)));
+    };
+    if (resident(parsed[@"model_type"])) return true;
     id text = parsed[@"text_config"];
-    return [text isKindOfClass:NSDictionary.class] &&
-           ([text[@"model_type"] isEqual:@"nemochonk"] || [text[@"model_type"] isEqual:@"mistral_large5"]);
+    return [text isKindOfClass:NSDictionary.class] && resident(text[@"model_type"]);
   }
 }
 
@@ -3942,7 +3947,7 @@ void NemoChonk::prepareImages(const ModelRequest &request, uint32_t laneIndex) {
     pixels = pixels.subspan(bytes);
     const auto output = shared(backend, image.tokens * Impl::rowBytes, "image embeddings");
     CommandGraph graph;
-    model.encoder->encode(graph, image.grid(), input, output);
+    model.encoder->encode(graph, image.grid(), input, output, {0, std::tuple_size_v<decltype(ops::PixtralWeights::blocks)>});
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     // Each grid row has its own separator. Those positions keep the text
     // embedding even when the row straddles two prefill commands.

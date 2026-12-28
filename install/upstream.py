@@ -7,14 +7,16 @@ import contextlib
 import copy
 import io
 import json
-import math
 import os
 import re
 import tempfile
+from array import array
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
+
+from server.images import PIXTRAL_MEAN, PIXTRAL_SIDE, PIXTRAL_STD
 
 from . import assembly, families, gguf, hub, models
 
@@ -496,12 +498,12 @@ def check_headers(target_format, config, headers):
 
 def weights_note(checked):
     """What a target's weights take under each --weights, where as stored they are past
-    this Mac's GPU budget and auto makes them less; else None."""
+    this Mac's GPU budget and auto makes them less, by a tenth of a GiB; else None."""
     sizes, budget = checked.get("weight_bytes"), checked.get("memory_budget_bytes")
     if not checked.get("quantizable_weights") or not sizes or not budget:
         return None
     stored, quantized = sizes["original"], sizes["auto"]
-    if stored <= budget:
+    if stored <= budget or stored - quantized < 2**30 / 10:
         return None
     # In GiB, as a Mac's memory is sold.
     taken = (
@@ -541,8 +543,17 @@ def inspect_target(repo, variant, language_only, scratch):
         ):
             return _gguf_target(repo, variant, text_only, into)
         if is_mistral(repo):
-            return mistral_target(repo, into, text_only)
-        if is_omlx_mistral_large5(repo):
+            try:
+                return mistral_target(repo, into, text_only)
+            except models.ModelError as error:
+                raise models.ModelError(
+                    str(error) + suggestions(repo.name),
+                    kind=error.kind,
+                    details=error.details,
+                ) from None
+        if (
+            "tokenizer.json" in repo.files or "tekken.json" in repo.files
+        ) and is_omlx_mistral_large5(repo):
             return omlx_mistral_large5_target(repo, into, text_only)
         return mlx_target(repo, text_only, into)
 
@@ -599,7 +610,7 @@ def prepared_tower(target, paths, scratch, text):
         or target.format == "mistral"
         or (
             target.format == "mlx-affine"
-            and target.family.name == "NemoChonk-Nano-95B-A7B"
+            and target.family.name == families.RESIDENT_NANO
         )
     ):
         return target
@@ -699,11 +710,14 @@ def gguf_target(repo, names, scratch, *, projector=None):
         with repo.open(part) as stream:
             header = gguf.Metadata(stream, tensors=True, values=first is None)
         (target / link).write_bytes(header.raw)
-        first = first or header
+        if first is None:
+            first = header
+        elif first.values.get("general.architecture") == "nemochonk":
+            first.include_nano_part(header)
     config = scratch / "config.json"
     config.write_bytes(models.json_bytes(gguf.model_config(first)))
     family = check_headers("gguf", config, target)
-    if family.name == "NemoChonk-Nano-95B-A7B":
+    if family.name == families.RESIDENT_NANO:
         folder, sep, _ = names[0].rpartition("/")
         if mtp := select_mtp(repo, first, folder + sep):
             mtp_name, mtp_header = mtp
@@ -738,18 +752,37 @@ def is_mistral(repo):
 
 
 def is_omlx_mistral_large5(repo):
+    """Only Trellis uses the resident loader, not every mistral_large5 conversion."""
     if "config.json" not in repo.files:
         return False
     try:
-        cfg = json.loads(repo.file("config.json").read_bytes())
-    except (OSError, ValueError):
+        if "tokenizer_config.json" in repo.files or "tekken.json" in repo.files:
+            cfg = models.read_json(repo.file("config.json"))
+        else:
+            # oMLX may omit tokenizer_config.json. Probe without downloading a
+            # config the ordinary MLX reader would refuse on missing metadata.
+            with repo.open("config.json") as stream:
+                cfg = json.loads(stream.read(models.MAX_JSON_BYTES + 1))
+    except (OSError, ValueError, RecursionError, models.ModelError):
         return False
     if not isinstance(cfg, dict):
         return False
-    if cfg.get("model_type") == "mistral_large5":
-        return True
     text = cfg.get("text_config")
-    return isinstance(text, dict) and text.get("model_type") == "mistral_large5"
+    if cfg.get("model_type") != "mistral_large5" and not (
+        isinstance(text, dict) and text.get("model_type") == "mistral_large5"
+    ):
+        return False
+    if "omlx_oqh" in cfg:
+        return True
+    # Earlier oMLX releases kept the codes in the tensors alone.
+    if "model.safetensors.index.json" in repo.files:
+        return any(name.endswith(".tq_words") for name in _weight_map(repo))
+    return any(
+        name.endswith(".tq_words")
+        for shard in repo.files
+        if "/" not in shard and shard.endswith(".safetensors")
+        for name in _safetensors_tensors(repo, shard)
+    )
 
 
 def omlx_mistral_large5_target(repo, scratch, text_only):
@@ -846,6 +879,18 @@ def fv51_target(repo, scratch):
     return Target("fv51", "none", config, None, family, files)
 
 
+def suggestions(name):
+    """What a refusal of the repository name adds: the suggested models named after it, as
+    the conversions of a release in its maker's own format are."""
+    release = name.rpartition("/")[2].lower() + "-"
+    named = [
+        f"{model} from {memory} GB of memory"
+        for model, _, memory, *_ in models.suggested()
+        if model.partition("/")[2].lower().startswith(release)
+    ]
+    return f". Suggested models of this name: {', '.join(named)}" if named else ""
+
+
 def mlx_target(repo, language_only, scratch):
     """The MLX target in repo, planned by the engine from its shards' headers before any
     download; without a tokenizer.json, its family's release serves the tokenizer."""
@@ -868,7 +913,7 @@ def mlx_target(repo, language_only, scratch):
         raise refusal(
             f"target repository {repo.name} is missing: {', '.join(missing)}. "
             "Configuration, tokenizer and processor must come from the target "
-            "repository"
+            "repository" + suggestions(repo.name)
         )
 
     if missing:
@@ -1017,19 +1062,23 @@ def _image_processor(repo, family):
     return config
 
 
+def _weight_map(repo):
+    index = models.read_json(repo.file("model.safetensors.index.json"))
+    weights = index.get("weight_map")
+    if not isinstance(weights, dict) or not weights:
+        raise models.ModelError("invalid safetensors shard index")
+    if not all(isinstance(name, str) for name in weights.values()):
+        raise models.ModelError("invalid safetensors shard filename")
+    return weights
+
+
 def _weight_files(repo, prefix="", exclude=None):
     """The checkpoint's shards holding a tensor whose name starts with prefix and not
     with exclude; a single model.safetensors always."""
     if "model.safetensors.index.json" in repo.files:
-        index = models.read_json(repo.file("model.safetensors.index.json"))
-        weights = index.get("weight_map")
-        if not isinstance(weights, dict) or not weights:
-            raise models.ModelError("invalid safetensors shard index")
-        if not all(isinstance(name, str) for name in weights.values()):
-            raise models.ModelError("invalid safetensors shard filename")
         names = {
             file
-            for tensor, file in weights.items()
+            for tensor, file in _weight_map(repo).items()
             if tensor.startswith(prefix)
             and not (exclude and tensor.startswith(exclude))
         }
@@ -1101,6 +1150,14 @@ def safetensors_headers(repo, shards, scratch):
     return directory
 
 
+def _same_floats(stated, expected):
+    """Whether stated is a list of expected's values, as F32 holds them."""
+    try:
+        return array("f", stated) == array("f", expected)
+    except (OverflowError, TypeError):
+        return False
+
+
 def _validate_processor(config, family):
     """Refuse a processor configuration that asks for other image preparation than
     family's (server/images.py); nothing reads it later."""
@@ -1122,28 +1179,15 @@ def _validate_processor(config, family):
             raise models.ModelError("unsupported vision preprocessing configuration")
         return
     if family.image_format.name == "pixtral":
-        mean = config.get("image_mean")
-        std = config.get("image_std")
-        clip_mean = (0.48145466, 0.4578275, 0.40821073)
-        clip_std = (0.26862954, 0.26130258, 0.27577711)
-        if (
-            config.get("patch_size") != family.image_format.patch
-            or config.get("merge_size") != 2
-            or "temporal_patch_size" in config
-            or not isinstance(mean, list)
-            or not isinstance(std, list)
-            or len(mean) != 3
-            or len(std) != 3
-            or any(
-                not isinstance(v, (int, float))
-                or not math.isclose(v, ref, rel_tol=0.0, abs_tol=1e-6)
-                for v, ref in zip(mean, clip_mean, strict=True)
-            )
-            or any(
-                not isinstance(v, (int, float))
-                or not math.isclose(v, ref, rel_tol=0.0, abs_tol=1e-6)
-                for v, ref in zip(std, clip_std, strict=True)
-            )
+        # A GGUF holds the normalization as F32.
+        side = family.image_format.patch
+        sizes = {
+            "patch_size": {"height": side, "width": side},
+            "size": {"longest_edge": PIXTRAL_SIDE},
+        }
+        normalization = {"image_mean": PIXTRAL_MEAN, "image_std": PIXTRAL_STD}
+        if any(config.get(key) != value for key, value in sizes.items()) or not all(
+            _same_floats(config.get(key), value) for key, value in normalization.items()
         ):
             raise models.ModelError("unsupported vision preprocessing configuration")
         return
@@ -1261,18 +1305,26 @@ def remove(selection):
     root = selection.models_root
     assembly.relink(root)
     with models.installation_lock(root):
-        links = _selections_of(selection)
-        if not links:
-            raise models.ModelError(f"{selection.model} is not installed in {root}")
+        links = removable(selection)
         # The assemblies they name, which go as a deletion asks.
         removed = {assembly.selected(link) for link in links}
-        if any(assembly.is_held(path) for path in removed):
-            raise models.ModelError(
-                f"{selection.model} is being served: stop it, then remove it"
-            )
         for link in links:
             assembly.unlink_selection(link)
         return assembly.collect_garbage(root, removed=removed)
+
+
+def removable(selection):
+    """The links removing selection takes; refused without one, or while it is served."""
+    links = _selections_of(selection)
+    if not links:
+        raise models.ModelError(
+            f"{selection.model} is not installed in {selection.models_root}"
+        )
+    if any(assembly.is_held(assembly.selected(link)) for link in links):
+        raise models.ModelError(
+            f"{selection.model} is being served: stop it, then remove it"
+        )
+    return links
 
 
 def _selections_of(selection):
@@ -1485,14 +1537,15 @@ def _retain_installed(selection):
 def _install(
     selection, repo, installed, draft=None, *, language_only=None, keep_tower=False
 ):
-    """Publish the assembly of repo's target and its draft, and return the draft's
-    repository; keep_tower: not over one another start gave its tower since."""
+    """Publish the assembly and return the draft's repository (the target's for a
+    built-in predictor); keep_tower: not over one another start gave its tower since."""
     # One that no longer verifies keeps its table too: its record names it.
     repo = _keeping_table(repo, installed or assembly.recorded(selection.link))
     # Every Hub request (header reads, downloads) happens here.
     with (
         hub.as_model_errors(f"cannot install {selection.model}"),
         tempfile.TemporaryDirectory(prefix="splash-target-") as scratch,
+        contextlib.ExitStack() as downloading,
     ):
         if language_only is None:
             language_only = selection.language_only
@@ -1507,6 +1560,12 @@ def _install(
             draft = _resolve_draft(target.family, selection, installed, repo)
         # A file linked at two paths downloads once.
         names = set(target.files.values())
+        # Until publish pins them, a removal must leave the files this links.
+        links = repo.located(names)
+        if draft is not None:
+            links.update(draft.located(draft.files))
+        links.update(borrowed.values())
+        downloading.enter_context(assembly.keeping(selection.models_root, links))
         following = sum(size for size, _ in repo.missing(names))
         files = {}
         if draft is not None:
@@ -1538,14 +1597,16 @@ def _install(
                 flush=True,
             )
             target = checked
+        publishing = downloading.pop_all()
     files |= {path: downloaded[name] for path, name in target.files.items()}
-    publish(
-        selection.models_root,
-        selection.link,
-        assembly_record(selection.model, target, repo, draft, installed, tokenizer),
-        files,
-        keep_tower=keep_tower,
-    )
+    with publishing:
+        publish(
+            selection.models_root,
+            selection.link,
+            assembly_record(selection.model, target, repo, draft, installed, tokenizer),
+            files,
+            keep_tower=keep_tower,
+        )
     return draft or repo
 
 
@@ -1659,15 +1720,24 @@ def _reasoning(family, files):
 OPTION_KEYS = {"quantizable_weights", "reasoning"}
 
 
+def _lacks_options(record):
+    """Whether record lacks OPTION_KEYS or, as 1.9.2's, its reasoning's `off`. Every
+    caller asks here: a record written again starts the persistent cache empty."""
+    reasoning = record.get("reasoning")
+    return not OPTION_KEYS <= record.keys() or bool(
+        reasoning and "off" not in reasoning
+    )
+
+
 def bring_records_current(models_root, first=None):
-    """Publish again, without the Hub, each installation whose record lacks OPTION_KEYS,
-    the model first's before the others."""
+    """Publish again, without the Hub, each installation whose record _lacks_options, the
+    model first's before the others."""
     models_root = Path(models_root).resolve()
     stale = []
     for link in models.selection_links(models_root):
         with suppress(models.ModelError, OSError):
             installed = assembly.verify(link)
-            if not OPTION_KEYS <= installed.keys():
+            if _lacks_options(installed):
                 stale.append((link, installed))
     stale.sort(key=lambda found: found[1]["model"] != first)
 
@@ -1716,9 +1786,7 @@ def publish(
         ):
             return assembly.selected(link)
         # A file changed since its record was taken is read again.
-        records = {
-            path: assembly.file_record(path, entry) for path, entry in records.items()
-        }
+        records = {path: _file_record(path, entry) for path, entry in records.items()}
         if base is not None:
             source, resolved, checked = base
             if assembly.selected(source) != resolved or any(
@@ -1734,7 +1802,7 @@ def publish(
             files = files | derived
             records |= _file_records(previous, derived.values())
         elif (
-            record["family"] == "NemoChonk-Nano-95B-A7B"
+            record["family"] == families.RESIDENT_NANO
             and "tokenizer/tekken.json" not in files
             and "tokenizer/tokenizer.json" in files
         ):
@@ -1777,6 +1845,15 @@ def publish(
     return published
 
 
+def _file_record(path, recorded=None):
+    """assembly.file_record of a source, which another tool may remove during the
+    download."""
+    try:
+        return assembly.file_record(path, recorded)
+    except FileNotFoundError:
+        raise models.ModelError(f"{path} is gone: run this again") from None
+
+
 def _file_records(previous, paths):
     """The record of each of paths, keeping the digest previous holds of one unchanged
     since."""
@@ -1784,14 +1861,13 @@ def _file_records(previous, paths):
     for entry in previous["files"].values() if previous else ():
         recorded[entry["path"]] = entry
     return {
-        path: assembly.file_record(path, recorded.get(str(path.absolute())))
-        for path in paths
+        path: _file_record(path, recorded.get(str(path.absolute()))) for path in paths
     }
 
 
 def _changes(installed, family, draft):
     """What a start changes in a verified assembly of the installed commit: its draft,
-    its GGUF metadata, or the OPTION_KEYS its record lacks."""
+    its GGUF metadata, or the options its record lacks."""
     if family is None:
         return [f"no supported family is named {installed['family']}"]
     changes = []
@@ -1813,9 +1889,9 @@ def _changes(installed, family, draft):
         "metadata"
     ] != assembly.metadata_key(installed["files"]):
         changes.append("the GGUF metadata adapter changed")
-    if not OPTION_KEYS <= installed.keys():
-        # An assembly made before 1.7.4: assembled again from its snapshots,
-        # its record says what the app offers of --weights and of Thinking.
+    if _lacks_options(installed):
+        # Assembled again from its snapshots, its record says what the app offers of
+        # --weights and of Thinking.
         changes.append("its record gains what the app offers its options by")
     return changes
 
@@ -1987,10 +2063,17 @@ def draft_files(repo, target, following=0):
             draft=config,
         )
     except models.ModelError as error:
-        raise models.ModelError(
+        message = (
             f"{repo.name}'s draft configuration is incompatible with {family.name}: "
             f"{error}"
-        ) from error
+        )
+        if (
+            isinstance(error, models.EngineRefusal)
+            and family.draft_repo
+            and repo.name != family.draft_repo
+        ):
+            message += f"; with no draft chosen, Splash uses {family.draft_repo}"
+        raise models.ModelError(message) from error
     mask = {DRAFT_MASK_EMBEDDING} & set(repo.files)
     downloaded = repo.download({"config.json", *weights, *mask}, reserve=following)
     return {"draft/" + name: path for name, path in downloaded.items()}

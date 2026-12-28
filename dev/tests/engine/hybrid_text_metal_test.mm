@@ -8,7 +8,7 @@
 #include "metal/kernels/common/trellis.h"
 #include "Bfloat16.hpp"
 #include "model/LatentExpertStore.hpp"
-#include "model/NemoChonk.hpp"
+#include "model/ResidentNemoChonk.hpp"
 #include "model/ResidentDecoder.hpp"
 #include "model/WeightSource.hpp"
 #include "ops/HybridText.hpp"

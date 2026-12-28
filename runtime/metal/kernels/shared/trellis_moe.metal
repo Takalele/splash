@@ -63,7 +63,7 @@ inline TrellisExpertTensor trellis_expert(uint expert, uint z, constant MoeTrell
 }
 
 // Rotates each grouped row in its expert's input signs, and stores its block sums: the row of its route, or
-// silu(gate) * up of the gate/up pass's outputs. Grid (width / Block, tiles, tile rows).
+// silu(gate) * up of the gate/up pass's outputs. Grid (width / Block, the pass's tiles, tile rows).
 template <uint Block>
 kernel void moe_trellis_rotate(device const bfloat *input [[buffer(0)]],
                                device const MoeTileDescriptor *tiles [[buffer(1)]],

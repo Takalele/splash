@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 if __name__ == "__main__" and not __package__:
@@ -15,7 +15,15 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, TEKKEN, ChatFormat
+from server.chat_format import (
+    FLINT,
+    INKLING2,
+    MUSE_GLIMMER,
+    NEMOCHONK,
+    QWEN,
+    TEKKEN,
+    ChatFormat,
+)
 from server.images import (
     INKLING_IMAGES,
     MUSE_IMAGES,
@@ -36,6 +44,7 @@ class SamplingDefaults:
     temperature: float
     top_p: float
     top_k: int
+    min_p: float = 0.0
 
 
 # What Qwen publishes with every model of its families here but Qwen3.5-122B-A10B, with
@@ -53,6 +62,8 @@ INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
 # What Muse Glimmer's release publishes (generation_config.json), and its GGUF
 # release states (general.sampling.temp, top_p, top_k).
 MUSE_GLIMMER_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
+# What Mistral 5 Nano's GGUF releases state (general.sampling.temp, top_p, top_k, min_p).
+NEMOCHONK_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
 
 
 @dataclass(frozen=True)
@@ -115,7 +126,7 @@ class ModelFamily:
     vision: bool = True
     image_format: ImageFormat = QWEN_IMAGES
     # The weight types of the GGUF projectors its tower loads, the preferred first.
-    projectors: tuple[str, ...] = ("BF16", "F32", "F16")
+    projectors: tuple[str, ...] = ("BF16", "F32", "F16", "Q8_0")
     # The only clip projector type its tower loads.
     projector_type: str = gguf.QWEN_PROJECTOR
     # None for a family whose models take no video.
@@ -133,10 +144,15 @@ class ModelFamily:
     tokenizer_release: TokenizerRelease | None = None
 
 
-# One more with each release whose tower loaders read a new kind of source: an
-# installation left text only then asks for its tower again (upstream._lacks_tower).
+# One more with each release whose loaders read a new kind of tower of a family with
+# text_fallback: an installation left text only then asks for its tower again
+# (upstream._lacks_tower).
 TOWER_SOURCES = 2
 
+
+# Consolidated Mistral, Trellis and resident GGUF checkpoints use Tekken directly
+# and need no separate draft. Other Mistral 5 Nano checkpoints use DFlash2.
+RESIDENT_NANO = "NemoChonk-Nano-95B-A7B-Resident"
 
 FAMILIES = (
     ModelFamily("Qwen3.8-27B", "incoai/Qwen3.8-27B-DFlash2", QWEN, QWEN_SAMPLING),
@@ -175,12 +191,11 @@ FAMILIES = (
         INKLING2,
         INKLING2_SAMPLING,
         image_format=INKLING_IMAGES,
-        projectors=("BF16", "F32", "F16", "Q8_0"),
         projector_type=gguf.INKLING_PROJECTOR,
         text_fallback=True,
     ),
     ModelFamily(
-        "NemoChonk-Nano-95B-A7B",
+        RESIDENT_NANO,
         None,
         TEKKEN,
         SamplingDefaults(temperature=0.0, top_p=1.0, top_k=0),
@@ -200,7 +215,29 @@ FAMILIES = (
         text_fallback=True,
         video_format=MUSE_VIDEO,
     ),
+    # Mistral 5 Nano. Some of its MLX conversions leave its tower out.
+    ModelFamily(
+        "NemoChonk-Nano-95B-A7B",
+        "tlwu/NemoChonk-Nano-95B-A7B-DFlash2",
+        NEMOCHONK,
+        NEMOCHONK_SAMPLING,
+        image_format=PIXTRAL_IMAGES,
+        projector_type=gguf.PIXTRAL_PROJECTOR,
+        text_fallback=True,
+    ),
 )
+
+
+def recorded_name(record):
+    """Older resident assemblies used the same family name as Mistral 5 Nano."""
+    name = record.get("family")
+    if (
+        name == "NemoChonk-Nano-95B-A7B"
+        and isinstance(files := record.get("files"), dict)
+        and "tokenizer/tekken.json" in files
+    ):
+        return RESIDENT_NANO
+    return name
 
 
 def named(name):
@@ -240,11 +277,7 @@ def option_report(engine_facts):
             "max_context_tokens": engine["max_context_tokens"],
             "activations": engine["activations"],
             "kv_formats": engine["kv_formats"],
-            "sampling": {
-                "temperature": family.sampling.temperature,
-                "top_p": family.sampling.top_p,
-                "top_k": family.sampling.top_k,
-            },
+            "sampling": asdict(family.sampling),
         }
     return report
 
