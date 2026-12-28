@@ -52,6 +52,26 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "each thread adds to or multiplies its own elements",
     ),
     (
+        "ane_ffn_oqh_weights_int4_inputs ane_ffn_oqh_weights_int4_intermediate",
+        "output",
+        "each lane merges the high nibble into its own byte; a previous dispatch wrote the low nibbles",
+    ),
+    (
+        "ane_ffn_weights_gguf_int4_inputs ane_ffn_weights_gguf_int4_intermediate ane_moe_weights_gguf_int4",
+        "output",
+        "each lane merges high nibbles into its own four bytes; a previous dispatch wrote the low nibbles",
+    ),
+    (
+        "ane_moe_join_shared",
+        "output",
+        "each thread adds the gated shared expert to its own token and channel pairs",
+    ),
+    (
+        "ane_ffn_oqh_row_scale_inputs ane_ffn_oqh_row_scale_intermediate",
+        "row_scale",
+        "one thread per row updates its scale; earlier segments of the row ran in separate dispatches",
+    ),
+    (
         "hyper_connection_combine hyper_connection_combine_f32 loop_adapter_* ngram_embedding_conv*"
         " stream_mix stream_mix_f32",
         "streams",
