@@ -464,12 +464,12 @@ void prefillInt8Rule() {
               !sameScratch(plan.scratchSize(), {gguf_prefill_int8_table_bytes(k, plan.storageRows()),
                                                 gguf_int8_tiles_sums_bytes(k, plan.storageRows()), 0, 0}))))
           broke("int8 prefill tile rule", family, cores, plan.workload());
-        // The affine ones of these alone do not read their rows by row tiles.
-        const LinearInput rowTiles = tile != LinearTile::GgufPrefillInt8          ? LinearInput::Plain
-                                     : p == &q80 || p == &lookup || p == &half ? LinearInput::Int8Tiles
-                                     : p == &scaled                            ? LinearInput::Int8Tiles64
-                                                                               : LinearInput::Plain;
-        if (plan.int8Input() != rowTiles)
+        const LinearInput expectedInt8 = tile != LinearTile::GgufPrefillInt8         ? LinearInput::Plain
+                                         : p == &af4 || p == &af5                   ? LinearInput::Int8
+                                         : p == &q80 || p == &lookup || p == &half ? LinearInput::Int8Tiles
+                                         : p == &scaled                            ? LinearInput::Int8Tiles64
+                                                                                   : LinearInput::Plain;
+        if (plan.int8Input() != expectedInt8)
           broke("the int8 rows a producer may write", family, cores, plan.workload());
         if (off.configuration().tile != bf16Tile || (tile == bf16Tile && off.configuration() != plan.configuration()))
           broke("int8 activations off keep the bf16 plans", family, cores, off.workload());
