@@ -1446,7 +1446,7 @@ std::vector<FamilyFacts> familyFacts() {
                      .kvFormats = layout.kvFormats});
   });
   facts.push_back({.family = NemoChonk::family, .experts = true, .recurrentState = true,
-                   .sparseKv = true, .denseFfn = true, .aneSplit = false, .contextTokens = NemoChonk::maximumContext,
+                   .sparseKv = true, .denseFfn = true, .aneSplit = true, .contextTokens = NemoChonk::maximumContext,
                    .maximumContextTokens = NemoChonk::maximumContext, .activations = "bf16",
                    .kvFormats = kv::kElementFormats | kv::formatBit(kv::Format::Q4)});
   return facts;

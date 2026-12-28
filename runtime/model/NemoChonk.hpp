@@ -6,6 +6,7 @@
 #include "model/ExpertStoreStats.hpp"
 #include "model/GgufImage.hpp"
 #include "model/WeightSource.hpp"
+#include "ops/AneFfn.hpp"
 #include "ops/PagedKv.hpp"
 
 #include <array>
@@ -50,6 +51,21 @@ struct OmlxWeightStats final {
   uint64_t expertWordsBytes = 0;
   uint64_t slotStride = 0;
   uint32_t expertLayers = 0;
+};
+
+struct NemoAneOptions final {
+  bool enabled = true;
+  ops::AneFfn::Precision weights = ops::AneFfn::Precision::Int8;
+};
+
+struct NemoAneStatus final {
+  bool active = false;
+  bool stopped = false;
+  std::string reason;
+  uint32_t minimumRows = 0;
+  uint64_t commands = 0;
+  uint64_t evaluations = 0;
+  double milliseconds = 0.0;
 };
 
 struct NemoExpertStreaming final {
@@ -110,9 +126,10 @@ public:
             uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
             NemoExpertStreaming expertStreaming = {},
             std::optional<std::filesystem::path> draftDirectory = std::nullopt,
-            kv::Format kvFormat = kv::Format::Int8);
+            kv::Format kvFormat = kv::Format::Int8, NemoAneOptions aneOptions = {});
   ~NemoChonk();
   WeightMemory &weightMemory() noexcept;
+  [[nodiscard]] NemoAneStatus aneStatus() const;
   [[nodiscard]] kv::Format kvFormat() const noexcept;
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept;
   [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const;

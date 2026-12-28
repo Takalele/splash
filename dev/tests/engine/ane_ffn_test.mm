@@ -16,6 +16,8 @@
 #include "ops/AneFfn.hpp"
 #include "ops/AneFfnMeasurement.hpp"
 #include "ops/AneMoe.hpp"
+#include "ops/AneNemoChonk.hpp"
+#include "ops/HybridText.hpp"
 #include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
 
@@ -1446,8 +1448,153 @@ void aneMoeSuite(MetalBackend &backend, const Linear &linear) {
   section("AneMoe MoE integration: skipShared + ANE shared expert matches GPU-only MoE within bound");
 }
 
+void aneNemoSuite(MetalBackend &backend) {
+  constexpr uint32_t kH = WIDE_WIDTH, kI = LATENT_HIDDEN, kFullMix = 18432u;
+  constexpr uint32_t kAneOff = AneNemoChonk::kMixerAneOffset, kAneW = AneNemoChonk::kMixerAneWidth;
+  const auto makeTrellisText = [&](uint32_t code, uint32_t n, uint32_t k) {
+    std::uniform_real_distribution<float> scaleDist(0.0005f, 0.002f);
+    const uint32_t rotIn = std::min<uint32_t>(TRELLIS_ROTATION_MAX, k & -k);
+    const uint32_t wordsPerTile = trellis_words(code);
+    std::vector<uint32_t> words(uint64_t{n} * k / 256 * wordsPerTile);
+    for (uint32_t &w : words) w = rng();
+    std::vector<uint32_t> interleaved(words.size());
+    for (size_t base = 0; base < words.size(); base += 4 * wordsPerTile)
+      for (uint32_t word = 0; word < wordsPerTile; ++word)
+        for (uint32_t tile = 0; tile < 4; ++tile)
+          interleaved[base + word * 4 + tile] = words[base + tile * wordsPerTile + word];
+    std::vector<uint32_t> signs((n + k) / 32);
+    for (uint32_t &s : signs) s = rng();
+    std::vector<float> scales(n);
+    for (float &s : scales) s = scaleDist(rng);
+    TextMatrix tm;
+    tm.values = upload(backend, interleaved);
+    tm.outputs = n;
+    tm.inputs = k;
+    tm.scales = upload(backend, scales);
+    tm.signs = upload(backend, signs);
+    tm.trellisCode = code;
+    tm.trellisRotIn = rotIn;
+    return tm;
+  };
+  // 2 mixers + 2 shared experts in exact NemoChonk oQh v2 Trellis t6 dimensions (H=3072, I=4096, mix=18432).
+  std::vector<TextMatrix> mixerMats, upMats, downMats;
+  for (int i = 0; i < 2; ++i) {
+    mixerMats.push_back(makeTrellisText(TrellisT6, kFullMix, kH));
+    upMats.push_back(makeTrellisText(TrellisT6, kI, kH));
+    downMats.push_back(makeTrellisText(TrellisT6, kH, kI));
+  }
+  std::vector<AneNemoMixer> mixers;
+  std::vector<AneNemoShared> shared;
+  for (int i = 0; i < 2; ++i) {
+    mixers.push_back({&mixerMats[i], kAneOff, kAneW});
+    shared.push_back({&upMats[i], &downMats[i]});
+  }
+  if (const char *why = AneNemoChonk::unsupported(mixers, shared))
+    fail(std::string("AneNemoChonk rejected NemoChonk oQh v2 Trellis: ") + why);
+
+  HybridText text(backend, AneNemoChonk::kMaximumRows, 4096);
+  for (const AneNemoChonk::Precision prec : {AneNemoChonk::Precision::Int8, AneNemoChonk::Precision::Int4}) {
+    const uint64_t planned = AneNemoChonk::plannedBytes(mixers, shared, prec);
+    AneNemoChonk split(backend, mixers, shared, nullptr, prec);
+    if (split.allocatedBytes() > planned)
+      fail("AneNemoChonk allocated " + std::to_string(split.allocatedBytes()) + " > planned " +
+           std::to_string(planned));
+    const double err = split.verify(text, mixers, shared);
+    std::cout << "  AneNemoChonk (oQh v2 Trellis t6, " << AneFfn::precisionName(prec) << "): " << 100.0 * err
+              << "% RMS from GPU (" << double(split.allocatedBytes()) / (1024.0 * 1024.0) << " MiB, planned "
+              << double(planned) / (1024.0 * 1024.0) << " MiB)\n";
+    if (prec == AneNemoChonk::Precision::Int8) {
+      // Test 4096-row double-slice execution (both slots in parallel) + idle release/restore.
+      constexpr uint32_t kBigRows = AneNemoChonk::kMaximumRows;
+      const MetalBuffer inBuf = test::sharedBuffer(backend, uint64_t{kBigRows} * kH * 2u);
+      const MetalBuffer mixRef = test::sharedBuffer(backend, uint64_t{kBigRows} * kFullMix * 2u);
+      const MetalBuffer mixOut = test::sharedBuffer(backend, uint64_t{kBigRows} * kFullMix * 2u);
+      const MetalBuffer shRef = test::sharedBuffer(backend, uint64_t{kBigRows} * kH * 2u);
+      const MetalBuffer shOut = test::sharedBuffer(backend, uint64_t{kBigRows} * kH * 2u);
+      std::uniform_real_distribution<float> u(-1.5f, 1.5f);
+      auto *ip = static_cast<uint16_t *>(inBuf.contents());
+      for (uint64_t i = 0; i < uint64_t{kBigRows} * kH; ++i) ip[i] = floatToBf16(u(rng));
+      // GPU reference at 4096 rows
+      {
+        CommandGraph gpu;
+        text.project(gpu, mixerMats[0], inBuf, mixRef, kBigRows);
+        std::memcpy(text.input.contents(), inBuf.contents(), uint64_t{kBigRows} * kH * 2u);
+        text.dense(gpu, upMats[0], downMats[0], kBigRows);
+        run(backend, gpu);
+        std::memcpy(shRef.contents(), text.update.contents(), uint64_t{kBigRows} * kH * 2u);
+      }
+      // ANE 4096-row double-slice
+      std::memset(mixOut.contents(), 0, mixOut.sizeBytes());
+      std::memset(shOut.contents(), 0, shOut.sizeBytes());
+      {
+        CommandGraph graph;
+        if (!split.begin()) fail("AneNemoChonk 4096 begin failed");
+        TextMatrix gpuLead = mixerMats[0];
+        gpuLead.outputs = kAneOff;
+        split.launchMixer(graph, 0, inBuf, kBigRows);
+        text.projectStrided(graph, gpuLead, inBuf, mixOut, kBigRows, kFullMix, 0u);
+        split.finishMixer(graph, mixOut, kFullMix);
+        split.addShared(graph, 0, inBuf, kBigRows);
+        split.joinShared(graph, shOut);
+        static_cast<void>(split.commit(graph, {}).wait());
+        if (!split.finish()) fail("AneNemoChonk 4096 finish failed: " + split.reason());
+      }
+      const auto rmsErr = [&](const MetalBuffer &got, const MetalBuffer &ref, uint64_t count) {
+        double d2 = 0.0, m2 = 0.0;
+        const auto *g = contents<uint16_t>(got), *r = contents<uint16_t>(ref);
+        for (uint64_t i = 0; i < count; ++i) {
+          const float gv = bf16ToFloat(g[i]), rv = bf16ToFloat(r[i]);
+          if (!std::isfinite(gv)) fail("AneNemoChonk 4096 non-finite output");
+          const double d = double(gv) - double(rv);
+          d2 += d * d;
+          m2 += double(rv) * double(rv);
+        }
+        return std::sqrt(d2 / m2);
+      };
+      const double mErr = rmsErr(mixOut, mixRef, uint64_t{kBigRows} * kFullMix);
+      const double sErr = rmsErr(shOut, shRef, uint64_t{kBigRows} * kH);
+      std::cout << "  AneNemoChonk 4096 rows double-slice: mixer " << 100.0 * mErr << "% RMS, shared "
+                << 100.0 * sErr << "% RMS (" << split.served().evaluations << " evals)\n";
+      if (!(mErr <= 0.05) || !(sErr <= 0.05))
+        fail("AneNemoChonk 4096 error too high: mixer=" + std::to_string(100.0 * mErr) + "%, shared=" +
+             std::to_string(100.0 * sErr) + "%");
+      // Measure real GPU-only vs GPU+ANE mixer time (4096 rows)
+      auto timeOp = [&](auto &&fn) {
+        fn(); // warmup
+        const auto t0 = AwakeClock::now();
+        for (int it = 0; it < 3; ++it) fn();
+        return millisecondsSince(t0) / 3.0;
+      };
+      const double gpuMixMs = timeOp([&] {
+        CommandGraph g;
+        text.project(g, mixerMats[0], inBuf, mixRef, kBigRows);
+        run(backend, g);
+      });
+      const double aneMixMs = timeOp([&] {
+        CommandGraph g;
+        static_cast<void>(split.begin());
+        TextMatrix gpuLead = mixerMats[0];
+        gpuLead.outputs = kAneOff;
+        split.launchMixer(g, 0, inBuf, kBigRows);
+        text.projectStrided(g, gpuLead, inBuf, mixOut, kBigRows, kFullMix, 0u);
+        split.finishMixer(g, mixOut, kFullMix);
+        static_cast<void>(split.commit(g, {}).wait());
+        static_cast<void>(split.finish());
+      });
+      std::cout << "  AneNemoChonk GDP mixer (18432x3072, 4096 rows): GPU-only " << gpuMixMs << " ms vs GPU+ANE "
+                << aneMixMs << " ms (" << 100.0 * (gpuMixMs - aneMixMs) / gpuMixMs << "% faster)\n";
+      if (!split.release()) fail("AneNemoChonk idle release returned false");
+      split.restore();
+      if (split.retired()) fail("AneNemoChonk retired after restore: " + split.reason());
+    }
+  }
+  section("AneNemoChonk: oQh v2 Trellis t6 GDP mixer + clamped-ReLU^2 shared expert pass verify() in int8/int4, "
+          "4096-row double-slice, and idle release/restore");
+}
+
 void split(MetalBackend &backend) {
   const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
+  aneNemoSuite(backend);
   aneMoeSuite(backend, linear);
   const Model mlx = mlxModel(backend), gguf = ggufModel(backend);
   takes(mlx, gguf);

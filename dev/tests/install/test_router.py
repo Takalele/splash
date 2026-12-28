@@ -1038,6 +1038,64 @@ class LauncherTest(unittest.TestCase):
             self.assertTrue(launches[-1][1]["cache_preserving_reasoning"])
             models.close()
 
+    def test_lazy_failed_load_logs_and_resets_state(self):
+        from io import StringIO
+        from unittest import mock
+
+        from install import launcher
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bad = router.Installed("bad/one", root / "bad")
+            bad2 = router.Installed("bad/two", root / "bad2")
+            good = router.Installed("good/three", root / "good")
+            own_record = root / "own.json"
+            launches = []
+
+            def spawn(installed, socket_path, record_path):
+                launches.append(installed.model)
+                if installed.model.startswith("bad/"):
+                    raise launcher.LauncherError(f"cannot prepare {installed.model}")
+                proc = mock.Mock()
+                proc.pid = 300 + len(launches)
+                proc.poll.return_value = None
+                Path(record_path).write_text(
+                    json.dumps({"pid": proc.pid, "phase": "ready"}),
+                    encoding="utf-8",
+                )
+                return proc
+
+            models = router.Models(
+                spawn,
+                lambda: [bad, bad2, good],
+                root / "m.sock",
+                root / "m.json",
+                own_record,
+                default_model=good,
+            )
+            buf = StringIO()
+            with mock.patch("sys.stderr", buf):
+                with self.assertRaises(router.SwitchFailed):
+                    models.acquire("bad/one")
+                # Failed lazy load must log the error, clear loaded state, and not trap the router.
+                self.assertIn("Failed to load bad/one", buf.getvalue())
+                self.assertIsNone(models.loaded)
+                self.assertFalse(models.ready)
+                self.assertFalse(models.closed)
+                self.assertEqual(json.loads(own_record.read_text())["phase"], "ready")
+                # A second failing model must not try to fall back to the first failed model.
+                with self.assertRaises(router.SwitchFailed):
+                    models.acquire("bad/two")
+                self.assertEqual(launches, ["bad/one", "bad/two"])
+                self.assertFalse(models.closed)
+                self.assertIsNone(models.loaded)
+                # Loading a valid model afterwards succeeds cleanly.
+                models.acquire("good/three")
+                models.release()
+                self.assertTrue(models.ready)
+                self.assertEqual(models.loaded, good)
+            models.close()
+
 
 if __name__ == "__main__":
     unittest.main()

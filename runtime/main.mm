@@ -340,8 +340,9 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                : ResidentModel::requiredBytes(context, lanes, q8Trunk, startupExpertBytes, externalDraft, hasVision,
                                               resources.kvFormat);
     const auto result = admit(bytes, [&] {
-      target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
-                                               lanes, quantizeTrunk, expertStreaming, draftDir, resources.kvFormat);
+      target = std::make_unique<ResidentModel>(
+          backend, resources.modelRoot / "target", context, core.maxImagePatches, lanes, quantizeTrunk, expertStreaming,
+          draftDir, resources.kvFormat, model::NemoAneOptions{resources.aneFfn.enabled, resources.aneFfn.weights});
     });
     if (!result)
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
@@ -372,6 +373,11 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   MemoryControl control(governor, backend, loop);
   loop.serveStatus([&] {
     const bool healthy = backend.healthy();
+    const model::NemoAneStatus ns = target->aneStatus();
+    const AneFfnSnapshot aneSnap{
+        ns.active ? (ns.stopped ? AneFfnSnapshot::State::Stopped : AneFfnSnapshot::State::Split)
+                  : AneFfnSnapshot::State::Off,
+        ns.reason, 0.0, ns.minimumRows, ns.commands, ns.evaluations, ns.milliseconds};
     return runtimeStatusJson({.engine = loop.statusSnapshot(),
                               .resourceWait = loop.resourceWaitSnapshot(),
                               .weights = loop.weightsSnapshot(),
@@ -382,6 +388,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                               .metalFailureReason = healthy ? std::string{} : backend.unhealthyReason(),
                               .pipelinesCreatedWhileServing = backend.pipelinesCreatedWhileServing(),
                               .memoryGovernor = governor.snapshot(),
+                              .aneFfn = aneSnap,
                               .thermalState = queryThermalState(),
                               .loopMaxTickMilliseconds = transport.maxTickMilliseconds(),
                               .streamedExperts = target->expertStoreStats()});

@@ -1,5 +1,9 @@
 #include "model/NemoChonk.hpp"
 
+#include "AwakeClock.hpp"
+#include "StderrLine.hpp"
+#include "ops/AneNemoChonk.hpp"
+
 #include "metal/abi/DraftAttention.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Sampling.h"
@@ -1330,13 +1334,15 @@ private:
 // Coordinates idle release/restore across trunk WeightImages and streamed experts.
 class NemoWeightMemory final : public WeightMemory {
 public:
-  NemoWeightMemory(WeightImages &storage, std::shared_ptr<LatentExpertStore> store) noexcept
-      : storage_(storage), store_(std::move(store)) {}
+  NemoWeightMemory(WeightImages &storage, std::shared_ptr<LatentExpertStore> store,
+                   ops::AneNemoChonk *ane = nullptr) noexcept
+      : storage_(storage), store_(std::move(store)), ane_(ane) {}
 
   [[nodiscard]] bool released() const noexcept override {
     return storage_.released() || (store_ && store_->released());
   }
   void release(WeightRelease how = WeightRelease::Discard) override {
+    if (ane_) static_cast<void>(ane_->release());
     if (store_) store_->release(how);
     storage_.release(how);
   }
@@ -1344,7 +1350,8 @@ public:
     if (storage_.released() || storage_.writing()) {
       if (!storage_.restore(admit)) return false;
     }
-    if (store_ && store_->released()) return store_->restore(admit);
+    if (store_ && store_->released() && !store_->restore(admit)) return false;
+    if (ane_) ane_->restore();
     return true;
   }
   [[nodiscard]] bool writing() const noexcept override { return storage_.writing(); }
@@ -1355,6 +1362,7 @@ public:
 private:
   WeightImages &storage_;
   std::shared_ptr<LatentExpertStore> store_;
+  ops::AneNemoChonk *ane_ = nullptr;
 };
 
 struct NemoDraftConfig final {
@@ -2610,9 +2618,13 @@ struct NemoChonk::Impl final {
   MetalBuffer dflashLengths, dflashPendingBuf, capturedHiddenBuf;
   std::array<uint32_t, 4> interiorTapPackedIndices{};
 
+  std::unique_ptr<ops::AneNemoChonk> ane;
+  std::string aneReason;
+  bool pendingAneCommand = false;
+
   Impl(MetalBackend &device, const std::filesystem::path &directory, uint32_t window, uint32_t rows,
        uint32_t imagePatches, uint32_t laneCount, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
-       std::optional<std::filesystem::path> draftDirectory, kv::Format kvFmt)
+       std::optional<std::filesystem::path> draftDirectory, kv::Format kvFmt, NemoAneOptions aneOptions)
       : backend(device),
         storage(device, {},
                 !std::getenv("SPLASH_IDLE_IMAGES") ||
@@ -3009,7 +3021,48 @@ struct NemoChonk::Impl final {
       dflashSelector.treeCaps = shared(backend, treeRows * 4u, "dflash sel tree caps");
     }
 
-    weightMem = std::make_unique<NemoWeightMemory>(storage, expertStore);
+    if (aneOptions.enabled && capacity >= ops::AneNemoChonk::kMinimumRows && !ops::AneNemoChonk::unavailable()) {
+      std::vector<ops::AneNemoMixer> aneMixers;
+      std::vector<ops::AneNemoShared> aneShared;
+      for (const auto &l : weights.layers) {
+        if (l.mixer) {
+          if (const auto *d = std::get_if<Delta>(&l.mixer->attention);
+              d && d->decayBeta.values && d->input.outputs == 18432u && d->input.isTrellis())
+            aneMixers.push_back({&d->input, ops::AneNemoChonk::kMixerAneOffset, ops::AneNemoChonk::kMixerAneWidth});
+        }
+        if (l.ffn && l.ffn->shortcut && l.ffn->up.isTrellis() && l.ffn->down.isTrellis())
+          aneShared.push_back({&l.ffn->up, &l.ffn->down});
+      }
+      if (!aneMixers.empty() && !aneShared.empty()) {
+        if (const char *why = ops::AneNemoChonk::unsupported(aneMixers, aneShared)) {
+          aneReason = why;
+          logLine("The GPU runs NemoChonk prefill alone: ", why, ".");
+        } else {
+          try {
+            const auto started = AwakeClock::now();
+            auto split = std::make_unique<ops::AneNemoChonk>(backend, aneMixers, aneShared, nullptr, aneOptions.weights);
+            const double err = capacity >= ops::AneNemoChonk::kMaxSingleRows
+                                   ? split->verify(text, aneMixers, aneShared)
+                                   : 0.0;
+            ane = std::move(split);
+            logLine("Neural Engine NemoChonk prefill split: ", aneMixers.size(), " GDP mixers (", ane->mixerWidth(),
+                    " ch) + ", aneShared.size(), " shared experts (", ane->sharedIntermediate(), " ch) in ",
+                    ops::AneFfn::precisionName(aneOptions.weights), " on chunks of ", ane->minimumRows(), "..",
+                    ops::AneNemoChonk::kMaximumRows, " rows (", std::fixed, std::setprecision(1),
+                    double(ane->allocatedBytes()) / (1024.0 * 1024.0), " MiB, error ", std::setprecision(2),
+                    100.0 * err, "%, set up in ", millisecondsSince(started) / 1000.0, " s).");
+          } catch (const std::exception &error) {
+            if (!backend.healthy()) throw;
+            aneReason = error.what();
+            logWarning("Neural Engine NemoChonk split refused (", error.what(), "); the GPU runs prefill alone.");
+          }
+        }
+      }
+    } else if (!aneOptions.enabled) {
+      aneReason = "disabled by --disable-ane";
+    }
+
+    weightMem = std::make_unique<NemoWeightMemory>(storage, expertStore, ane.get());
     const uint32_t paddedRows = ops::DenseLinear::paddedRows(rows);
     prevReadouts = shared(backend, uint64_t{numLanes} * rowBytes, "previous target readouts");
     batchReadout = shared(backend, uint64_t{paddedRows} * rowBytes, "batch target readouts");
@@ -3470,12 +3523,29 @@ struct NemoChonk::Impl final {
       }
     };
     const bool isPrefillStep = phase == Phase::Prefill;
+    const bool useAne = isPrefillStep && ane && ane->splits(totalRows) && ane->begin();
+    const uint32_t aneSliceEvals = totalRows > ops::AneNemoChonk::kMaxSingleRows ? 2u : 1u;
+    uint32_t aneMixerIdx = 0;
+    uint32_t aneSharedIdx = 0;
     auto runMixer = [&](const Mixer &m) {
       if (const auto *d = std::get_if<Delta>(&m.attention)) {
         if (d->decayBeta.values) {
-          text.projectStrided(graph, d->input, text.input, text.delta.packed, totalRows, GDP_PACKED_WIDTH, 0u);
-          text.projectStrided(graph, d->decayBeta, text.input, text.delta.packed, totalRows, GDP_PACKED_WIDTH,
-                              GDP_PACKED_BETA_OFFSET);
+          const bool trellisMixer = d->input.outputs == 18432u && d->input.isTrellis();
+          const bool splitDelta = useAne && trellisMixer && ane->remainingEvaluations() >= aneSliceEvals;
+          if (splitDelta) {
+            ane->launchMixer(graph, aneMixerIdx, text.input, totalRows);
+            ops::TextMatrix gpuLead = d->input;
+            gpuLead.outputs = ops::AneNemoChonk::kMixerAneOffset;
+            text.projectStrided(graph, gpuLead, text.input, text.delta.packed, totalRows, GDP_PACKED_WIDTH, 0u);
+            text.projectStrided(graph, d->decayBeta, text.input, text.delta.packed, totalRows, GDP_PACKED_WIDTH,
+                                GDP_PACKED_BETA_OFFSET);
+            ane->finishMixer(graph, text.delta.packed, GDP_PACKED_WIDTH);
+          } else {
+            text.projectStrided(graph, d->input, text.input, text.delta.packed, totalRows, GDP_PACKED_WIDTH, 0u);
+            text.projectStrided(graph, d->decayBeta, text.input, text.delta.packed, totalRows, GDP_PACKED_WIDTH,
+                                GDP_PACKED_BETA_OFFSET);
+          }
+          if (trellisMixer) ++aneMixerIdx;
         } else {
           text.project(graph, d->input, text.input, text.delta.packed, totalRows);
         }
@@ -3533,21 +3603,76 @@ struct NemoChonk::Impl final {
       if (layer.ffn && layer.ffn->shortcut && layer.ffn->shortcut->weights.stream) {
         const auto &ffn = *layer.ffn;
         const auto &rw = ffn.shortcut->weights;
+        const bool trellisShared = ffn.up.isTrellis() && ffn.down.isTrellis();
+        const uint32_t sIdx = trellisShared ? aneSharedIdx++ : 0u;
         // Shortcut MoE reads the pre-mixer residual, so routing runs first and
-        // SSD expert loads overlap with this layer's mixer and shared FFN.
+        // SSD expert loads overlap with this layer's mixer GPU projections.
+        // Host-step `beside` blocks allow GPU dispatches only (no shared-event
+        // signals/waits), so ANE mixer launch/finish and ANE shared-expert
+        // launch/join sit immediately outside `addLoad`.
         text.routedPrepare(graph, rw, totalRows);
+        const Delta *splitMixerDelta = nullptr;
+        if (layer.mixer) {
+          if (const auto *d = std::get_if<Delta>(&layer.mixer->attention);
+              d && d->decayBeta.values && d->input.outputs == 18432u && d->input.isTrellis()) {
+            if (useAne && ane->remainingEvaluations() >= aneSliceEvals) {
+              splitMixerDelta = d;
+              if (!inputReady) emitRead(layer.mixer->reader, text.input);
+              inputReady = false;
+              ane->launchMixer(graph, aneMixerIdx++, text.input, totalRows);
+            }
+          }
+        }
+        bool ranDeltaRest = false;
         rw.stream->addLoad(graph, rw.streamLayer, totalRows, isPrefillStep, text.routesBuffer(), text.tileDescsBuffer(),
                            [&] {
-                             if (layer.mixer) {
+                             if (splitMixerDelta) {
+                               ops::TextMatrix gpuLead = splitMixerDelta->input;
+                               gpuLead.outputs = ops::AneNemoChonk::kMixerAneOffset;
+                               text.projectStrided(graph, gpuLead, text.input, text.delta.packed, totalRows,
+                                                   GDP_PACKED_WIDTH, 0u);
+                               text.projectStrided(graph, splitMixerDelta->decayBeta, text.input, text.delta.packed,
+                                                   totalRows, GDP_PACKED_WIDTH, GDP_PACKED_BETA_OFFSET);
+                               ranDeltaRest = true;
+                             } else if (layer.mixer) {
                                const auto &m = *layer.mixer;
                                if (!inputReady) emitRead(m.reader, text.input);
                                inputReady = false;
                                runMixer(m);
                              }
-                             if (!inputReady) emitRead(ffn.reader, text.input);
-                             text.dense(graph, ffn.up, ffn.down, totalRows);
                            });
-        text.routedExecute(graph, rw, totalRows);
+        if (ranDeltaRest) {
+          const auto &m = *layer.mixer;
+          ane->finishMixer(graph, text.delta.packed, GDP_PACKED_WIDTH);
+          const bool canBatchDelta =
+              batch.size() > 1 &&
+              std::ranges::all_of(batch, [&](const LaneSubmit &it) { return lanes[it.lane].batchRows <= 8; });
+          if (canBatchDelta) {
+            std::array<ops::DeltaBatchLane, 8> deltaLanes{};
+            for (size_t i = 0; i < batch.size(); ++i) {
+              auto &L = lanes[batch[i].lane];
+              deltaLanes[i] = {&L.states.at(stateIndex), L.batchRowOffset, L.batchRows, L.pending != 0};
+            }
+            ops::DeltaProduct::addBatch(graph, splitMixerDelta->weights, {deltaLanes.data(), batch.size()},
+                                        sliceDelta(0, totalRows), totalRows);
+          } else {
+            for (const auto &item : batch) {
+              auto &L = lanes[item.lane];
+              const auto laneDelta = sliceDelta(L.batchRowOffset, L.batchRows);
+              ops::DeltaProduct::add(graph, splitMixerDelta->weights, L.states.at(stateIndex), laneDelta, L.batchRows,
+                                     L.pending != 0);
+            }
+          }
+          ++stateIndex;
+          text.project(graph, splitMixerDelta->output, text.delta.output, text.update, totalRows);
+          pendingWriter = &m.writer;
+        }
+        if (!inputReady) emitRead(ffn.reader, text.input);
+        const bool useAneShared = useAne && trellisShared && ane->remainingEvaluations() >= aneSliceEvals;
+        if (useAneShared) ane->addShared(graph, sIdx, text.input, totalRows);
+        else text.dense(graph, ffn.up, ffn.down, totalRows);
+        text.routedExecute(graph, rw, totalRows, useAneShared);
+        if (useAneShared) ane->joinShared(graph, text.update);
         pendingWriter = &ffn.writer;
         continue;
       }
@@ -3560,8 +3685,21 @@ struct NemoChonk::Impl final {
       if (layer.ffn) {
         const auto &ffn = *layer.ffn;
         if (!inputReady) emitRead(ffn.reader, text.input);
-        text.dense(graph, ffn.up, ffn.down, totalRows);
-        if (ffn.shortcut) text.routed(graph, ffn.shortcut->weights, totalRows, isPrefillStep);
+        if (ffn.shortcut) {
+          const bool trellisShared = ffn.up.isTrellis() && ffn.down.isTrellis();
+          const uint32_t sIdx = trellisShared ? aneSharedIdx++ : 0u;
+          const bool useAneShared = useAne && trellisShared && ane->remainingEvaluations() >= aneSliceEvals;
+          if (useAneShared) {
+            ane->addShared(graph, sIdx, text.input, totalRows);
+            text.routed(graph, ffn.shortcut->weights, totalRows, isPrefillStep, true);
+            ane->joinShared(graph, text.update);
+          } else {
+            text.dense(graph, ffn.up, ffn.down, totalRows);
+            text.routed(graph, ffn.shortcut->weights, totalRows, isPrefillStep);
+          }
+        } else {
+          text.dense(graph, ffn.up, ffn.down, totalRows);
+        }
         pendingWriter = &ffn.writer;
       }
     }
@@ -3721,7 +3859,10 @@ struct NemoChonk::Impl final {
       }
     }
 
-    auto ticket = backend.submitCommandAsync(graph.command(), std::move(completion));
+    const bool aneRan = useAne && ane->hasPendingJobs();
+    pendingAneCommand = aneRan;
+    auto ticket = aneRan ? ane->commit(graph, std::move(completion))
+                         : backend.submitCommandAsync(graph.command(), std::move(completion));
     for (const auto &item : batch) lanes[item.lane].used += lanes[item.lane].batchRows;
     return ticket;
   }
@@ -3729,12 +3870,25 @@ struct NemoChonk::Impl final {
 
 NemoChonk::NemoChonk(MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
                      uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
-                     std::optional<std::filesystem::path> draftDirectory, kv::Format kvFormat)
+                     std::optional<std::filesystem::path> draftDirectory, kv::Format kvFormat,
+                     NemoAneOptions aneOptions)
     : impl_(std::make_unique<Impl>(backend, directory, context, chunk, imagePatches, lanes, quantizeTrunk,
-                                   expertStreaming, std::move(draftDirectory), kvFormat)) {}
+                                   expertStreaming, std::move(draftDirectory), kvFormat, aneOptions)) {}
 
 NemoChonk::~NemoChonk() = default;
 WeightMemory &NemoChonk::weightMemory() noexcept { return *impl_->weightMem; }
+NemoAneStatus NemoChonk::aneStatus() const {
+  if (!impl_->ane) return {.reason = impl_->aneReason};
+  const bool stopped = impl_->ane->retired();
+  const ops::AneNemoChonk::Served &s = impl_->ane->served();
+  return {.active = true,
+          .stopped = stopped,
+          .reason = stopped ? impl_->ane->reason() : impl_->aneReason,
+          .minimumRows = impl_->ane->minimumRows(),
+          .commands = s.commands,
+          .evaluations = s.evaluations,
+          .milliseconds = s.milliseconds};
+}
 kv::Format NemoChonk::kvFormat() const noexcept { return impl_->kvFormat; }
 std::span<ElasticPool *const> NemoChonk::pools() noexcept { return impl_->elasticPools; }
 std::optional<ExpertStoreStats> NemoChonk::expertStoreStats() const {
@@ -3919,6 +4073,9 @@ void NemoChonk::commit(uint32_t acceptedProposals, uint32_t laneIndex, bool copy
 }
 
 void NemoChonk::finishStep(uint32_t laneIndex, bool copyLogits) {
+  if (std::exchange(impl_->pendingAneCommand, false) && impl_->ane && !impl_->ane->finish()) {
+    throw std::runtime_error("ANE NemoChonk prefill split failed: " + impl_->ane->reason());
+  }
   auto &L = impl_->laneAt(laneIndex);
   if (!L.batchRows) return;
   const auto *srcReadout = static_cast<const uint8_t *>(impl_->batchReadout.contents()) +

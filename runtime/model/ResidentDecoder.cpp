@@ -530,14 +530,15 @@ uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes, bool q
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                                  uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk,
                                  NemoExpertStreaming expertStreaming,
-                                 std::optional<std::filesystem::path> draftDirectory, kv::Format kvFormat)
+                                 std::optional<std::filesystem::path> draftDirectory, kv::Format kvFormat,
+                                 NemoAneOptions aneOptions)
     : lanes_(lanes),
       commandRows_(std::clamp(context, 32u, expertStreaming.memoryBytes ? kStreamedRows : kRows)),
       pages_(NemoChonk::poolPageCount(context, lanes)),
       maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
       liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
       model_(backend, directory, context, commandRows_, imagePatches, lanes, quantizeTrunk, expertStreaming,
-             std::move(draftDirectory), kvFormat),
+             std::move(draftDirectory), kvFormat, aneOptions),
       laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
 }

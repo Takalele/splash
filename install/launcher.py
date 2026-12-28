@@ -292,7 +292,8 @@ def _prepare_local_model(args, locks, *, installed=None, models_root=None):
             refusal = json.loads(output)
             message, kind = refusal["message"], refusal["kind"]
         except (ValueError, TypeError, KeyError):
-            raise LauncherError("local model preparation failed") from None
+            detail = f": {output}" if output else f" (exit code {failed})"
+            raise LauncherError(f"local model preparation failed{detail}") from None
         raise LauncherError(
             message, kind, subject=f"cannot prepare {args.model_dir or args.model}"
         )

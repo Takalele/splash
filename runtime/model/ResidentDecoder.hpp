@@ -46,8 +46,9 @@ public:
                   uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false,
                   NemoExpertStreaming expertStreaming = {},
                   std::optional<std::filesystem::path> draftDirectory = std::nullopt,
-                  kv::Format kvFormat = kv::Format::Int8);
+                  kv::Format kvFormat = kv::Format::Int8, NemoAneOptions aneOptions = {});
   ~ResidentDecoder() override;
+  [[nodiscard]] NemoAneStatus aneStatus() const { return model_.aneStatus(); }
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;
   void suspend(uint64_t id) override;

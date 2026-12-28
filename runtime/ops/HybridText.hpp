@@ -160,8 +160,10 @@ public:
                      uint32_t rows) const;
   void dense(metal::CommandGraph &graph, const TextMatrix &up, const TextMatrix &down, uint32_t rows) const;
   void routedPrepare(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
-  void routedExecute(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
-  void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false) const;
+  void routedExecute(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows,
+                     bool replaceUpdate = false) const;
+  void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false,
+              bool replaceUpdate = false) const;
   [[nodiscard]] const metal::MetalBuffer &routesBuffer() const noexcept { return routes_; }
   [[nodiscard]] const metal::MetalBuffer &tileDescsBuffer() const noexcept { return tileDescs_; }
   void attention(metal::CommandGraph &graph, const SparseWeights &weights, const SparseHistory &cache,

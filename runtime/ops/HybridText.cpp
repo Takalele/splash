@@ -545,7 +545,8 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
   }
 }
 
-void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
+void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows,
+                               bool replaceUpdate) const {
   const uint32_t count = rows * LATENT_ROUTES;
   const bool anyTrellis = w.expandTrellis.active() || w.contractTrellis.active();
   if (anyTrellis) {
@@ -715,7 +716,9 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
     }
   }
   graph.add("latent_combine", {expertOut_, scales_, w.norm, latent_}, {rows, 1, 1});
-  if (rows <= 8 && w.up.inputs % 8 == 0) {
+  if (replaceUpdate) {
+    project(graph, w.up, latent_, update, rows);
+  } else if (rows <= 8 && w.up.inputs % 8 == 0) {
     project(graph, w.up, latent_, update, rows, false, TextEpilogue::Add);
   } else {
     project(graph, w.up, latent_, routedOut_, rows);
@@ -723,10 +726,11 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
   }
 }
 
-void HybridText::routed(CommandGraph &graph, const LatentWeights &w, uint32_t rows, bool isPrefill) const {
+void HybridText::routed(CommandGraph &graph, const LatentWeights &w, uint32_t rows, bool isPrefill,
+                        bool replaceUpdate) const {
   routedPrepare(graph, w, rows);
   if (w.stream) w.stream->addLoad(graph, w.streamLayer, rows, isPrefill, routes_, tileDescs_);
-  routedExecute(graph, w, rows);
+  routedExecute(graph, w, rows, replaceUpdate);
 }
 
 void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const SparseHistory &cache,

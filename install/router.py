@@ -800,7 +800,7 @@ class Models:
         be."""
         with self._condition:
             self.target = installed
-        self._change(installed, fallback=None)
+        self._change(installed, fallback=None, log_failure=False)
 
     def acquire(self, name):
         """Hold the loaded server for a request that names `name`, switching
@@ -849,7 +849,7 @@ class Models:
             # while those that come wait for it.
             while self._active:
                 self._condition.wait()
-            previous = self.loaded
+            previous = self.loaded if self.ready else None
         self._change(goal, fallback=previous, hold=True)
 
     def release(self):
@@ -864,7 +864,7 @@ class Models:
                 self._condition.wait()
             return self.ready
 
-    def _change(self, installed, *, fallback, hold=False):
+    def _change(self, installed, *, fallback, hold=False, log_failure=True):
         """Stop the loaded server and start `installed`'s, held for the
         request that asked for it with `hold`; on failure start `fallback`'s,
         where there is another, and raise the failure."""
@@ -878,6 +878,16 @@ class Models:
             except SwitchFailed as error:
                 failure = error
             if fallback is None or fallback.model == installed.model:
+                with self._condition:
+                    self.loaded = None
+                    self._loaded_signature = None
+                    self.ready = False
+                if log_failure:
+                    diagnostics.print_line(
+                        f"Failed to load {installed.model}: {failure}",
+                        error=True,
+                    )
+                    serve_record.ready(self._own_record)
                 raise failure
             diagnostics.print_line(
                 f"Switch to {installed.model} failed: {failure}; "
@@ -1393,6 +1403,10 @@ def _spawner(
         if installed.local_source:
             import contextlib
 
+            per_model = active_overrides.for_model(installed.model)
+            for prep_dest in ("draft_model", "mmproj", "lora", "language_only"):
+                if prep_dest in per_model:
+                    setattr(served, prep_dest, copy.copy(per_model[prep_dest]))
             served.model_dir = installed.link
             target_root = active_overrides.models_dir_for(installed.model) or getattr(
                 args, "models_dir", None

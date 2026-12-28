@@ -1264,9 +1264,7 @@ RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--ple-file-cache": None,
     "--state-format": None,
     "--cached-states": None,
-    "--disable-ane": True,
     "--recalibrate-ane": None,
-    "--ane-weights": None,
     "--moe-topk": None,
 }
 
