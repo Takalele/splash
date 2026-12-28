@@ -146,6 +146,11 @@ Pass the complete model folder, not the skeleton alone. For local images, add
 As with other [local models](#local-model-files), keep the draft in the Hub cache
 or pass its folder with `--draft-model`.
 
+On supported Macs, the Neural Engine can share long prompt batches with the GPU.
+It takes the mixer gate and shared expert; the latent experts stay on the GPU.
+Use `--disable-ane` to compare GPU-only prefill. The native context is 256K;
+[YaRN](server.md#memory-and-context) changes answers even on shorter prompts.
+
 The routed experts stay in memory; `--expert-memory` does not stream Edge0 packs.
 The FP8 n-gram table stays on disk. Leave `--ple-memory` at `auto` or set a cache
 size, not `off`. A local SSD avoids a network round trip for uncached rows.

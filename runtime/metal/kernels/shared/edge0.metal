@@ -17,7 +17,7 @@ inline float edge0_q8(device const uchar *w, device const Input4 *x, uint width,
 }
 
 // D is shared within a group. Skip groups this token did not visit; column calibration precedes both
-// expert projections. The shared slice is not a latent expert, but has the same identity route map.
+// expert projections. Exclude an ANE-owned shared slice until joinShared adds it after the GPU combine.
 kernel void edge0_d(device const bfloat4 *input [[buffer(0)]], device const uchar *d [[buffer(1)]],
                     device const uint *labels [[buffer(2)]], device const uint *selected [[buffer(3)]],
                     device const float *inverse [[buffer(4)]], device float *projected [[buffer(5)]],
@@ -27,7 +27,8 @@ kernel void edge0_d(device const bfloat4 *input [[buffer(0)]], device const ucha
   uint column = tile.x * EDGE0_SIMDGROUPS + sg;
   uint token = p.first_row + tile.z;
   uint first = token * EDGE0_ROUTES;
-  if (column == 0 && tile.y == 0 && lane < EDGE0_ROUTES) route_rows[first + lane] = first + lane;
+  if (column == 0 && tile.y == 0 && lane < EDGE0_ROUTES)
+    route_rows[first + lane] = p.skip_shared && lane == EDGE0_TOP_K ? ~0u : first + lane;
   if (!simd_any(labels[selected[first + min(lane, EDGE0_TOP_K - 1)]] == tile.y)) return;
 
   uint row = tile.y * p.latent + column;

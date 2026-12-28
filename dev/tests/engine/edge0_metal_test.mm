@@ -85,7 +85,7 @@ struct Expert {
   }
 };
 
-void check(metal::MetalBackend &backend, uint32_t latent, bool nv, uint32_t rows) {
+void check(metal::MetalBackend &backend, uint32_t latent, bool nv, uint32_t rows, bool skipShared = false) {
   constexpr uint32_t hidden = 2560, ff = 640, experts = 512, groups = 8, top = 10, routes = 11;
   constexpr uint32_t ids[top] = {511, 305, 8, 92, 0, 17, 44, 153, 222, 403};
   std::mt19937 rng(35591);
@@ -119,6 +119,7 @@ void check(metal::MetalBackend &backend, uint32_t latent, bool nv, uint32_t rows
   }
 
   ops::MoeBuffers b{};
+  b.skipShared = skipShared;
   auto &s = b.scratch;
   b.input = buffer(rows * hidden * 2);
   s.selectedExperts = buffer(rows * routes * 4);
@@ -134,7 +135,7 @@ void check(metal::MetalBackend &backend, uint32_t latent, bool nv, uint32_t rows
   auto *output = static_cast<uint16_t *>(s.expertOutput.contents());
   constexpr uint16_t untouched = 0x7fc0;
   std::fill_n(output, rows * routes * hidden, untouched);
-  std::fill_n(order, rows * routes, ~0u);
+  std::fill_n(order, rows * routes, 0xdeadbeefu);
   std::array<Row, 3> samples;
   for (Row &sample : samples) {
     sample.resize(hidden);
@@ -147,16 +148,47 @@ void check(metal::MetalBackend &backend, uint32_t latent, bool nv, uint32_t rows
       weights[t * routes + k] = (k + 1) / 55.0f;
     }
   }
+  ops::BlockMoeWeights block;
+  block.edge0 = std::make_shared<ops::Edge0Weights>(w);
+  const auto plane = [&](ops::QuantizedSegment &segment, uint32_t n, uint32_t k) {
+    std::vector<uint8_t> native(n * k / 32 * 34);
+    uint8_t *dst = native.data();
+    Matrix m = matrix(dst, ref::Q80, n, k, rng);
+    const auto packed = ref::repack(ref::Q80, native, n, k, nullptr);
+    const auto upload = [&](const std::vector<uint8_t> &data) {
+      auto storage = buffer(data.size());
+      std::memcpy(storage.contents(), data.data(), data.size());
+      return storage;
+    };
+    segment = ops::QuantizedSegment::planes(ref::Q80, n, k, upload(packed.w0), {}, upload(packed.meta));
+    return m;
+  };
+  const Matrix gate = plane(block.gate.shared, ff, hidden), up = plane(block.up.shared, ff, hidden),
+               down = plane(block.down.shared, hidden, ff);
+  const auto plan = ops::MoE::plan({.hiddenSize = hidden, .experts = experts, .expertsPerToken = top,
+                                    .expertIntermediateSize = ff, .router = ops::MoeRouter::Softmax,
+                                    .sharedSlices = 1, .sharedGate = true, .edge0Latent = latent}, rows, {});
   metal::CommandGraph graph;
-  ops::addEdge0Experts(graph, b, w, rows);
+  ops::MoE::addExpertOutputs(graph, b, block, plan);
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
 
   for (uint32_t r = 0; r < rows * routes; ++r) {
-    require(order[r] == r, "Edge0 route map is not the identity");
+    require(order[r] == (skipShared && r % routes == top ? ~0u : r), "Edge0 routed an ANE-owned shared slice twice");
     require(weights[r] == (r % routes + 1) / 55.0f, "Edge0 changed a routing weight");
-    if (r % routes == top)
+    if (r % routes != top) continue;
+    if (skipShared) {
       require(std::all_of(output + r * hidden, output + (r + 1) * hidden, [](uint16_t v) { return v == untouched; }),
-              "Edge0 overwrote the shared expert");
+              "GPU computed the ANE-owned shared expert");
+      continue;
+    }
+    const auto bf = [](double x) { return test::bf16ToFloat(test::floatToBf16(float(x))); };
+    const Row &x = samples[(r / routes) % samples.size()];
+    Row g = gate.apply(x), u = up.apply(x);
+    for (uint32_t j = 0; j < ff; ++j) g[j] = bf(bf(g[j]) / (1.0 + std::exp(-double(bf(g[j])))) * bf(u[j]));
+    const Row expected = down.apply(g);
+    for (uint32_t j = 0; j < hidden; ++j)
+      require(std::abs(test::bf16ToFloat(output[r * hidden + j]) - expected[j]) <= test::ulpBf16(expected[j]) + 3e-5,
+              "Edge0 shared expert disagrees with native Q8_0 rows");
   }
   for (uint32_t sample = 0; sample < rows && sample < samples.size(); ++sample) {
     for (uint32_t i = 0; i < top; ++i) {
@@ -186,10 +218,10 @@ int main(int argc, char **argv) {
   try {
     require(argc == 2, "usage: edge0-metal METALLIB");
     metal::MetalBackend backend(argv[1]);
-    check(backend, 1280, false, ops::kEdge0ChunkRows + 1);
+    check(backend, 1280, false, ops::kEdge0ChunkRows + 1, true);
     check(backend, 1280, true, 1);
-    check(backend, 1792, false, 1);
-    check(backend, 1792, true, 3);
+    check(backend, 1792, false, 5);
+    check(backend, 1792, true, 3, true);
     std::cout << "edge0-metal: PASS\n";
     return 0;
   } catch (const std::exception &error) {

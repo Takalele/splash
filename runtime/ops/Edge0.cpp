@@ -29,7 +29,7 @@ void addEdge0Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   constexpr metal::DispatchSize threads{EDGE0_SIMDGROUPS * 32, 1, 1};
   for (uint32_t first = 0; first < rows; first += kEdge0ChunkRows) {
     const uint32_t count = std::min(rows - first, kEdge0ChunkRows);
-    const Edge0Params params{first, latent, nvfp4};
+    const Edge0Params params{first, latent, nvfp4, buffers.skipShared};
     graph.add("edge0_d", {buffers.input, d, labels, s.selectedExperts, nvfp4 ? labels : inverse, s.groupedInput,
                           s.routeRows}, params, {latent / EDGE0_SIMDGROUPS, EDGE0_GROUPS, count}, threads);
     graph.add("edge0_gate_up", {s.groupedInput, experts, labels, s.selectedExperts, s.expertIntermediate}, params,

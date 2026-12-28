@@ -51,9 +51,9 @@ void validate(const BlockMoeWeights &weights, MoeShape shape) {
         shape.routerInputs() != hidden || shape.router != MoeRouter::Softmax || !shape.sharedGate)
       throw std::invalid_argument("Edge0 experts do not match the MoE plan");
     const auto shared = [](const QuantizedSegment &w, uint32_t n, uint32_t k, std::string_view name) {
-      requireShape(w, n, k, Layout::Rows, name);
+      requireShape(w, n, k, Layout::Planes, name);
       if (w.formatId != GGUF_FMT_Q80) throw std::invalid_argument(std::string(name) + " is not Q8_0");
-      requireBytes(w.plane0, uint64_t{n} * QuantizedSegment::rowBytes(w.formatId, k), name);
+      requireSegmentPlanes(w, name);
     };
     shared(weights.gate.shared, intermediate, hidden, "Edge0 shared gate");
     shared(weights.up.shared, intermediate, hidden, "Edge0 shared up");
@@ -548,14 +548,17 @@ void MoE::addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers
   if (weights.edge0) {
     const uint32_t rows = plan.rows();
     addEdge0Experts(graph, buffers, *weights.edge0, rows);
+    if (buffers.skipShared) return;
     // Each simdgroup computes one column of four rows. The last route takes the unweighted shared output.
     const auto &scratch = buffers.scratch;
     constexpr metal::DispatchSize threads{32 * EDGE0_SIMDGROUPS, 1, 1};
     const uint32_t groups = (rows + 3) / 4;
     graph.add("edge0_shared_gate_up",
-              {buffers.input, weights.gate.shared.plane0, weights.up.shared.plane0, scratch.expertIntermediate},
+              {buffers.input, weights.gate.shared.plane0, weights.gate.shared.meta, weights.up.shared.plane0,
+               weights.up.shared.meta, scratch.expertIntermediate},
               rows, {EDGE0_INTERMEDIATE / EDGE0_SIMDGROUPS, groups, 1}, threads);
-    graph.add("edge0_shared_down", {scratch.expertIntermediate, weights.down.shared.plane0, scratch.expertOutput},
+    graph.add("edge0_shared_down",
+              {scratch.expertIntermediate, weights.down.shared.plane0, weights.down.shared.meta, scratch.expertOutput},
               rows, {EDGE0_HIDDEN / EDGE0_SIMDGROUPS, groups, 1}, threads);
     return;
   }

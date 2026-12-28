@@ -18,8 +18,9 @@ struct Edge0Params {
   uint32_t first_row;
   uint32_t latent;
   uint32_t nvfp4;
+  uint32_t skip_shared;
 };
-static_assert(sizeof(Edge0Params) == 12, "Edge0 parameters are 12 bytes on both sides");
+static_assert(sizeof(Edge0Params) == 16, "Edge0 parameters are 16 bytes on both sides");
 
 // Each expert is a gate matrix, an up matrix and a down matrix. IQ4_NL and NVFP4 have the same down row size.
 constexpr uint32_t edge0_gate_row_bytes(uint32_t latent, bool nvfp4) {
