@@ -5,6 +5,7 @@
 #include "metal/abi/MoE.h"
 #include "metal/abi/TrellisMoe.h"
 #include "ops/BufferExtent.hpp"
+#include "ops/Edge0.hpp"
 #include "ops/Trellis.hpp"
 
 #include <algorithm>
@@ -42,6 +43,22 @@ void validate(const BlockMoeWeights &weights, MoeShape shape) {
   }
   if (shape.selectionBias)
     requireBytes(weights.selectionBias, uint64_t{shape.experts} * sizeof(float), "MoE selection bias");
+  if (shape.edge0Latent || weights.edge0) {
+    if (!weights.edge0 || !shape.edge0Latent || weights.edge0->latent != shape.edge0Latent || weights.stream ||
+        hidden != EDGE0_HIDDEN || intermediate != EDGE0_INTERMEDIATE || shape.experts != EDGE0_EXPERTS ||
+        shape.expertsPerToken != EDGE0_TOP_K || shape.routesPerToken() != EDGE0_ROUTES ||
+        shape.routerInputs() != hidden || shape.router != MoeRouter::Softmax || !shape.sharedGate)
+      throw std::invalid_argument("Edge0 experts do not match the MoE plan");
+    const auto shared = [](const QuantizedSegment &w, uint32_t n, uint32_t k, std::string_view name) {
+      requireShape(w, n, k, Layout::Rows, name);
+      if (w.formatId != GGUF_FMT_Q80) throw std::invalid_argument(std::string(name) + " is not Q8_0");
+      requireBytes(w.plane0, uint64_t{n} * QuantizedSegment::rowBytes(w.formatId, k), name);
+    };
+    shared(weights.gate.shared, intermediate, hidden, "Edge0 shared gate");
+    shared(weights.up.shared, intermediate, hidden, "Edge0 shared up");
+    shared(weights.down.shared, hidden, intermediate, "Edge0 shared down");
+    return;
+  }
   requireBytes(weights.expertScales, uint64_t{3} * shape.experts * sizeof(float), "MoE expert scales");
   if (!weights.slots) throw std::invalid_argument("MoE routed experts have no slots");
   requireBytes(weights.slotTable, uint64_t{shape.experts} * sizeof(uint32_t), "MoE slot table");
@@ -89,11 +106,20 @@ MoeWorkspace workspaceFor(MoeShape shape, uint32_t rows, uint32_t tileRows, cons
   if (!shape.valid())
     throw std::invalid_argument("invalid MoE workspace shape");
   const uint64_t routes = uint64_t{rows} * shape.routesPerToken();
+  // The router's fp32 scores live in the grouped input until the expert passes overwrite them.
+  const uint64_t scoreBytes = uint64_t{rows} * shape.routerWidth() * sizeof(float);
+  if (shape.edge0Latent) {
+    const uint64_t sharedBytes = tableBytes(shape.expertIntermediateSize, rows);
+    return {.selectedExpertsBytes = routes * sizeof(uint32_t),
+            .routingWeightsBytes = routes * sizeof(float),
+            .routeRowsBytes = routes * sizeof(uint32_t),
+            .groupedInputBytes = std::max(scoreBytes, edge0GroupedBytes(rows, shape.edge0Latent)),
+            .expertIntermediateBytes = std::max(edge0IntermediateBytes(rows), sharedBytes),
+            .expertOutputBytes = tableBytes(shape.hiddenSize, routes)};
+  }
   const uint32_t tiles = moeMaximumTiles(rows, shape, tileRows);
   // A last tile's matmul may read up to tileRows - 1 rows past its live ones.
   const uint64_t matmulRows = routes + tileRows - 1;
-  // The router's fp32 scores live in the grouped input until the gather overwrites them.
-  const uint64_t scoreBytes = uint64_t{rows} * shape.routerWidth() * sizeof(float);
   // A trellis block's passes rotate their grouped rows into it, with the rows' block sums.
   const uint64_t groupedBytes = shape.trellisExperts ? trellisGroupedBytes(shape, rows, tileRows)
                                 : inPlace            ? 0
@@ -341,7 +367,7 @@ namespace {
 bool combinesShared(const MoePlan &plan, const BlockMoeWeights &weights, const MoeBuffers &buffers) {
   const MoeConfig config = plan.configuration();
   return config.downColumnTiles > 1 && !buffers.lanes && plan.shape().sharedSlices && !weights.sharedLora &&
-         !int8Runs(plan, weights).down;
+         !weights.edge0 && !int8Runs(plan, weights).down;
 }
 
 MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, const MoeBuffers &buffers) {
@@ -483,13 +509,14 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   const MoeScratch &scratch = buffers.scratch;
   for (const MoeScratchField &field : kMoeScratchFields)
     requireBytes(scratch.*field.buffer, required.*field.bytes, field.name);
-  const MoeGroupParams group = groupParams(plan, weights, buffers);
-  const uint32_t lanes = group.lanes;
+  const uint32_t lanes = buffers.lanes;
   if (lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("a MoE step has more lanes than a batch");
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
   MoE::addRoutes(graph, routerInput, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
                  plan.configuration().router);
+  if (weights.edge0) return;
+  const MoeGroupParams group = groupParams(plan, weights, buffers);
   // The grouping writes the passes' grids too, of live tiles alone: threadgroups that return at once still cost time.
   // It puts a streamed block's absent experts last and copies the slot table into expertSlots.
   metal::BufferList grouping{scratch.selectedExperts, scratch.tileDescriptors, scratch.tileCount, scratch.groupedRoutes,
@@ -514,6 +541,20 @@ void MoE::addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
 // The experts a streamed block's load brought, after addResident; every expert of a block without loads.
 void MoE::addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers,
                            const BlockMoeWeights &weights, const MoePlan &plan) {
+  if (weights.edge0) {
+    const uint32_t rows = plan.rows();
+    addEdge0Experts(graph, buffers, *weights.edge0, rows);
+    // Each simdgroup computes one column of four rows. The last route takes the unweighted shared output.
+    const auto &scratch = buffers.scratch;
+    constexpr metal::DispatchSize threads{32 * EDGE0_SIMDGROUPS, 1, 1};
+    const uint32_t groups = (rows + 3) / 4;
+    graph.add("edge0_shared_gate_up",
+              {buffers.input, weights.gate.shared.plane0, weights.up.shared.plane0, scratch.expertIntermediate},
+              rows, {EDGE0_INTERMEDIATE / EDGE0_SIMDGROUPS, groups, 1}, threads);
+    graph.add("edge0_shared_down", {scratch.expertIntermediate, weights.down.shared.plane0, scratch.expertOutput},
+              rows, {EDGE0_HIDDEN / EDGE0_SIMDGROUPS, groups, 1}, threads);
+    return;
+  }
   const MoeGroupParams group = groupParams(plan, weights, buffers);
   if (weights.gate.routed.isTrellis()) {
     // The same kernels run every range, so there is no alternate to prepare.

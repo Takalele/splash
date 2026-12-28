@@ -43,7 +43,7 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "install"
 
-from . import assembly, families, hub, models, paths, upstream
+from . import assembly, edge0, families, hub, models, paths, upstream
 from .models import ModelError
 
 __all__ = ["ModelError", "prepare_local_model"]
@@ -65,7 +65,8 @@ def prepare_local_model(
     lie beside it; or a directory whose root holds an MLX model (config.json,
     tokenizer files and a safetensors checkpoint) or else GGUF targets of
     one name, the name's whole file before its split parts, beside any
-    vision projector named mmproj.
+    vision projector named mmproj. An Edge0 directory holds model.json,
+    model-skeleton.gguf and its embedding and expert files.
     draft: the directory of a DFlash2 draft (config.json and safetensors
     weights) trained for the target's family. Without one, the draft
     released for the family is taken from the Hugging Face cache
@@ -288,15 +289,24 @@ def _inspect(target, mmproj, language_only, scratch):
                 )
             return repo, inspected
         directory, names = target, _gguf_in(repo.files)
+        available = repo.files
     elif target.is_file():
         if not target.name.endswith(".gguf"):
             raise ModelError(
                 "it is not a GGUF file; a target is a GGUF file or a model directory"
             )
+        if target.name == edge0.PLE:
+            raise ModelError(f"{edge0.PLE} is an Edge0 embedding; pass its directory")
         directory, names = target.parent, _split_parts(target)
+        available = None
     else:
         raise ModelError("it does not exist")
     files = {name: directory / name for name in names}
+    if names == [edge0.SKELETON]:
+        companions = edge0.COMPANIONS | edge0.SCALES
+        if available is None:
+            available = {n for n in companions if (directory / n).is_file()}
+        files.update((n, directory / n) for n in companions & available)
     projector = None
     if mmproj:
         if mmproj.name in files:

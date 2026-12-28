@@ -84,8 +84,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         case TargetSource::Gguf: {
-          GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
-                                  experts, options.weights);
+          GgufTargetLoader loader(backend, images, findTargetGgufs(directory, layout.edge0Latent != 0),
+                                  ggufTargetPlan(layout), table, experts, options.weights);
           if (splitHead) loader.splitHead();
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }

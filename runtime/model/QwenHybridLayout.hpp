@@ -111,6 +111,9 @@ struct QwenTargetDimensions {
   uint32_t expertIntermediateSize = 0;
   // Zero for hiddenSize, which the router reads in any case.
   uint32_t expertInputSize = 0;
+  // Edge0 routes at full width, with a separate D/U projection per expert group.
+  uint32_t edge0Latent = 0;
+  bool edge0Nvfp4 = false;
   ops::ExpertActivation expertActivation = ops::ExpertActivation::SwiGlu;
   ops::MoeRouter moeRouter = ops::MoeRouter::Softmax;
   uint32_t sharedExpertSlices = 1;
@@ -194,7 +197,8 @@ struct QwenTargetDimensions {
             .gateSoftcap = expertGateSoftcap,
             .upSoftcap = expertUpSoftcap,
             .routerInputSize = expertInputSize ? hiddenSize : 0,
-            .activation = expertActivation};
+            .activation = expertActivation,
+            .edge0Latent = edge0Latent};
   }
   // Rounded, so that a factor taken as a context over the native window serves that context.
   [[nodiscard]] uint32_t servedContextTokens(const RopeScaling &scaling) const noexcept {

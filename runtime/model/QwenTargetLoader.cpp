@@ -90,6 +90,13 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
                                   uint32_t block) {
   ops::BlockMoeWeights ffn;
   ffn.router = readFloatSegment(file, "router");
+  if (target.edge0Latent) {
+    ffn.gate.shared = readFloatSegment(file, "shared-expert-gate");
+    ffn.up.shared = readFloatSegment(file, "shared-expert-up");
+    ffn.down.shared = readFloatSegment(file, "shared-expert-down");
+    ffn.sharedScalarGate = readQuantizedSegment(file, "shared-expert-scalar-gate");
+    return ffn;
+  }
   if (!experts.store) {
     if (target.moeBlockShape().gated()) ffn.gate.routed = readQuantizedSegment(file, "experts-gate", target.experts);
     ffn.up.routed = readQuantizedSegment(file, "experts-up", target.experts);

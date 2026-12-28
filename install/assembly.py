@@ -16,6 +16,8 @@ The paths an assembly links, and what reads each:
                          the engine's model-check names a tower's prefixes)
   target/<name>.gguf     the GGUF target, or the parts of a split one
                          (GgufTarget.cpp findTargetGgufs)
+  target/model.json      Edge0's manifest, beside its skeleton, embedding,
+                         latent projections, experts and scales
   tokenizer/config.json  the same configuration again, from which the
                          server's AutoTokenizer.from_pretrained chooses the
                          tokenizer class
@@ -50,7 +52,7 @@ import tempfile
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from . import families, gguf, hub, models
+from . import edge0, families, gguf, hub, models
 
 # What the name of a component selection begins with (component_link).
 COMPONENTS = "components-"
@@ -413,11 +415,15 @@ def vocabulary(path: Path) -> int:
 
 
 def _metadata_inputs(files):
-    """The assembly paths of the GGUF files the derived metadata comes from,
-    in order: the target, then the vision projector."""
-    targets = [
-        n for n in sorted(files) if n.startswith("target/") and n.endswith(".gguf")
-    ]
+    """Metadata sources in order: the target and any manifest, then the projector."""
+    if "target/" + edge0.MANIFEST in files:
+        # The PLE file is neither a GGUF part nor a source of metadata. The
+        # skeleton alone cannot distinguish builds using different experts.
+        targets = ["target/" + edge0.SKELETON, "target/" + edge0.MANIFEST]
+    else:
+        targets = [
+            n for n in sorted(files) if n.startswith("target/") and n.endswith(".gguf")
+        ]
     return targets + ([GGUF_VISION] if GGUF_VISION in files else [])
 
 
@@ -454,7 +460,10 @@ def derived_metadata(models_root: Path, files, records):
     derive = [inputs[0]] + ([files[GGUF_VISION]] if GGUF_VISION in files else [])
 
     def write(stage):
-        contents = gguf.derived_files(*derive)
+        manifest = files.get("target/" + edge0.MANIFEST)
+        contents = gguf.derived_files(
+            *derive, edge0=edge0.model_name(manifest) if manifest else None
+        )
         # A source written while it was read no longer has its record's times.
         current = [
             file_record(path, source)

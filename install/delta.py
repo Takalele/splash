@@ -9,7 +9,7 @@ import os
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 
-from . import hub, models
+from . import edge0, hub, models
 
 # The bytes compared of a tensor; one no larger is fetched whole.
 WINDOW = 64 << 10
@@ -27,8 +27,10 @@ def update(repo, name, reserve=0) -> bool:
     blobs = hub.folder(repo.name) / "blobs"
     if not models.is_hex_digest(digest, 64) or (blobs / digest).exists():
         return False
+    if not name.endswith(FORMATS) or name == edge0.PLE:
+        return False
     copy = cached_copy(repo, name)
-    if copy is None or not name.endswith(FORMATS):
+    if copy is None:
         return False
     commit, path = copy
     try:

@@ -227,6 +227,7 @@ public:
   // Gate, up and down planes, then the experts' scales; a fused ffn_gate_up_exps holds each
   // expert's gate rows, then its up rows.
   void routedExperts(const std::string &prefix, uint64_t experts, uint64_t width, uint64_t hidden) {
+    if (geometry_.edge0Latent) return; // The routed weights and their scales live in the separate pack.
     const std::string fusedName = prefix + "ffn_gate_up_exps.weight", gateName = prefix + "ffn_gate_exps.weight",
                       upName = prefix + "ffn_up_exps.weight", downName = prefix + "ffn_down_exps.weight";
     const bool gated = geometry_.moeBlockShape().gated(), unfused = !gated || !file_.find(fusedName);
@@ -266,6 +267,18 @@ public:
 
   // Each slice runs as an expert of its own: rows of gate and up, column windows of down.
   void sharedExpert(const std::string &prefix, uint32_t slices, uint64_t width, uint64_t hidden) {
+    if (geometry_.edge0Latent) {
+      const auto q8Rows = [&](const std::string &name, uint64_t rows, uint64_t columns) {
+        const GgufTensor *tensor = find(name, [](uint32_t type) { return imageFormat(type) == GGUF_FMT_Q80; });
+        if (!tensor) return;
+        if (tensor->rows() != rows || tensor->columns() != columns) throw GgufError("unexpected shape for " + name);
+        copiedRows(*tensor, storedRowBytes(*tensor));
+      };
+      q8Rows(prefix + "ffn_gate_shexp.weight", width, hidden);
+      q8Rows(prefix + "ffn_up_shexp.weight", width, hidden);
+      q8Rows(prefix + "ffn_down_shexp.weight", hidden, width);
+      return;
+    }
     projection(prefix + "ffn_gate_shexp.weight", slices * width, hidden);
     projection(prefix + "ffn_up_shexp.weight", slices * width, hidden);
     projection(prefix + "ffn_down_shexp.weight", hidden, width, {}, slices);
@@ -569,7 +582,7 @@ std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions
   images.push_back(embedding.finish());
   if (options.streamTable && g.streamsTokenTable && problems.empty())
     images.back().streamedRows = tableRows(file, tokens, g.hiddenSize);
-  if (g.pleWidth()) {
+  if (g.pleWidth() && !g.edge0Latent) {
     const std::string table = "per_layer_token_embd.weight";
     Builder b(file, g, problems, "ple.bin", g.pleLayer, kTableImageType, options);
     b.storedTable(table, g.pleHeadDimension);

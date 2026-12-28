@@ -1304,6 +1304,17 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
     if (draft) dflashLayout = readDraftLayout(draft, layout);
   }, *target);
+  if (stated(config, @"edge0")) {
+    auto *flash = std::get_if<Qwen4ExpLayout>(&*target);
+    if (targetSource != TargetSource::Gguf || !flash || flash->family != "Qwen3.8-Flash-Next" || flash->experts != 512)
+      throw std::invalid_argument("Edge0 requires the complete Qwen3.8-Flash-Next GGUF skeleton");
+    const std::string pack = requireString(config, @"edge0", "Edge0 model name");
+    if (pack == "edge0-120b-q3k" || pack == "edge0-120b-fp4") flash->edge0Latent = 1280;
+    else if (pack == "edge0-145b-q3k" || pack == "edge0-145b-fp4") flash->edge0Latent = 1792;
+    else throw std::invalid_argument("unsupported Edge0 pack: " + pack);
+    flash->edge0Nvfp4 = pack.ends_with("-fp4");
+    flash->loraAdapters = false;
+  }
   if (draft && stated(draft, @"quantization_config")) {
     NSDictionary *quantization = requireObject(draft, @"quantization_config", "draft quantization_config");
     if (!std::holds_alternative<MuseGlimmerLayout>(*target) ||
@@ -1631,9 +1642,9 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
     const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint);
     if (descriptor.targetSource == TargetSource::Gguf) {
       if (!targetHeaders) throw std::invalid_argument("a GGUF target is checked with its headers");
-      const OpenGguf headers(findTargetGgufs(*targetHeaders), SourceContents::Headers);
       const gguf::WeightModes modes = std::visit(
           [&](const auto &layout) {
+            const OpenGguf headers(findTargetGgufs(*targetHeaders, layout.edge0Latent != 0), SourceContents::Headers);
             const GgufTargetPlan plan = ggufTargetPlan(layout);
             return gguf::weightModes(
                 [&](const gguf::PlanOptions &options) { return plan.images(headers.file(), options); },

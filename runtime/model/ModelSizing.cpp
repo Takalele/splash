@@ -1,6 +1,8 @@
 #include "model/ModelSizing.hpp"
 
 #include "model/DraftCheckpoint.hpp"
+#include "model/Edge0.hpp"
+#include "model/Edge0Ple.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
@@ -30,7 +32,7 @@ uint64_t loadedBytes(std::span<const gguf::Image> images) {
 template <class Layout, class Plan>
 StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::PlanOptions streams,
                                 uint32_t layerImages) {
-  streams.streamExperts = streams.streamExperts && layout.ffnKind == QwenFfnKind::SparseMoe;
+  streams.streamExperts = streams.streamExperts && layout.ffnKind == QwenFfnKind::SparseMoe && !layout.edge0Latent;
   StreamableWeights result{.tableName = layout.streamsTokenTable ? "token table" : "PLE table",
                            .tableLoads = layout.streamsTokenTable};
   std::vector<gguf::Image> streamed;
@@ -47,8 +49,10 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
   result.loadedBytes = loadedBytes(streamed);
   for (const gguf::Image &image : streamed)
     if (image.streamedRows) {
-      result.tableBytes =
-          loadedBytes(plan({.streamExperts = streams.streamExperts, .weights = streams.weights})) - result.loadedBytes;
+      result.tableBytes = layout.edge0Latent
+                              ? image.streamedRows->rows * image.streamedRows->rowBytes
+                              : loadedBytes(plan({.streamExperts = streams.streamExperts, .weights = streams.weights})) -
+                                    result.loadedBytes;
       const SparseRowStoreOptions rows = streamedTableRows(layout);
       const uint32_t rowBytes = image.streamedRows->rowBytes;
       result.tableRowBytes = rowBytes;
@@ -82,12 +86,24 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
       [&](const auto &layout) {
         const std::filesystem::path directory = root / "target";
         if (descriptor.targetSource == TargetSource::Gguf) {
-          const OpenGguf target(findTargetGgufs(directory));
+          const OpenGguf target(findTargetGgufs(directory, layout.edge0Latent != 0));
           const GgufTargetPlan plan = ggufTargetPlan(layout);
-          return targetWeights(
+          if (layout.edge0Latent && !streams.streamTable)
+            throw WeightStoreError("Edge0 requires a streaming PLE cache (--ple-memory auto)");
+          StreamableWeights weights = targetWeights(
               layout,
-              [&](gguf::PlanOptions options) { return plan.images(target.file(), readingValues(options)); },
+              [&](gguf::PlanOptions options) {
+                auto images = plan.images(target.file(), readingValues(options));
+                if (layout.edge0Latent) {
+                  const OpenGguf ple({directory / "ple-fp8.gguf"});
+                  images.push_back(edge0PleImage(ple.file(), layout.pleLayer, layout.pleHeadDimension));
+                }
+                return images;
+              },
               streams, plan.layerImages);
+          if (layout.edge0Latent)
+            weights.loadedBytes += edge0WeightBytes(directory, layout.edge0Latent, layout.edge0Nvfp4);
+          return weights;
         }
         const SafetensorsCheckpoint checkpoint(directory, SourceContents::Files, &descriptor.oqh);
         const SafetensorsTargetPlan plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);

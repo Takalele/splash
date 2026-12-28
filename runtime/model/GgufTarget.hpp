@@ -14,11 +14,16 @@
 #include "model/QwenHybridLayout.hpp"
 #include "model/TargetImages.hpp"
 
+namespace splash::ops {
+struct Edge0Weights;
+}
+
 namespace splash::model {
 
 // The one GGUF of a target directory, or every part of a split one
 // (NAME-0000K-of-0000N.gguf, K = 1..N) in split order.
-[[nodiscard]] std::vector<std::filesystem::path> findTargetGgufs(const std::filesystem::path &directory);
+[[nodiscard]] std::vector<std::filesystem::path> findTargetGgufs(const std::filesystem::path &directory,
+                                                                 bool edge0 = false);
 
 // The images, from a GGUF's metadata with what streams: the layers' first.
 struct GgufTargetPlan final {
@@ -44,12 +49,16 @@ public:
   // None when the table loads.
   [[nodiscard]] std::optional<StreamedTable> streamTable() const;
   [[nodiscard]] const GgufFile &file() const noexcept { return planned_->source.file(); }
+  [[nodiscard]] const GgufFile &pleFile() const noexcept { return planned_->ple ? planned_->ple->file() : file(); }
+  [[nodiscard]] std::vector<ops::Edge0Weights> loadEdge0(const QwenTargetDimensions &layout,
+                                                        std::vector<WeightFileRecord> &records);
   [[nodiscard]] const std::optional<GgufRotation> &rotation() const noexcept { return file().rotation(); }
 
 private:
   struct Planned {
     explicit Planned(const std::vector<std::filesystem::path> &paths) : source(paths) {}
     OpenGguf source;
+    std::optional<OpenGguf> ple;
     std::vector<gguf::Image> images;
   };
   GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images, std::shared_ptr<Planned> planned,

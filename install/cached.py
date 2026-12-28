@@ -28,7 +28,10 @@ def suggested():
 def candidates(name, files, suggested_models):
     """The model IDs the repository's cached files may install as: one for
     each GGUF target held whole, else the repository itself."""
-    from . import upstream
+    from . import edge0, upstream
+
+    if edge0.SKELETON in files and edge0.MANIFEST in files:
+        return [name]  # The repository names the build, not a :skeleton variant.
 
     def selects(model_id, target):
         """Whether model_id selects exactly target's files."""

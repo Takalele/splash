@@ -215,12 +215,14 @@ USER_DEFINED_TOKEN = 4
 UNUSED_TOKEN = 5
 
 
-def derived_files(target, vision=None):
+def derived_files(target, vision=None, *, edge0=None):
     """DERIVED_FILES' contents, from a target GGUF and its vision projector."""
     metadata = Metadata(target)
     # A projector's tensors state sizes its metadata does not.
     config = model_config(
-        metadata, None if vision is None else Metadata(vision, tensors=True)
+        metadata,
+        None if vision is None else Metadata(vision, tensors=True),
+        edge0=edge0,
     )
     return {"config.json": models.json_bytes(config), **tokenizer_files(metadata)}
 
@@ -395,10 +397,12 @@ def text_architecture(metadata):
     return arch
 
 
-def model_config(metadata, vision=None):
+def model_config(metadata, vision=None, *, edge0=None):
     """The configuration of the target metadata describes, in the keys and the shape of
     its family's own config.json."""
     arch = text_architecture(metadata)
+    if edge0 is not None and arch != "qwen4exp":
+        raise ModelError(f"{edge0} needs a qwen4exp GGUF skeleton, found {arch}")
     architecture = ARCHITECTURES[arch]
     fields = {
         "hidden_size": "embedding_length",
@@ -429,6 +433,8 @@ def model_config(metadata, vision=None):
         "model_type": architecture.model_type.removesuffix("_text"),
         "text_config": text,
     }
+    if edge0 is not None:
+        config["edge0"] = edge0
     if vision is not None:
         config["vision_config"] = vision_config(vision)
         config.update(projector_config(vision))
