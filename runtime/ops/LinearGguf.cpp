@@ -780,7 +780,8 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
     const size_t chunk = std::min<size_t>(kFusedSegments, order.size() - base);
     GgufTrellisParams params{w.rows, k, n, {}, {}, {}, splits, p.rotation.block,
                              static_cast<uint32_t>(trellisSumsOffset(storage, k, elementBytes(plan.destination()))),
-                             static_cast<uint32_t>(trellisLowOffset(storage, k, elementBytes(plan.destination())))};
+                             static_cast<uint32_t>(trellisLowOffset(storage, k, elementBytes(plan.destination()))),
+                             p.planeInputs()};
     metal::BufferList bindings{b.input};
     metal::InlineVector<uint32_t, kFusedSegments> codes;
     uint32_t columns = 0;

@@ -44,6 +44,8 @@ public:
   enum class Steps : uint8_t { One, Two };
   // A post norm is nonlinear in the whole output, so it runs once join() has added the ANE's part.
   enum class End : uint8_t { Residual, PostNorm };
+  // Weight storage on the Neural Engine: Int8 (W8A8) or packed Int4 (group_size = 32, ~44% smaller weight surfaces).
+  enum class Precision : uint8_t { Int8, Int4 };
   // The queue depth of the ANE's client: a command of more evaluations stalls on it and fails.
   static constexpr uint32_t kMostInFlight = 127;
   // A command's last layer runs on the GPU alone.
@@ -65,7 +67,7 @@ public:
   // Compiles and loads until `interrupted` (ane::Interrupted). `blocks` overrides whether gate and up run in blocks.
   AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
          Shares shares, Rows rows, std::function<bool()> interrupted, std::optional<bool> blocks = std::nullopt,
-         End end = End::Residual);
+         End end = End::Residual, Precision precision = Precision::Int8);
   AneFfn(const AneFfn &) = delete;
   AneFfn &operator=(const AneFfn &) = delete;
 
@@ -80,14 +82,16 @@ public:
   // The most of `units` the ANE takes within kMostAneChannels, all but one at most.
   [[nodiscard]] static uint32_t limitedUnits(uint32_t units) noexcept;
   [[nodiscard]] static uint64_t plannedBytes(std::span<const SwiGluProjections> layers, Shares shares,
-                                             End end = End::Residual);
+                                             End end = End::Residual, Precision precision = Precision::Int8);
   // The functions' rows, ascending, by kind of command; splits of the same shares run the same program.
   [[nodiscard]] static std::array<std::vector<uint32_t>, 2> programRows(Shares shares);
-  // Tells calibrations apart by the layers' shapes and formats and by the Int8Activations of `linear`.
-  [[nodiscard]] static std::string calibrationKey(std::span<const SwiGluProjections> layers, const Linear &linear);
+  // Tells calibrations apart by the layers' shapes and formats, by the Int8Activations of `linear`, and by `precision`.
+  [[nodiscard]] static std::string calibrationKey(std::span<const SwiGluProjections> layers, const Linear &linear,
+                                                  Precision precision = Precision::Int8);
 
   // The fraction of intermediate channels the ANE takes; 0 for a kind the split takes none of.
   [[nodiscard]] double share(Steps steps) const noexcept;
+  [[nodiscard]] Precision precision() const noexcept { return precision_; }
   [[nodiscard]] uint64_t allocatedBytes() const noexcept { return allocatedBytes_; }
   [[nodiscard]] uint32_t minimumRows() const noexcept;
   [[nodiscard]] const Rows &rows() const noexcept { return rows_; }
@@ -144,9 +148,10 @@ private:
     uint32_t hidden = 0, intermediate = 0, layers = 0, gpu = 0, ane = 0;
     std::vector<uint32_t> inputSegments, downSegments;
   };
-  // The ANE's int8 weight rows by input segment, and their per-row scales.
+  // The ANE's int8 (or packed int4 + group-scale) weight rows by input segment, and their per-row scales.
   struct Weights final {
     std::vector<ane::Surface> gate, up, down;
+    std::vector<ane::Surface> gateGroupScale, upGroupScale, downGroupScale;
     ane::Surface gateScale, upScale, downScale;
   };
   struct StepSurfaces final {
@@ -154,18 +159,21 @@ private:
     ane::Surface tokenScale, partial;
   };
   // A join that reads a value that is not finite sets `status`. The GPU's part adds to `zeros` where a post norm
-  // follows. Each step has surfaces of its own, as its evaluation overlaps the other's join.
+  // follows. Each step has surfaces of its own, as its evaluation overlaps the other's join. `oqhScratch` is allocated
+  // only when any projection uses oQh v2 Trellis weights.
   struct Memory final {
-    metal::MetalBuffer signs, codes, status, zeros;
+    metal::MetalBuffer signs, codes, status, zeros, oqhScratch;
     std::vector<StepSurfaces> steps;
     std::array<Weights, 2> sets;
   };
-  // An image tensor's plane0, plane1 and meta, as the ane_ffn kernels bind them, in groups of 32 inputs.
+  // An image tensor's plane0, plane1 and meta (GGUF) or tiles, signs and scales (oQh v2 Trellis).
   struct Planes final {
     // Throws unless the planes hold all of the projection's weights.
     explicit Planes(const Projection &projection);
     std::array<metal::MetalBuffer, 3> buffers;
     uint32_t groups = 0, format = 0;
+    bool trellis = false;
+    uint32_t trellisCode = 0, rotIn = 0, fullK = 0;
   };
   // In the order of a layer's planes.
   enum class Matrix : uint8_t { Gate, Up, Down };
@@ -211,16 +219,17 @@ private:
   // Takes commands of any function's rows until setRows().
   AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
          Shares shares, std::function<bool()> interrupted, const std::array<std::vector<uint32_t>, 2> &functionRows,
-         std::optional<bool> blocks = std::nullopt, End end = End::Residual);
+         std::optional<bool> blocks = std::nullopt, End end = End::Residual, Precision precision = Precision::Int8);
   [[nodiscard]] static Shape shapeOf(std::span<const SwiGluProjections> layers, uint32_t aneUnits);
   // plannedBytes() counts these allocations, and the constructor makes them.
   template <class MakeBuffer, class MakeSurface>
-  [[nodiscard]] static Memory allocate(const Shape &shape, End end, uint32_t steps, uint32_t stepRows,
-                                       MakeBuffer &&buffer, MakeSurface &&surface);
+  [[nodiscard]] static Memory allocate(const Shape &shape, End end, uint32_t steps, uint32_t stepRows, bool hasTrellis,
+                                       Precision precision, MakeBuffer &&buffer, MakeSurface &&surface);
   [[nodiscard]] static uint64_t rowScaleBytes(const Shape &shape);
-  [[nodiscard]] static std::vector<Input> programInputs(const Shape &shape, const Memory &memory);
+  [[nodiscard]] static std::vector<Input> programInputs(const Shape &shape, const Memory &memory, Precision precision);
   [[nodiscard]] static std::string function(const Shape &shape, std::span<const Input> inputs,
-                                            const ane::Surface &output, uint32_t rows, bool blocks);
+                                            const ane::Surface &output, uint32_t rows, bool blocks,
+                                            Precision precision);
   [[nodiscard]] const Share &share() const;
   // The same values each time, of a normalized row's magnitude.
   static void fillNormalized(const metal::MetalBuffer &normalized);
@@ -237,6 +246,8 @@ private:
   metal::MetalBackend &backend_;
   const Linear linear_;
   End end_;
+  Precision precision_;
+  bool hasTrellis_ = false;
   // Of the most units of the shares.
   Shape shape_;
   uint32_t stepRows_;

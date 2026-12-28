@@ -22,6 +22,7 @@ struct AneFfnSetting final {
   bool enabled = true;
   std::optional<Given> given;
   bool recalibrate = false;
+  ops::AneFfn::Precision weights = ops::AneFfn::Precision::Int8;
 
   // Throws for least rows without a share; a share of 0 runs the GPU alone.
   [[nodiscard]] static AneFfnSetting fromGiven(std::optional<double> share, std::optional<uint32_t> minimumRows);

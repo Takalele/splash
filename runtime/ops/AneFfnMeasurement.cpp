@@ -29,9 +29,9 @@ double median(const std::function<double()> &run) {
 
 Measurement::Measurement(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
                          const PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden,
-                         std::function<bool()> interrupted)
+                         std::function<bool()> interrupted, AneFfn::Precision precision)
     : backend_(backend), layers_(layers), ffn_(ffn), hidden_(hidden), interrupted_(std::move(interrupted)),
-      linear_(linear) {
+      linear_(linear), precision_(precision) {
   if (const char *reason = AneFfn::unsupported(layers)) throw std::invalid_argument(reason);
   if (layers.size() < 2) throw std::invalid_argument("ANE FFN split timed on fewer than two layers");
   // Timing depends on the values only in their being finite.
@@ -107,7 +107,8 @@ Readers Measurement::readers(std::span<const SwiGluProjections> layers, std::uni
             // No two splits are held at once.
             split.reset();
             split.reset(new AneFfn(backend_, linear_, layers, {aneUnits, 0}, interrupted_,
-                                   {half ? std::vector{kRows / 2, kRows} : std::vector{kRows}, {}}));
+                                   {half ? std::vector{kRows / 2, kRows} : std::vector{kRows}, {}}, std::nullopt,
+                                   AneFfn::End::Residual, precision_));
           },
           [this, layers, &split] { return gpuPart(layers, *split); },
           [this, layers](uint32_t rows) { return layer(layers, kCount, rows); },
@@ -136,7 +137,8 @@ ChunkTimings Measurement::chunks(AneFfn::Shares shares) {
   const std::array<std::vector<uint32_t>, 2> functionRows = AneFfn::programRows(shares);
   const std::vector<uint32_t> &rows = functionRows[static_cast<size_t>(AneFfn::Steps::One)];
   if (rows.empty()) throw std::invalid_argument("ANE FFN chunks timed of a split without one step's share");
-  AneFfn split(backend_, linear_, layers, shares, interrupted_, functionRows);
+  AneFfn split(backend_, linear_, layers, shares, interrupted_, functionRows, std::nullopt, AneFfn::End::Residual,
+               precision_);
   constexpr uint32_t kCount = kSampledLayers - 1;
   const auto gpu = [&](uint32_t chunk) { return ChunkTimings::Gpu{chunk, layer(layers, kCount, chunk)}; };
   ChunkTimings timings{{gpu(AneFfn::kMinimumRows), gpu(AneFfn::kMaximumRows)}, {}};

@@ -78,7 +78,8 @@ struct GgufTrellisParams {
   uint32_t offset[3];   // first destination column per segment
   uint32_t splits;      // K partitions
   uint32_t block;       // the input rotation's block
-  uint32_t sums_offset; // bytes from the rotated rows to their block sums
-  uint32_t low_offset;  // bytes from the rotated rows to their low parts
+  uint32_t sums_offset;  // bytes from the rotated rows to their block sums
+  uint32_t low_offset;   // bytes from the rotated rows to their low parts
+  uint32_t plane_inputs; // full row width of plane0/plane1 when reading leading inputs; 0 for input_size
 };
-static_assert(sizeof(GgufTrellisParams) == 64, "GGUF trellis parameters are 64 bytes on both sides");
+static_assert(sizeof(GgufTrellisParams) == 68, "GGUF trellis parameters are 68 bytes on both sides");

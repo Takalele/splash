@@ -197,6 +197,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "again")
         throw UsageError("--ane-calibration requires again");
       resources.aneFfn.recalibrate = true;
+    } else if (option == "--ane-weights") {
+      resources.aneFfn.weights =
+          isFirst("int8", "int4") ? ops::AneFfn::Precision::Int8 : ops::AneFfn::Precision::Int4;
     } else if (option == "--activations") {
       resources.int8Activations = isFirst("auto", "bf16") ? ops::Int8Activations::On : ops::Int8Activations::Off;
     } else if (option == "--weights") {

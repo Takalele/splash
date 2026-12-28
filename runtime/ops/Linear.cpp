@@ -31,6 +31,11 @@ void requireLeadingInputs(const LinearPlan &plan, const Projection &p) {
   if (!p.planeInputs()) return;
   const LinearWorkload w = plan.workload();
   const LinearTile tile = plan.configuration().tile;
+  if (p.isTrellis()) {
+    if (w.epilogue != LinearEpilogue::Residual || tile != LinearTile::GgufPrefill)
+      throw std::invalid_argument("a view of leading inputs runs only the prefill residual tile");
+    return;
+  }
   if (w.epilogue != LinearEpilogue::Residual || (tile != LinearTile::GgufPrefill && tile != LinearTile::GgufPrefillInt8) ||
       p.rotation)
     throw std::invalid_argument("a view of leading inputs runs only the quantized prefill residual tiles");
@@ -109,7 +114,22 @@ Projection Projection::rows(const metal::MetalBackend &backend, std::initializer
   if (weights_.segments.size() != 1 || planeInputs_)
     throw std::invalid_argument("a view of rows takes a projection of one tensor, not a view of its inputs");
   const QuantizedSegment &tensor = weights_.segments.front();
-  if (tensor.isTrellis()) throw std::invalid_argument("trellis rotations require complete projections");
+  if (tensor.isTrellis()) {
+    if (lora || ranges.size() != 1 || ranges.begin()->first != 0 || !ranges.begin()->count ||
+        ranges.begin()->count % TRELLIS_OUTPUT_BLOCK || ranges.begin()->count > tensor.outputSize)
+      throw std::invalid_argument("trellis rotations require complete projections");
+    const uint32_t count = ranges.begin()->count;
+    const uint64_t plane0Bytes = uint64_t{count / 16} * (inputSize / 16) * tensor.trellisCode * sizeof(uint32_t);
+    const uint64_t plane1Bytes = (uint64_t{inputSize} + count) / 8;
+    const uint64_t metaBytes = uint64_t{count} * sizeof(float);
+    QuantizedSegment segment = QuantizedSegment::trellis(
+        tensor.trellisCode, tensor.rotIn, tensor.rotOut, count, inputSize,
+        backend.view(tensor.plane0, 0, plane0Bytes), backend.view(tensor.plane1, 0, plane1Bytes),
+        backend.view(tensor.meta, 0, metaBytes));
+    Projection result(count, inputSize, BlockWeights{{std::move(segment)}});
+    result.destination = destination;
+    return result;
+  }
   // The rows `range` of a plane of `rowBytes` bytes a row.
   const auto view = [&](const metal::MetalBuffer &plane, uint64_t rowBytes, RowRange range) {
     return rowBytes ? backend.view(plane, range.first * rowBytes, range.count * rowBytes) : metal::MetalBuffer{};
@@ -168,6 +188,17 @@ bool Projection::ranks(uint32_t rows) const noexcept {
 }
 
 Projection Projection::leadingInputs(uint32_t inputs) const {
+  if (!planeInputs_ && weights_.segments.size() == 1 && weights_.segments.front().isTrellis() && !lora) {
+    const QuantizedSegment &segment = weights_.segments.front();
+    if (!inputs || inputs > inputSize || inputs % segment.rotIn || inputs % 64 ||
+        inputs / 64 < trellis_tile_parts(false))
+      throw std::invalid_argument("a trellis view of leading inputs takes whole rotation blocks");
+    QuantizedSegment view = segment;
+    view.inputSize = inputs;
+    Projection result(outputSize, inputs, BlockWeights{{std::move(view)}});
+    result.planeInputs_ = inputSize;
+    return result;
+  }
   requirePlaneViews(*this);
   const QuantizedSegment &segment = weights_.segments.front();
   if (!inputs || inputs > inputSize || inputs % (32 * segment.format().meta_groups))
@@ -267,9 +298,11 @@ LinearPlan Linear::plan(LinearWorkload workload, LinearConfig config, const Proj
 }
 LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection *gate) const {
   validate(w);
-  if (p.isTrellis())
-    return LinearPlan(w, trellisProjection(calibration_, w, p.shape().formats.weightBits16), p.destination,
-                      p.rotation.block);
+  if (p.isTrellis()) {
+    LinearConfig selection = trellisProjection(calibration_, w, p.shape().formats.weightBits16);
+    if (p.planeInputs()) selection = {.tile = LinearTile::GgufPrefill};
+    return LinearPlan(w, selection, p.destination, p.rotation.block);
+  }
   const LinearWorkload selected = selectedWorkload(w, p.planOutputs());
   validate(selected);
   const std::array<const Projection *, 2> projections{&p, gate};

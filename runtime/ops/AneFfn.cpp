@@ -6,6 +6,7 @@
 #include "Supervision.hpp"
 #include "metal/abi/AneFfn.h"
 #include "metal/abi/QuantFormat.h"
+#include "metal/abi/Trellis.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/Normalization.hpp"
 
@@ -69,6 +70,24 @@ std::vector<uint32_t> segments(uint32_t channels) {
   return result;
 }
 
+bool validTrellis(const Projection &projection, bool isDown) {
+  if (projection.planeInputs() || !projection.isTrellis() || projection.blocks().segments.size() != 1) return false;
+  const QuantizedSegment &segment = projection.blocks().segments.front();
+  if (!segment.plane0 || !segment.plane1 || !segment.meta) return false;
+  if (segment.rotOut != TRELLIS_OUTPUT_BLOCK || !trellis_rotation_block(segment.rotIn)) return false;
+  if (projection.outputSize % TRELLIS_OUTPUT_BLOCK != 0 || projection.inputSize % segment.rotIn != 0) return false;
+  // Down's ANE split and descending channel layout slice intermediate channels in whole kChannelUnit (512) blocks.
+  if (isDown && segment.rotIn > kChannelUnit) return false;
+  return true;
+}
+
+bool anyTrellis(std::span<const SwiGluProjections> layers) {
+  for (const SwiGluProjections &layer : layers)
+    for (const Projection *projection : {layer.gate, layer.up, layer.down})
+      if (projection->isTrellis()) return true;
+  return false;
+}
+
 } // namespace
 
 const char *AneFfn::unsupported(std::span<const SwiGluProjections> layers) {
@@ -82,8 +101,8 @@ const char *AneFfn::unsupported(std::span<const SwiGluProjections> layers) {
   for (const SwiGluProjections &layer : layers) {
     for (const Projection *projection : {layer.gate, layer.up, layer.down}) {
       if (projection->lora) return "the ANE split does not apply FFN LoRA updates";
-      if (!projection->takesPlaneViews())
-        return "ANE FFN split needs unrotated quantized projections";
+      if (!projection->takesPlaneViews() && !validTrellis(*projection, projection == layer.down))
+        return "ANE FFN split needs unrotated quantized or oQh v2 Trellis projections";
     }
     if (layer.gate->outputSize != intermediate || layer.gate->inputSize != hidden ||
         layer.up->outputSize != intermediate || layer.up->inputSize != hidden || layer.down->outputSize != hidden ||
@@ -108,14 +127,22 @@ uint32_t AneFfn::units(std::span<const SwiGluProjections> layers) {
 
 uint32_t AneFfn::limitedUnits(uint32_t units) noexcept { return std::min(units - 1, kMostAneChannels / kChannelUnit); }
 
-std::string AneFfn::calibrationKey(std::span<const SwiGluProjections> layers, const Linear &linear) {
+std::string AneFfn::calibrationKey(std::span<const SwiGluProjections> layers, const Linear &linear,
+                                   Precision precision) {
   if (const char *reason = unsupported(layers)) throw std::invalid_argument(reason);
   std::string key = "ane-ffn calibration";
   for (const SwiGluProjections &layer : layers)
-    for (const Projection *projection : {layer.gate, layer.up, layer.down})
-      key += " " + std::to_string(projection->outputSize) + "x" + std::to_string(projection->inputSize) + ":g" +
-             std::to_string(projection->blocks().segments.front().kernelFormat());
-  return key + " int8-activations " + (linear.int8Activations() == Int8Activations::Off ? "off" : "on");
+    for (const Projection *projection : {layer.gate, layer.up, layer.down}) {
+      const QuantizedSegment &segment = projection->blocks().segments.front();
+      if (segment.isTrellis())
+        key += " " + std::to_string(projection->outputSize) + "x" + std::to_string(projection->inputSize) + ":t" +
+               std::to_string(segment.trellisCode) + "r" + std::to_string(segment.rotIn);
+      else
+        key += " " + std::to_string(projection->outputSize) + "x" + std::to_string(projection->inputSize) + ":g" +
+               std::to_string(segment.kernelFormat());
+    }
+  return key + " int8-activations " + (linear.int8Activations() == Int8Activations::Off ? "off" : "on") +
+         (precision == Precision::Int4 ? " ane-weights int4" : "");
 }
 
 namespace {
@@ -178,8 +205,9 @@ std::vector<uint32_t> functionRows(uint32_t most) {
 // An fp16 NaN, which the join flags where the ANE leaves it.
 constexpr uint16_t kHalfNaN = 0x7e00;
 // The most the RMS of the split's difference from the GPU alone may be of the RMS of what the ANE adds: int8 stays
-// well below it, while a function that computes other values nears 1.
+// well below it, int4 has higher quantization noise, while a function that computes other values nears 1.
 constexpr double kMaximumAneError = 0.10;
+constexpr double kMaximumAneInt4Error = 0.25;
 
 std::vector<float> bf16Values(const metal::MetalBuffer &buffer, uint64_t count) {
   const auto *bits = static_cast<const uint16_t *>(buffer.contents());
@@ -194,6 +222,16 @@ std::vector<float> bf16Values(const metal::MetalBuffer &buffer, uint64_t count) 
 
 AneFfn::Planes::Planes(const Projection &projection) {
   const QuantizedSegment &segment = projection.blocks().segments.front();
+  if (segment.isTrellis()) {
+    if (!segment.plane0 || !segment.plane1 || !segment.meta)
+      throw std::invalid_argument("ANE FFN Trellis projection is missing weight buffers");
+    trellis = true;
+    trellisCode = segment.trellisCode;
+    rotIn = segment.rotIn;
+    fullK = projection.inputSize;
+    buffers = {segment.plane0, segment.plane1, segment.meta};
+    return;
+  }
   requireSegmentPlanes(segment, "ANE FFN projection");
   groups = projection.inputSize / 32;
   format = segment.kernelFormat();
@@ -218,26 +256,39 @@ uint64_t AneFfn::rowScaleBytes(const Shape &shape) {
 }
 
 template <class MakeBuffer, class MakeSurface>
-AneFfn::Memory AneFfn::allocate(const Shape &shape, End end, uint32_t steps, uint32_t stepRows, MakeBuffer &&buffer,
-                                MakeSurface &&surface) {
+AneFfn::Memory AneFfn::allocate(const Shape &shape, End end, uint32_t steps, uint32_t stepRows, bool hasTrellis,
+                                Precision precision, MakeBuffer &&buffer, MakeSurface &&surface) {
   Memory memory;
   memory.signs = buffer(ANE_FFN_INTERMEDIATE_BLOCK * sizeof(float), "ane ffn signs");
   memory.codes = buffer(uint64_t{stepRows} * shape.hidden, "ane ffn input codes");
   memory.status = buffer(sizeof(uint32_t), "ane ffn status");
   if (end == End::PostNorm)
     memory.zeros = buffer(uint64_t{stepRows} * shape.hidden * sizeof(uint16_t), "ane ffn zeros");
+  if (hasTrellis)
+    memory.oqhScratch = buffer(
+        uint64_t{ANE_FFN_OQH_CHUNK_ROWS} * std::max(shape.hidden, kSegment) * sizeof(_Float16), "ane ffn oqh scratch");
   for (uint32_t step = 0; step < steps; ++step) {
     StepSurfaces &rows = memory.steps.emplace_back();
     for (const uint32_t width : shape.inputSegments) rows.inputs.push_back(surface(width, stepRows, Element::Int8));
     rows.tokenScale = surface(1, stepRows, Element::Float16);
     rows.partial = surface(shape.hidden + 1, stepRows, Element::Float16);
   }
+  const bool int4 = precision == Precision::Int4;
   for (Weights &set : memory.sets) {
     for (const uint32_t width : shape.inputSegments) {
-      set.gate.push_back(surface(shape.ane, width, Element::Int8));
-      set.up.push_back(surface(shape.ane, width, Element::Int8));
+      const uint32_t weightWidth = int4 ? width / 2 : width;
+      set.gate.push_back(surface(shape.ane, weightWidth, Element::Int8));
+      set.up.push_back(surface(shape.ane, weightWidth, Element::Int8));
+      if (int4) {
+        set.gateGroupScale.push_back(surface(shape.ane, width / ANE_FFN_INT4_GROUP, Element::Float16));
+        set.upGroupScale.push_back(surface(shape.ane, width / ANE_FFN_INT4_GROUP, Element::Float16));
+      }
     }
-    for (const uint32_t width : shape.downSegments) set.down.push_back(surface(shape.hidden, width, Element::Int8));
+    for (const uint32_t width : shape.downSegments) {
+      const uint32_t weightWidth = int4 ? width / 2 : width;
+      set.down.push_back(surface(shape.hidden, weightWidth, Element::Int8));
+      if (int4) set.downGroupScale.push_back(surface(shape.hidden, width / ANE_FFN_INT4_GROUP, Element::Float16));
+    }
     set.gateScale = surface(shape.ane, 1, Element::Float16);
     set.upScale = surface(shape.ane, 1, Element::Float16);
     set.downScale = surface(shape.hidden, 1, Element::Float16);
@@ -245,12 +296,12 @@ AneFfn::Memory AneFfn::allocate(const Shape &shape, End end, uint32_t steps, uin
   return memory;
 }
 
-uint64_t AneFfn::plannedBytes(std::span<const SwiGluProjections> layers, Shares shares, End end) {
+uint64_t AneFfn::plannedBytes(std::span<const SwiGluProjections> layers, Shares shares, End end, Precision precision) {
   uint64_t bytes = 0;
   for (const uint32_t units : {shares.oneStep, shares.twoSteps})
     if (units) bytes += alignUp(rowScaleBytes(shapeOf(layers, units)));
   static_cast<void>(allocate(
-      shapeOf(layers, shares.most()), end, shares.steps(), shares.stepRows(),
+      shapeOf(layers, shares.most()), end, shares.steps(), shares.stepRows(), anyTrellis(layers), precision,
       [&](uint64_t size, const char *) {
         bytes += alignUp(size);
         return metal::MetalBuffer{};
@@ -262,38 +313,64 @@ uint64_t AneFfn::plannedBytes(std::span<const SwiGluProjections> layers, Shares 
   return bytes;
 }
 
-// x<k>, tx: segment k's rotated int8 input rows and their token scales; wg<k>, sg and wu<k>, su: gate's and up's int8
-// rows and row scales; wd<i>, sd: down's over segment i of its ANE inputs.
-std::vector<AneFfn::Input> AneFfn::programInputs(const Shape &shape, const Memory &memory) {
+// x<k>, tx: segment k's rotated int8 input rows and their token scales; wg<k>, sg and wu<k>, su: gate's and up's
+// weight rows and row scales (with gsg<k>, gsu<k> group scales for int4); wd<i>, sd (and gsd<i>): down's over
+// segment i of its ANE inputs.
+std::vector<AneFfn::Input> AneFfn::programInputs(const Shape &shape, const Memory &memory, Precision precision) {
   const auto both = [&](auto member) {
     return std::array{&(memory.sets[0].*member), &(memory.sets[1].*member)};
   };
+  const bool int4 = precision == Precision::Int4;
   const StepSurfaces &first = memory.steps.front(), &last = memory.steps.back();
   std::vector<Input> inputs;
   for (uint32_t k = 0; k < first.inputs.size(); ++k)
     inputs.push_back({"x" + std::to_string(k), {&first.inputs[k], &last.inputs[k]}, shape.inputSegments[k], 0});
   inputs.push_back({"tx", {&first.tokenScale, &last.tokenScale}, 1, 0});
   for (uint32_t k = 0; k < first.inputs.size(); ++k) {
-    const uint32_t width = shape.inputSegments[k];
-    inputs.push_back({"wg" + std::to_string(k), {&memory.sets[0].gate[k], &memory.sets[1].gate[k]}, shape.ane, width});
-    inputs.push_back({"wu" + std::to_string(k), {&memory.sets[0].up[k], &memory.sets[1].up[k]}, shape.ane, width});
+    const uint32_t width = shape.inputSegments[k], weightWidth = int4 ? width / 2 : width;
+    inputs.push_back(
+        {"wg" + std::to_string(k), {&memory.sets[0].gate[k], &memory.sets[1].gate[k]}, shape.ane, weightWidth});
+    inputs.push_back(
+        {"wu" + std::to_string(k), {&memory.sets[0].up[k], &memory.sets[1].up[k]}, shape.ane, weightWidth});
+    if (int4) {
+      const uint32_t groups = width / ANE_FFN_INT4_GROUP;
+      inputs.push_back({"gsg" + std::to_string(k),
+                        {&memory.sets[0].gateGroupScale[k], &memory.sets[1].gateGroupScale[k]},
+                        shape.ane,
+                        groups});
+      inputs.push_back({"gsu" + std::to_string(k),
+                        {&memory.sets[0].upGroupScale[k], &memory.sets[1].upGroupScale[k]},
+                        shape.ane,
+                        groups});
+    }
   }
   inputs.push_back({"sg", both(&Weights::gateScale), shape.ane, 1});
   inputs.push_back({"su", both(&Weights::upScale), shape.ane, 1});
-  for (uint32_t i = 0; i < shape.downSegments.size(); ++i)
-    inputs.push_back({"wd" + std::to_string(i), {&memory.sets[0].down[i], &memory.sets[1].down[i]}, shape.hidden,
-                      shape.downSegments[i]});
+  for (uint32_t i = 0; i < shape.downSegments.size(); ++i) {
+    const uint32_t width = shape.downSegments[i], weightWidth = int4 ? width / 2 : width;
+    inputs.push_back(
+        {"wd" + std::to_string(i), {&memory.sets[0].down[i], &memory.sets[1].down[i]}, shape.hidden, weightWidth});
+    if (int4)
+      inputs.push_back({"gsd" + std::to_string(i),
+                        {&memory.sets[0].downGroupScale[i], &memory.sets[1].downGroupScale[i]},
+                        shape.hidden,
+                        width / ANE_FFN_INT4_GROUP});
+  }
   inputs.push_back({"sd", both(&Weights::downScale), shape.hidden, 1});
   return inputs;
 }
 
-// int8 values are dequantized by 1 / ANE_FFN_INT8_UNIT against fp16 overflow, which the scales carry back. The
-// output's last row holds each token's intermediate scale, which the join multiplies in fp32 (ane_ffn_join).
+// int8 values are dequantized by 1 / ANE_FFN_INT8_UNIT against fp16 overflow, which the scales carry back. Packed int4
+// weights store low/high biased nibbles for the first/second half of each segment in int8 bytes alongside fp16 per-32
+// group scales (upsampled via upsample_nearest_neighbor) and evaluate as two half-width matmuls. The output's last row
+// holds each token's intermediate scale, which the join multiplies in fp32 (ane_ffn_join).
 std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, const ane::Surface &output,
-                             uint32_t rows, bool blocks) {
+                             uint32_t rows, bool blocks, Precision precision) {
   const auto segmentCount = static_cast<uint32_t>(shape.inputSegments.size());
   const uint32_t channels = shape.ane;
+  const bool int4 = precision == Precision::Int4;
   const std::string unit = fp16(1.0 / ANE_FFN_INT8_UNIT);
+  const std::string nibbleUnit = fp16(1.0 / 16.0);
   std::string parameters, body;
   const auto line = [&](const std::string &text) { body += "        " + text + ";\n"; };
   const auto f16 = [&](const std::string &name, uint64_t height, uint64_t width, const std::string &expression) {
@@ -306,8 +383,49 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
     line(tensor(ane::Surface::milType(input.surfaces[0]->element), input.rows, width) + " " + input.name +
          "_t = tensor_buffer_to_tensor<ios17>(input = " + input.name + ")");
   }
-  const auto matmul = [&](const std::string &name, const std::string &weights, const std::string &values,
-                          uint64_t height, uint64_t width) {
+  const auto slice = [&](const char *type, const std::string &name, const std::string &source, uint64_t begin,
+                         uint64_t count, uint64_t width) {
+    line(tensor(type, count, width) + " " + name + " = slice_by_size(x = " + source +
+         ", begin = tensor<int32, [4]>([0, 0, " + std::to_string(begin) + ", 0]), size = tensor<int32, [4]>(" +
+         dimensions(count, width) + "))");
+  };
+  const auto sliceCols = [&](const char *type, const std::string &name, const std::string &source, uint64_t height,
+                             uint64_t begin, uint64_t count) {
+    line(tensor(type, height, count) + " " + name + " = slice_by_size(x = " + source +
+         ", begin = tensor<int32, [4]>([0, 0, 0, " + std::to_string(begin) + "]), size = tensor<int32, [4]>(" +
+         dimensions(height, count) + "))");
+  };
+  const auto matmulInt4 = [&](const std::string &name, const std::string &wTensor, const std::string &gsTensor,
+                              const std::string &xLo, const std::string &xHi, uint64_t height, uint64_t fullWidth) {
+    const uint64_t halfW = fullWidth / 2, halfG = halfW / ANE_FFN_INT4_GROUP;
+    f16(name + "_wf", height, halfW, "dequantize(input = " + wTensor + ", scale = " + nibbleUnit + ")");
+    f16(name + "_wu", height, halfW, "add(x = " + name + "_wf, y = " + fp16(8.0) + ")");
+    f16(name + "_whi0", height, halfW, "floor(x = " + name + "_wu)");
+    f16(name + "_wlo0", height, halfW, "sub(x = " + name + "_wu, y = " + name + "_whi0)");
+    f16(name + "_whi", height, halfW, "sub(x = " + name + "_whi0, y = " + fp16(8.0) + ")");
+    f16(name + "_wlo1", height, halfW, "sub(x = " + name + "_wlo0, y = " + fp16(0.5) + ")");
+    sliceCols("fp16", name + "_s0", gsTensor, height, 0, halfG);
+    sliceCols("fp16", name + "_s1", gsTensor, height, halfG, halfG);
+    f16(name + "_s0u", height, halfW,
+        "upsample_nearest_neighbor(scale_factor_height = int32(1), scale_factor_width = int32(" +
+            std::to_string(ANE_FFN_INT4_GROUP) + "), x = " + name + "_s0)");
+    f16(name + "_s1u", height, halfW,
+        "upsample_nearest_neighbor(scale_factor_height = int32(1), scale_factor_width = int32(" +
+            std::to_string(ANE_FFN_INT4_GROUP) + "), x = " + name + "_s1)");
+    f16(name + "_w0", height, halfW, "mul(x = " + name + "_wlo1, y = " + name + "_s0u)");
+    f16(name + "_w1", height, halfW, "mul(x = " + name + "_whi, y = " + name + "_s1u)");
+    f16(name + "_y0", height, rows,
+        "matmul(transpose_x = bool(false), transpose_y = bool(false), x = " + name + "_w0, y = " + xLo + ")");
+    f16(name + "_y1", height, rows,
+        "matmul(transpose_x = bool(false), transpose_y = bool(false), x = " + name + "_w1, y = " + xHi + ")");
+    f16(name, height, rows, "add(x = " + name + "_y0, y = " + name + "_y1)");
+  };
+  const auto matmul = [&](const std::string &name, const std::string &weights, const std::string &gscales,
+                          const std::string &values, uint64_t height, uint64_t width) {
+    if (int4) {
+      matmulInt4(name, weights + "_t", gscales + "_t", values + "_lo", values + "_hi", height, width);
+      return;
+    }
     f16(weights + "_d", height, width, "dequantize(input = " + weights + "_t, scale = " + unit + ")");
     line(tensor("fp16", height, rows) + " " + name +
          " = matmul(transpose_x = bool(false), transpose_y = bool(false), x = " + weights + "_d, y = " + values + ")");
@@ -321,15 +439,9 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
     }
     return total;
   };
-  const auto slice = [&](const char *type, const std::string &name, const std::string &source, uint64_t begin,
-                         uint64_t count, uint64_t width) {
-    line(tensor(type, count, width) + " " + name + " = slice_by_size(x = " + source +
-         ", begin = tensor<int32, [4]>([0, 0, " + std::to_string(begin) + ", 0]), size = tensor<int32, [4]>(" +
-         dimensions(count, width) + "))");
-  };
   // `count` output channels from `begin`: the segments' weight rows times their values, summed, times `scales`.
   struct Matmul final {
-    std::string weights, values;
+    std::string weights, gscales, values;
     uint32_t width;
   };
   const auto project = [&](const std::string &name, std::span<const Matmul> matmuls, const std::string &scales,
@@ -337,27 +449,45 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
     const bool whole = count == height;
     std::string total;
     for (size_t term = 0; term < matmuls.size(); ++term) {
-      const auto &[weights, values, width] = matmuls[term];
+      const auto &[weights, gscales, values, width] = matmuls[term];
       const std::string product = name + "_m" + std::to_string(term);
-      if (!whole) slice("int8", product + "_w", weights + "_t", begin, count, width);
-      f16(product + "_wd", count, width,
-          "dequantize(input = " + (whole ? weights + "_t" : product + "_w") + ", scale = " + unit + ")");
-      f16(product, count, rows,
-          "matmul(transpose_x = bool(false), transpose_y = bool(false), x = " + product + "_wd, y = " + values +
-              ")");
+      if (int4) {
+        const uint64_t halfW = width / 2, groups = width / ANE_FFN_INT4_GROUP;
+        if (!whole) {
+          slice("int8", product + "_w", weights + "_t", begin, count, halfW);
+          slice("fp16", product + "_gs", gscales + "_t", begin, count, groups);
+        }
+        matmulInt4(product, whole ? weights + "_t" : product + "_w", whole ? gscales + "_t" : product + "_gs",
+                   values + "_lo", values + "_hi", count, width);
+      } else {
+        if (!whole) slice("int8", product + "_w", weights + "_t", begin, count, width);
+        f16(product + "_wd", count, width,
+            "dequantize(input = " + (whole ? weights + "_t" : product + "_w") + ", scale = " + unit + ")");
+        f16(product, count, rows,
+            "matmul(transpose_x = bool(false), transpose_y = bool(false), x = " + product + "_wd, y = " + values +
+                ")");
+      }
       if (term) f16(product + "_sum", count, rows, "add(x = " + total + ", y = " + product + ")");
       total = term ? product + "_sum" : product;
     }
     if (!whole) slice("fp16", name + "_scale", scales + "_t", begin, count, 1);
     f16(name, count, rows, "mul(x = " + total + ", y = " + (whole ? scales + "_t" : name + "_scale") + ")");
   };
+  for (uint32_t k = 0; k < segmentCount; ++k) {
+    const std::string x = "x" + std::to_string(k);
+    const uint32_t segW = shape.inputSegments[k];
+    f16(x + "_d", segW, rows, "dequantize(input = " + x + "_t, scale = " + unit + ")");
+    if (int4) {
+      slice("fp16", x + "_d_lo", x + "_d", 0, segW / 2, rows);
+      slice("fp16", x + "_d_hi", x + "_d", segW / 2, segW / 2, rows);
+    }
+  }
   if (blocks) {
     std::vector<Matmul> gate, up;
     for (uint32_t k = 0; k < segmentCount; ++k) {
       const std::string index = std::to_string(k), x = "x" + index;
-      f16(x + "_d", shape.inputSegments[k], rows, "dequantize(input = " + x + "_t, scale = " + unit + ")");
-      gate.push_back({"wg" + index, x + "_d", shape.inputSegments[k]});
-      up.push_back({"wu" + index, x + "_d", shape.inputSegments[k]});
+      gate.push_back({"wg" + index, "gsg" + index, x + "_d", shape.inputSegments[k]});
+      up.push_back({"wu" + index, "gsu" + index, x + "_d", shape.inputSegments[k]});
     }
     std::string intermediate;
     for (uint64_t begin = 0; begin < channels; begin += kOutputBlock) {
@@ -378,15 +508,11 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
     if (channels > kOutputBlock)
       f16("h", channels, rows, "concat(axis = int32(2), interleave = bool(false), values = (" + intermediate + "))");
   } else {
-    for (uint32_t k = 0; k < segmentCount; ++k) {
-      const std::string x = "x" + std::to_string(k);
-      f16(x + "_d", shape.inputSegments[k], rows, "dequantize(input = " + x + "_t, scale = " + unit + ")");
-    }
     for (const char *projection : {"g", "u"}) {
       const std::string p = projection;
       for (uint32_t k = 0; k < segmentCount; ++k)
-        matmul(p + "m" + std::to_string(k), "w" + p + std::to_string(k), "x" + std::to_string(k) + "_d", channels,
-               shape.inputSegments[k]);
+        matmul(p + "m" + std::to_string(k), "w" + p + std::to_string(k), "gs" + p + std::to_string(k),
+               "x" + std::to_string(k) + "_d", channels, shape.inputSegments[k]);
       f16(p + "s", channels, rows, "mul(x = " + sum(p + "m", segmentCount, channels) + ", y = s" + p + "_t)");
     }
     f16("gt", channels, rows, "mul(x = gs, y = tx_t)");
@@ -422,9 +548,13 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
     uint32_t input = 0;
     for (size_t i = 0; i < shape.downSegments.size(); ++i) {
       const uint32_t width = shape.downSegments[i];
-      const std::string index = std::to_string(i);
-      slice("fp16", "hd" + index, "hd", input, width, rows);
-      down.push_back({"wd" + index, "hd" + index, width});
+      const std::string index = std::to_string(i), part = "hd" + index;
+      slice("fp16", part, "hd", input, width, rows);
+      if (int4) {
+        slice("fp16", part + "_lo", part, 0, width / 2, rows);
+        slice("fp16", part + "_hi", part, width / 2, width / 2, rows);
+      }
+      down.push_back({"wd" + index, "gsd" + index, part, width});
       input += width;
     }
     project("ds", down, "sd", 0, shape.hidden, shape.hidden);
@@ -436,7 +566,11 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
       f16(part, width, rows,
           "slice_by_size(x = hd, begin = tensor<int32, [4]>([0, 0, " + std::to_string(begin) +
               ", 0]), size = tensor<int32, [4]>(" + dimensions(width, rows) + "))");
-      matmul("dm" + index, "wd" + index, part, shape.hidden, width);
+      if (int4) {
+        slice("fp16", part + "_lo", part, 0, width / 2, rows);
+        slice("fp16", part + "_hi", part, width / 2, width / 2, rows);
+      }
+      matmul("dm" + index, "wd" + index, "gsd" + index, part, shape.hidden, width);
       begin += width;
     }
     f16("ds", shape.hidden, rows, "mul(x = " + sum("dm", shape.downSegments.size(), shape.hidden) + ", y = sd_t)");
@@ -449,8 +583,9 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
 }
 
 AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
-               Shares shares, Rows rows, std::function<bool()> interrupted, std::optional<bool> blocks, End end)
-    : AneFfn(backend, linear, layers, shares, std::move(interrupted), programRows(shares), blocks, end) {
+               Shares shares, Rows rows, std::function<bool()> interrupted, std::optional<bool> blocks, End end,
+               Precision precision)
+    : AneFfn(backend, linear, layers, shares, std::move(interrupted), programRows(shares), blocks, end, precision) {
   setRows(rows);
 }
 
@@ -473,8 +608,10 @@ void AneFfn::setRows(Rows rows) {
 
 AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
                Shares shares, std::function<bool()> interrupted,
-               const std::array<std::vector<uint32_t>, 2> &functionRows, std::optional<bool> blocks, End end)
-    : backend_(backend), linear_(linear), end_(end), shape_(shapeOf(layers, shares.most())),
+               const std::array<std::vector<uint32_t>, 2> &functionRows, std::optional<bool> blocks, End end,
+               Precision precision)
+    : backend_(backend), linear_(linear), end_(end), precision_(precision), hasTrellis_(anyTrellis(layers)),
+      shape_(shapeOf(layers, shares.most())),
       stepRows_(functionRows[1].empty() ? kMaximumRows : functionRows[1].back()),
       rows_{shares.oneStep ? kMinimumRows : 0, shares.twoSteps ? kTwoStepRows : 0},
       steps_(shares.oneStep ? Steps::One : Steps::Two), handoff_(backend, kHandoffBound) {
@@ -486,11 +623,12 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
     allocatedBytes_ += made.allocatedBytes();
     return made;
   };
-  memory_ = allocate(shape_, end_, shares.steps(), stepRows_, buffer, [&](uint32_t rows, uint32_t width, Element element) {
-    ane::Surface surface = ane::Surface::create(backend_, rows, width, element);
-    allocatedBytes_ += surface.buffer.allocatedBytes();
-    return surface;
-  });
+  memory_ = allocate(shape_, end_, shares.steps(), stepRows_, hasTrellis_, precision_, buffer,
+                     [&](uint32_t rows, uint32_t width, Element element) {
+                       ane::Surface surface = ane::Surface::create(backend_, rows, width, element);
+                       allocatedBytes_ += surface.buffer.allocatedBytes();
+                       return surface;
+                     });
   const std::array<float, ANE_FFN_INTERMEDIATE_BLOCK> signs = rotationSigns();
   std::memcpy(memory_.signs.contents(), signs.data(), sizeof signs);
   *static_cast<uint32_t *>(memory_.status.contents()) = 0;
@@ -513,12 +651,14 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
       share.layers.push_back({source.gate->rows(backend_, {{0, share.shape.gpu}}),
                               source.up->rows(backend_, {{0, share.shape.gpu}}),
                               source.down->leadingInputs(share.shape.gpu)});
-    inputs[kind] = programInputs(share.shape, memory_);
+    inputs[kind] = programInputs(share.shape, memory_, precision_);
     // Shares of the same channels share the functions of the same rows.
     for (const uint32_t rows : functionRows[kind])
       if (text.find(" " + functionName(share.shape.ane, rows) + "<") == std::string::npos)
-        text += function(share.shape, inputs[kind], memory_.steps.front().partial, rows,
-                         blocks.value_or(gateUpInBlocks(backend.capabilities().appleGpuFamily)));
+        text += function(
+            share.shape, inputs[kind], memory_.steps.front().partial, rows,
+            blocks.value_or(precision_ == Precision::Int4 || gateUpInBlocks(backend.capabilities().appleGpuFamily)),
+            precision_);
   }
   program_ = std::make_unique<ane::Program>(text + "}\n", rotationBlob(shape_.ane, signs),
                                             ane::Program::Limits{kProgramLimit, std::move(interrupted)});
@@ -548,12 +688,85 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
       const auto add = [&](Matrix matrix, uint32_t row, uint32_t input, uint32_t width, uint32_t rows,
                            Rotation rotation) {
         const Planes &planes = planes_[layer][static_cast<size_t>(matrix)];
-        graph.add(kernel("ane_ffn_row_scale_gguf", rotation),
-                  {planes.buffers[0], planes.buffers[1], planes.buffers[2], rowScales(*share, layer, matrix),
-                   memory_.signs},
-                  AneFfnWeightParams{planes.groups, row, input, width, 0, 0, rows},
-                  {rows / ANE_FFN_WEIGHT_ROWS, 1, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
-        graph.specialize({{ANE_FFN_CONSTANT_FORMAT, planes.format}});
+        if (!planes.trellis) {
+          graph.add(kernel("ane_ffn_row_scale_gguf", rotation),
+                    {planes.buffers[0], planes.buffers[1], planes.buffers[2], rowScales(*share, layer, matrix),
+                     memory_.signs},
+                    AneFfnWeightParams{planes.groups, row, input, width, 0, 0, rows},
+                    {rows / ANE_FFN_WEIGHT_ROWS, 1, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+          graph.specialize({{ANE_FFN_CONSTANT_FORMAT, planes.format}});
+          return;
+        }
+        const metal::MetalBuffer scalesBuf = rowScales(*share, layer, matrix);
+        for (uint32_t chunkRow0 = 0; chunkRow0 < rows; chunkRow0 += ANE_FFN_OQH_CHUNK_ROWS) {
+          const uint32_t chunkRows = std::min(ANE_FFN_OQH_CHUNK_ROWS, rows - chunkRow0);
+          if (rotation == Rotation::Inputs) {
+            graph.add("ane_ffn_oqh_unrotate_cols",
+                      {planes.buffers[0], planes.buffers[1], planes.buffers[2], memory_.oqhScratch},
+                      AneFfnOqhUnrotateParams{.full_k = planes.fullK,
+                                              .row_base = row,
+                                              .total_rows = rows,
+                                              .chunk_row0 = chunkRow0,
+                                              .col_base = input,
+                                              .cols = width,
+                                              .scratch_stride = width,
+                                              .rows_descend = 1u,
+                                              .cols_descend = 0u},
+                      {chunkRows / TRELLIS_OUTPUT_BLOCK, width / 64u, 1}, {TRELLIS_OUTPUT_BLOCK, 1, 1});
+            graph.specialize({{ANE_FFN_CONSTANT_FORMAT, planes.trellisCode}});
+            const uint32_t rowGroups = planes.rotIn <= 512u ? chunkRows / ANE_FFN_WEIGHT_ROWS : chunkRows;
+            graph.add("ane_ffn_oqh_row_scale_inputs",
+                      {memory_.oqhScratch, planes.buffers[1], scalesBuf, memory_.signs},
+                      AneFfnOqhPackParams{.rot_in = planes.rotIn,
+                                          .chunk_row0 = chunkRow0,
+                                          .chunk_rows = chunkRows,
+                                          .src_col_base = input,
+                                          .scratch_col0 = 0u,
+                                          .scratch_stride = width,
+                                          .width = width,
+                                          .stride = 0u,
+                                          .scale_stride = 0u,
+                                          .group_scale_stride = 0u,
+                                          .cols_descend = 0u,
+                                          .flag = 0u},
+                      {rowGroups, 1, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+          } else {
+            uint32_t end = channels.intermediate;
+            for (size_t seg = 0; seg < channels.downSegments.size(); ++seg) {
+              const uint32_t segWidth = channels.downSegments[seg];
+              const uint32_t colBase = end - segWidth;
+              end -= segWidth;
+              graph.add("ane_ffn_oqh_unrotate_cols",
+                        {planes.buffers[0], planes.buffers[1], planes.buffers[2], memory_.oqhScratch},
+                        AneFfnOqhUnrotateParams{.full_k = planes.fullK,
+                                                .row_base = row,
+                                                .total_rows = rows,
+                                                .chunk_row0 = chunkRow0,
+                                                .col_base = colBase,
+                                                .cols = segWidth,
+                                                .scratch_stride = segWidth,
+                                                .rows_descend = 0u,
+                                                .cols_descend = 1u},
+                        {chunkRows / TRELLIS_OUTPUT_BLOCK, segWidth / 64u, 1}, {TRELLIS_OUTPUT_BLOCK, 1, 1});
+              graph.specialize({{ANE_FFN_CONSTANT_FORMAT, planes.trellisCode}});
+              graph.add("ane_ffn_oqh_row_scale_intermediate",
+                        {memory_.oqhScratch, planes.buffers[1], scalesBuf, memory_.signs},
+                        AneFfnOqhPackParams{.rot_in = planes.rotIn,
+                                            .chunk_row0 = chunkRow0,
+                                            .chunk_rows = chunkRows,
+                                            .src_col_base = colBase,
+                                            .scratch_col0 = 0u,
+                                            .scratch_stride = segWidth,
+                                            .width = segWidth,
+                                            .stride = 0u,
+                                            .scale_stride = 0u,
+                                            .group_scale_stride = 0u,
+                                            .cols_descend = 1u,
+                                            .flag = seg > 0 ? 1u : 0u},
+                        {chunkRows / ANE_FFN_WEIGHT_ROWS, 1, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+            }
+          }
+        }
       };
       add(Matrix::Gate, channels.gpu, 0, channels.hidden, channels.ane, Rotation::Inputs);
       add(Matrix::Up, channels.gpu, 0, channels.hidden, channels.ane, Rotation::Inputs);
@@ -601,33 +814,225 @@ void AneFfn::addWeights(metal::CommandGraph &graph, uint32_t layer, uint32_t set
   const Share &current = share();
   const Shape &channels = current.shape;
   const Weights &target = memory_.sets[set];
-  const auto add = [&](Matrix matrix, const ane::Surface &output, const ane::Surface &scale, uint32_t row,
-                       uint32_t input, uint32_t width, uint32_t rows, Rotation rotation) {
+  const bool int4 = precision_ == Precision::Int4;
+  const auto addGguf = [&](Matrix matrix, const ane::Surface &output, const ane::Surface &scale,
+                           const ane::Surface *groupScale, uint32_t row, uint32_t input, uint32_t width, uint32_t rows,
+                           Rotation rotation) {
     const Planes &planes = source[static_cast<size_t>(matrix)];
     const uint32_t scaleStride = scale.strideBytes / uint32_t{sizeof(_Float16)};
-    requireBytes(output.buffer, rowBytes(rows, output.strideBytes, width, 1), "ANE FFN weight surface");
+    const uint32_t weightWidth = int4 ? width / 2 : width;
+    requireBytes(output.buffer, rowBytes(rows, output.strideBytes, weightWidth, 1), "ANE FFN weight surface");
     requireBytes(scale.buffer, rowBytes(rows, scaleStride, 1, sizeof(_Float16)), "ANE FFN weight scale surface");
-    graph.add(kernel("ane_ffn_weights_gguf", rotation),
-              {planes.buffers[0], planes.buffers[1], planes.buffers[2], rowScales(current, layer, matrix),
-               output.buffer, scale.buffer, memory_.signs},
-              AneFfnWeightParams{planes.groups, row, input, width, output.strideBytes, scaleStride, rows},
-              {rows / ANE_FFN_WEIGHT_ROWS, (width + ANE_FFN_INTERMEDIATE_BLOCK - 1) / ANE_FFN_INTERMEDIATE_BLOCK, 1},
-              {ANE_FFN_WEIGHT_THREADS, 1, 1});
-    graph.specialize({{ANE_FFN_CONSTANT_FORMAT, planes.format}});
+    const uint32_t colGroups = (width + ANE_FFN_INTERMEDIATE_BLOCK - 1) / ANE_FFN_INTERMEDIATE_BLOCK;
+    if (!int4) {
+      graph.add(kernel("ane_ffn_weights_gguf", rotation),
+                {planes.buffers[0], planes.buffers[1], planes.buffers[2], rowScales(current, layer, matrix),
+                 output.buffer, scale.buffer, memory_.signs},
+                AneFfnWeightParams{planes.groups, row, input, width, output.strideBytes, scaleStride, rows},
+                {rows / ANE_FFN_WEIGHT_ROWS, colGroups, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+      graph.specialize({{ANE_FFN_CONSTANT_FORMAT, planes.format}});
+      return;
+    }
+    const uint32_t gsStride = groupScale->strideBytes / uint32_t{sizeof(_Float16)};
+    requireBytes(groupScale->buffer, rowBytes(rows, gsStride, width / ANE_FFN_INT4_GROUP, sizeof(_Float16)),
+                 "ANE FFN weight group scale surface");
+    for (uint32_t halfPass = 0; halfPass < 2; ++halfPass) {
+      graph.add(kernel("ane_ffn_weights_gguf_int4", rotation),
+                {planes.buffers[0], planes.buffers[1], planes.buffers[2], rowScales(current, layer, matrix),
+                 output.buffer, scale.buffer, groupScale->buffer, memory_.signs},
+                AneFfnInt4WeightParams{planes.groups, row, input, width, output.strideBytes, scaleStride, gsStride,
+                                       rows, halfPass},
+                {rows / ANE_FFN_WEIGHT_ROWS, colGroups, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+      graph.specialize({{ANE_FFN_CONSTANT_FORMAT, planes.format}});
+    }
   };
-  uint32_t input = 0;
-  for (size_t k = 0; k < channels.inputSegments.size(); ++k) {
-    const uint32_t width = channels.inputSegments[k];
-    add(Matrix::Gate, target.gate[k], target.gateScale, channels.gpu, input, width, channels.ane, Rotation::Inputs);
-    add(Matrix::Up, target.up[k], target.upScale, channels.gpu, input, width, channels.ane, Rotation::Inputs);
-    input += width;
+  const auto addOqhInputs = [&](Matrix matrix, const std::vector<ane::Surface> &outputs,
+                                const std::vector<ane::Surface> &groupScales, const ane::Surface &scale) {
+    const Planes &planes = source[static_cast<size_t>(matrix)];
+    const uint32_t scaleStride = scale.strideBytes / uint32_t{sizeof(_Float16)};
+    const metal::MetalBuffer scalesBuf = rowScales(current, layer, matrix);
+    requireBytes(scale.buffer, rowBytes(channels.ane, scaleStride, 1, sizeof(_Float16)),
+                 "ANE FFN weight scale surface");
+    for (size_t k = 0; k < channels.inputSegments.size(); ++k) {
+      const uint32_t width = channels.inputSegments[k];
+      requireBytes(outputs[k].buffer, rowBytes(channels.ane, outputs[k].strideBytes, int4 ? width / 2 : width, 1),
+                   "ANE FFN weight surface");
+      if (int4)
+        requireBytes(groupScales[k].buffer,
+                     rowBytes(channels.ane, groupScales[k].strideBytes / uint32_t{sizeof(_Float16)},
+                              width / ANE_FFN_INT4_GROUP, sizeof(_Float16)),
+                     "ANE FFN weight group scale surface");
+    }
+    for (uint32_t chunkRow0 = 0; chunkRow0 < channels.ane; chunkRow0 += ANE_FFN_OQH_CHUNK_ROWS) {
+      const uint32_t chunkRows = std::min(ANE_FFN_OQH_CHUNK_ROWS, channels.ane - chunkRow0);
+      graph.add("ane_ffn_oqh_unrotate_cols",
+                {planes.buffers[0], planes.buffers[1], planes.buffers[2], memory_.oqhScratch},
+                AneFfnOqhUnrotateParams{.full_k = planes.fullK,
+                                        .row_base = channels.gpu,
+                                        .total_rows = channels.ane,
+                                        .chunk_row0 = chunkRow0,
+                                        .col_base = 0u,
+                                        .cols = channels.hidden,
+                                        .scratch_stride = channels.hidden,
+                                        .rows_descend = 1u,
+                                        .cols_descend = 0u},
+                {chunkRows / TRELLIS_OUTPUT_BLOCK, channels.hidden / 64u, 1}, {TRELLIS_OUTPUT_BLOCK, 1, 1});
+      graph.specialize({{ANE_FFN_CONSTANT_FORMAT, planes.trellisCode}});
+      uint32_t input = 0;
+      for (size_t k = 0; k < channels.inputSegments.size(); ++k) {
+        const uint32_t width = channels.inputSegments[k];
+        const uint32_t rowGroups = planes.rotIn <= 512u ? chunkRows / ANE_FFN_WEIGHT_ROWS : chunkRows;
+        const uint32_t colGroups = planes.rotIn <= 512u
+                                       ? (width + 511u) / 512u
+                                       : ((input + width - 1u) / planes.rotIn) - (input / planes.rotIn) + 1u;
+        if (!int4) {
+          graph.add("ane_ffn_oqh_weights_int8_inputs",
+                    {memory_.oqhScratch, planes.buffers[1], scalesBuf, outputs[k].buffer, scale.buffer, memory_.signs},
+                    AneFfnOqhPackParams{.rot_in = planes.rotIn,
+                                        .chunk_row0 = chunkRow0,
+                                        .chunk_rows = chunkRows,
+                                        .src_col_base = 0u,
+                                        .scratch_col0 = input,
+                                        .scratch_stride = channels.hidden,
+                                        .width = width,
+                                        .stride = outputs[k].strideBytes,
+                                        .scale_stride = scaleStride,
+                                        .group_scale_stride = 0u,
+                                        .cols_descend = 0u,
+                                        .flag = k == 0 ? 1u : 0u},
+                    {rowGroups, colGroups, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+        } else {
+          const uint32_t gsStride = groupScales[k].strideBytes / uint32_t{sizeof(_Float16)};
+          for (uint32_t halfPass = 0; halfPass < 2; ++halfPass)
+            graph.add("ane_ffn_oqh_weights_int4_inputs",
+                      {memory_.oqhScratch, planes.buffers[1], scalesBuf, outputs[k].buffer, scale.buffer,
+                       groupScales[k].buffer, memory_.signs},
+                      AneFfnOqhPackParams{.rot_in = planes.rotIn,
+                                          .chunk_row0 = chunkRow0,
+                                          .chunk_rows = chunkRows,
+                                          .src_col_base = 0u,
+                                          .scratch_col0 = input,
+                                          .scratch_stride = channels.hidden,
+                                          .width = width,
+                                          .stride = outputs[k].strideBytes,
+                                          .scale_stride = scaleStride,
+                                          .group_scale_stride = gsStride,
+                                          .cols_descend = 0u,
+                                          .flag = halfPass},
+                      {rowGroups, colGroups, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+        }
+        input += width;
+      }
+    }
+  };
+  const auto addOqhDown = [&]() {
+    const Planes &planes = source[static_cast<size_t>(Matrix::Down)];
+    const uint32_t scaleStride = target.downScale.strideBytes / uint32_t{sizeof(_Float16)};
+    const metal::MetalBuffer scalesBuf = rowScales(current, layer, Matrix::Down);
+    requireBytes(target.downScale.buffer, rowBytes(channels.hidden, scaleStride, 1, sizeof(_Float16)),
+                 "ANE FFN weight scale surface");
+    for (size_t i = 0; i < channels.downSegments.size(); ++i) {
+      const uint32_t width = channels.downSegments[i];
+      requireBytes(target.down[i].buffer, rowBytes(channels.hidden, target.down[i].strideBytes, int4 ? width / 2 : width, 1),
+                   "ANE FFN weight surface");
+      if (int4)
+        requireBytes(target.downGroupScale[i].buffer,
+                     rowBytes(channels.hidden, target.downGroupScale[i].strideBytes / uint32_t{sizeof(_Float16)},
+                              width / ANE_FFN_INT4_GROUP, sizeof(_Float16)),
+                     "ANE FFN weight group scale surface");
+    }
+    for (uint32_t chunkRow0 = 0; chunkRow0 < channels.hidden; chunkRow0 += ANE_FFN_OQH_CHUNK_ROWS) {
+      const uint32_t chunkRows = std::min(ANE_FFN_OQH_CHUNK_ROWS, channels.hidden - chunkRow0);
+      uint32_t end = channels.intermediate;
+      for (size_t i = 0; i < channels.downSegments.size(); ++i) {
+        const uint32_t width = channels.downSegments[i];
+        const uint32_t colBase = end - width;
+        end -= width;
+        graph.add("ane_ffn_oqh_unrotate_cols",
+                  {planes.buffers[0], planes.buffers[1], planes.buffers[2], memory_.oqhScratch},
+                  AneFfnOqhUnrotateParams{.full_k = planes.fullK,
+                                          .row_base = 0u,
+                                          .total_rows = channels.hidden,
+                                          .chunk_row0 = chunkRow0,
+                                          .col_base = colBase,
+                                          .cols = width,
+                                          .scratch_stride = width,
+                                          .rows_descend = 0u,
+                                          .cols_descend = 1u},
+                  {chunkRows / TRELLIS_OUTPUT_BLOCK, width / 64u, 1}, {TRELLIS_OUTPUT_BLOCK, 1, 1});
+        graph.specialize({{ANE_FFN_CONSTANT_FORMAT, planes.trellisCode}});
+        if (!int4) {
+          graph.add("ane_ffn_oqh_weights_int8_intermediate",
+                    {memory_.oqhScratch, planes.buffers[1], scalesBuf, target.down[i].buffer, target.downScale.buffer,
+                     memory_.signs},
+                    AneFfnOqhPackParams{.rot_in = planes.rotIn,
+                                        .chunk_row0 = chunkRow0,
+                                        .chunk_rows = chunkRows,
+                                        .src_col_base = colBase,
+                                        .scratch_col0 = 0u,
+                                        .scratch_stride = width,
+                                        .width = width,
+                                        .stride = target.down[i].strideBytes,
+                                        .scale_stride = scaleStride,
+                                        .group_scale_stride = 0u,
+                                        .cols_descend = 1u,
+                                        .flag = i == 0 ? 1u : 0u},
+                    {chunkRows / ANE_FFN_WEIGHT_ROWS, width / 512u, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+        } else {
+          const uint32_t gsStride = target.downGroupScale[i].strideBytes / uint32_t{sizeof(_Float16)};
+          for (uint32_t halfPass = 0; halfPass < 2; ++halfPass)
+            graph.add("ane_ffn_oqh_weights_int4_intermediate",
+                      {memory_.oqhScratch, planes.buffers[1], scalesBuf, target.down[i].buffer, target.downScale.buffer,
+                       target.downGroupScale[i].buffer, memory_.signs},
+                      AneFfnOqhPackParams{.rot_in = planes.rotIn,
+                                          .chunk_row0 = chunkRow0,
+                                          .chunk_rows = chunkRows,
+                                          .src_col_base = colBase,
+                                          .scratch_col0 = 0u,
+                                          .scratch_stride = width,
+                                          .width = width,
+                                          .stride = target.down[i].strideBytes,
+                                          .scale_stride = scaleStride,
+                                          .group_scale_stride = gsStride,
+                                          .cols_descend = 1u,
+                                          .flag = halfPass},
+                      {chunkRows / ANE_FFN_WEIGHT_ROWS, width / 512u, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+        }
+      }
+    }
+  };
+  if (source[static_cast<size_t>(Matrix::Gate)].trellis)
+    addOqhInputs(Matrix::Gate, target.gate, target.gateGroupScale, target.gateScale);
+  else {
+    uint32_t input = 0;
+    for (size_t k = 0; k < channels.inputSegments.size(); ++k) {
+      const uint32_t width = channels.inputSegments[k];
+      addGguf(Matrix::Gate, target.gate[k], target.gateScale, int4 ? &target.gateGroupScale[k] : nullptr, channels.gpu,
+              input, width, channels.ane, Rotation::Inputs);
+      input += width;
+    }
   }
-  uint32_t end = channels.intermediate;
-  for (size_t i = 0; i < channels.downSegments.size(); ++i) {
-    const uint32_t width = channels.downSegments[i];
-    add(Matrix::Down, target.down[i], target.downScale, 0, end - width, width, channels.hidden,
-        Rotation::Intermediate);
-    end -= width;
+  if (source[static_cast<size_t>(Matrix::Up)].trellis)
+    addOqhInputs(Matrix::Up, target.up, target.upGroupScale, target.upScale);
+  else {
+    uint32_t input = 0;
+    for (size_t k = 0; k < channels.inputSegments.size(); ++k) {
+      const uint32_t width = channels.inputSegments[k];
+      addGguf(Matrix::Up, target.up[k], target.upScale, int4 ? &target.upGroupScale[k] : nullptr, channels.gpu, input,
+              width, channels.ane, Rotation::Inputs);
+      input += width;
+    }
+  }
+  if (source[static_cast<size_t>(Matrix::Down)].trellis)
+    addOqhDown();
+  else {
+    uint32_t end = channels.intermediate;
+    for (size_t i = 0; i < channels.downSegments.size(); ++i) {
+      const uint32_t width = channels.downSegments[i];
+      addGguf(Matrix::Down, target.down[i], target.downScale, int4 ? &target.downGroupScale[i] : nullptr, 0,
+              end - width, width, channels.hidden, Rotation::Intermediate);
+      end -= width;
+    }
   }
 }
 
@@ -925,7 +1330,8 @@ double AneFfn::verify(std::span<const SwiGluProjections> layers, const PrefillFf
         contribution += (double(gpu[i]) - part[i]) * (double(gpu[i]) - part[i]);
       }
       const double error = std::sqrt(difference / contribution);
-      if (!(error <= kMaximumAneError))
+      const double maxError = precision_ == Precision::Int4 ? kMaximumAneInt4Error : kMaximumAneError;
+      if (!(error <= maxError))
         fail("differs from the GPU alone's by " + std::to_string(100.0 * error) + "% of the Neural Engine's part");
       worst = std::max(worst, error);
     }

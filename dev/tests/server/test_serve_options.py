@@ -168,6 +168,9 @@ OPTIONS = {
         [(["--recalibrate-ane"], True)],
         [["--recalibrate-ane", "--disable-ane"]],
     ),
+    "--ane-weights": values(
+        "--ane-weights", {"int8": "int8", "int4": "int4"}, ("", "fp16", "INT4", "q4")
+    ),
     "--activations": values(
         "--activations", {"auto": "auto", "bf16": "bf16"}, ("", "on", "off", "BF16")
     ),

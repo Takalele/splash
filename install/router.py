@@ -556,6 +556,7 @@ def _adapt_served_args(served, installed, family_info, overrides, family_name=No
         served.reasoning_effort = None
     if per_model.get("disable_ane"):
         served.recalibrate_ane = False
+        served.ane_weights = "int8"
     model_aliases = overrides.aliases.for_model(installed.model)
     served.served_model_name = list(model_aliases)
     if not model_aliases:

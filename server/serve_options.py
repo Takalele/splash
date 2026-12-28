@@ -1125,6 +1125,19 @@ SERVE_OPTIONS = (
         needs="dense_ffn",
     ),
     ServeOption(
+        "--ane-weights",
+        "requests",
+        dict(
+            choices=("int8", "int4"),
+            default="int8",
+            help="weight precision packed for the Neural Engine FFN split: "
+            "int8 (default, fastest W8A8 prefill) or int4 (packed 4-bit "
+            "group-wise weights, ~44%% smaller ANE memory footprint)",
+        ),
+        engine=EngineArgument("--ane-weights"),
+        needs="dense_ffn",
+    ),
+    ServeOption(
         "--activations",
         "requests",
         dict(
@@ -1252,6 +1265,7 @@ RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--cached-states": None,
     "--disable-ane": True,
     "--recalibrate-ane": None,
+    "--ane-weights": None,
     "--moe-topk": None,
 }
 

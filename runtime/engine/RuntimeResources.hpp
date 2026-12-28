@@ -275,7 +275,8 @@ private:
                    std::unique_ptr<DiskSpace> diskSpace,
                    std::unique_ptr<KvPool> kvPool,
                    std::unique_ptr<engine::Cache> cache,
-                   AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
+                   AneFfnStart aneFfn, ops::AneFfn::Precision aneFfnWeights, kv::Format kvFormat, std::string buildId,
+                   std::function<bool()> cancelled,
                    std::unique_ptr<model::KvBlockCache> blockCache,
                    std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
                    model::VerifyRows verifyRows);
@@ -307,6 +308,7 @@ private:
   ReleasableMemory releasableMemory_;
   AneFfnOutcome aneFfnOutcome_;
   std::optional<AneFfnStart> aneFfnPending_;
+  ops::AneFfn::Precision aneFfnWeights_ = ops::AneFfn::Precision::Int8;
   kv::Format kvFormat_;
   std::string buildId_;
   std::function<bool()> cancelled_;
@@ -324,6 +326,7 @@ struct AneFfnTiming final {
   using Use = std::function<void(const ops::PrefillFfnBuffers &, const std::array<metal::MetalBuffer, 2> &)>;
   std::function<bool()> cancelled;
   std::function<void(const Use &)> buffers;
+  ops::AneFfn::Precision weights = ops::AneFfn::Precision::Int8;
 };
 
 // Valid while `backend`, `loaded` and `operators` are. Calibrations are cached by shape, device, macOS and `buildId`.

@@ -167,6 +167,10 @@ void testServerCommandLines(const char *path) {
       {"idle_sleep", [](NativeArguments &read) { read.preventIdleSleep = false; }},
       {"disable_ane", [](NativeArguments &read) { read.resources.aneFfn.enabled = false; }},
       {"recalibrate_ane", [](NativeArguments &read) { read.resources.aneFfn.recalibrate = true; }},
+      {"ane_weights_int4",
+       [](NativeArguments &read) { read.resources.aneFfn.weights = ops::AneFfn::Precision::Int4; }},
+      {"ane_weights_default",
+       [](NativeArguments &read) { read.resources.aneFfn.weights = ops::AneFfn::Precision::Int8; }},
       {"activations_bf16", [](NativeArguments &read) { read.resources.int8Activations = ops::Int8Activations::Off; }},
       {"verify_rows_all", [](NativeArguments &read) { read.resources.verifyRows = model::VerifyRows::All; }},
       // The defaults the server leaves out are the engine's: each meaning
@@ -238,6 +242,7 @@ void testServerCommandLines(const char *path) {
            a.exactCachedStates == b.exactCachedStates && a.maximumImagePatches == b.maximumImagePatches &&
            a.maximumVideoBytes == b.maximumVideoBytes && a.idleReleaseSeconds == b.idleReleaseSeconds &&
            a.aneFfn.enabled == b.aneFfn.enabled && a.aneFfn.recalibrate == b.aneFfn.recalibrate &&
+           a.aneFfn.weights == b.aneFfn.weights &&
            a.pleMemory == b.pleMemory && a.pleFileCache == b.pleFileCache &&
            a.expertMemory == b.expertMemory && a.expertFileCache == b.expertFileCache &&
            a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
@@ -266,6 +271,12 @@ void testNeuralEngine() {
               parse(model, {"auto", "auto", "--ane", "on"}).resources.aneFfn.enabled &&
               !parse(model, {"auto", "auto", "--ane", "off"}).resources.aneFfn.enabled,
           "--ane did not reach the arguments as given");
+  require(parse(model, {"auto", "auto"}).resources.aneFfn.weights == ops::AneFfn::Precision::Int8 &&
+              parse(model, {"auto", "auto", "--ane-weights", "int8"}).resources.aneFfn.weights ==
+                  ops::AneFfn::Precision::Int8 &&
+              parse(model, {"auto", "auto", "--ane-weights", "int4"}).resources.aneFfn.weights ==
+                  ops::AneFfn::Precision::Int4,
+          "--ane-weights did not reach the arguments as given");
 }
 
 // Activations may round to int8 under --activations auto and stay bf16 under
@@ -370,6 +381,8 @@ void testRefusals() {
           "--idle-sleep requires prevent or allow");
   refuses({"auto", "auto", "--ane", "gpu"}, "--ane requires on or off");
   refuses({"auto", "auto", "--ane-calibration", "on"}, "--ane-calibration requires again");
+  for (const char *value : {"fp16", "q4", "INT4", ""})
+    refuses({"auto", "auto", "--ane-weights", value}, "--ane-weights requires int8 or int4");
   for (const char *value : {"on", "off", "BF16", ""})
     refuses({"auto", "auto", "--activations", value}, "--activations requires auto or bf16");
   for (const char *value : {"q8", "published", "16", "AUTO", "bf16", ""})

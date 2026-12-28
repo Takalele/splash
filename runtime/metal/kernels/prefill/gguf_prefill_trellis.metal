@@ -21,11 +21,12 @@ inline void trellis_prefill_tile(device const bfloat *input, device const uint *
   static_assert(kRows * kBlock * sizeof(float) <= TRELLIS_PREFILL_SIMDGROUPS * kColumns * kUnit * sizeof(half),
                 "a fragment's rows of the block fit the stage");
   const uint K = p.input_size, units = K / kUnit;
+  const uint full_k = p.plane_inputs ? p.plane_inputs : K;
   const uint tile0 = tile * TRELLIS_PREFILL_ROWS, tile_live = min(p.rows - tile0, uint(TRELLIS_PREFILL_ROWS));
   const uint local0 = block * kBlock, block0 = p.offset[segment] + local0, tensor_code = p.code[segment];
   device const uchar *bytes = reinterpret_cast<device const uchar *>(input);
   device const float *sums = reinterpret_cast<device const float *>(bytes + p.sums_offset);
-  device const uint *output_signs = signs + K / 32;
+  device const uint *output_signs = signs + full_k / 32;
   const uint blocks = K / p.block;
   // An fp32 destination's rows carry their low parts (trellis_rotate_block Split).
   constexpr bool Split = is_same_v<Out, float>;
@@ -51,7 +52,7 @@ inline void trellis_prefill_tile(device const bfloat *input, device const uint *
   for (ushort e = 0; e < s0.get_capacity(); ++e) s0[e] = s1[e] = 0.0f;
   const bool second = tile_live > kRows;   // uniform per threadgroup
   trellis_codes()(tensor_code, [&](uint code) {
-    const uint words = trellis_words(code), strip_words = K / 16 * words;
+    const uint words = trellis_words(code), strip_words = full_k / 16 * words;
     const half centre = trellis_staged_centre(code);
     device const uint *strip = tiles + ulong(local0 / 16 + sg * 2 + lane / 16) * strip_words;
     for (uint u = 0; u < units; ++u) {

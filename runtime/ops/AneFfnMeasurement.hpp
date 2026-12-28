@@ -17,7 +17,7 @@ class Measurement final {
 public:
   Measurement(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
               const PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden,
-              std::function<bool()> interrupted);
+              std::function<bool()> interrupted, AneFfn::Precision precision = AneFfn::Precision::Int8);
 
   // The GPU alone and full chunks at the two shares calibration fits, of `most` units at most, on layers spread over
   // the model; no mixer.
@@ -43,6 +43,7 @@ private:
   std::array<metal::MetalBuffer, 2> hidden_;
   std::function<bool()> interrupted_;
   const Linear linear_;
+  AneFfn::Precision precision_ = AneFfn::Precision::Int8;
 };
 
 } // namespace splash::ops::ane_ffn

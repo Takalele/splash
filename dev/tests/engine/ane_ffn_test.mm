@@ -12,6 +12,7 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/AneFfn.h"
 #include "metal/abi/QuantFormat.h"
+#include "metal/abi/Trellis.h"
 #include "ops/AneFfn.hpp"
 #include "ops/AneFfnMeasurement.hpp"
 #include "ops/Linear.hpp"
@@ -391,6 +392,39 @@ Model ggufModel(MetalBackend &backend) {
   return blockModel(backend, "GGUF", {{{Q4K, Q4K, Q5K}, {Q5K, Q5K, Q4K}, {Q4K, Q5K, Q80}}});
 }
 
+// Synthetic oQh v2 Trellis model matching Muse-Glimmer's hidden=6656 (rotIn=512) or kHidden=5120 (rotIn=1024).
+Model trellisModel(MetalBackend &backend, std::string name, uint32_t hidden,
+                   const std::array<std::array<uint32_t, 3>, kLayers> &codes) {
+  Model model{std::move(name), {}, {}, hidden};
+  const std::array<LinearMatrix, 3> matrices{
+      {{model.intermediate, hidden}, {model.intermediate, hidden}, {hidden, model.intermediate}}};
+  std::uniform_real_distribution<float> scaleDist(0.0005f, 0.002f);
+  for (uint32_t layer = 0; layer < kLayers; ++layer)
+    for (uint32_t index = 0; index < 3; ++index) {
+      const uint32_t code = codes[layer][index];
+      const auto [n, k] = matrices[index];
+      const uint32_t rotIn = std::min<uint32_t>(index == 2 ? 512u : TRELLIS_ROTATION_MAX, k & -k);
+      const uint32_t wordsPerTile = trellis_words(code);
+      std::vector<uint32_t> words(uint64_t{n} * k / 256 * wordsPerTile);
+      for (uint32_t &w : words) w = rng();
+      // Interleave 4 tiles per 64-col unit as WeightStore loads them for k % 64 == 0.
+      std::vector<uint32_t> interleaved(words.size());
+      for (size_t base = 0; base < words.size(); base += 4 * wordsPerTile)
+        for (uint32_t word = 0; word < wordsPerTile; ++word)
+          for (uint32_t tile = 0; tile < 4; ++tile)
+            interleaved[base + word * 4 + tile] = words[base + tile * wordsPerTile + word];
+      std::vector<uint32_t> signs((n + k) / 32);
+      for (uint32_t &s : signs) s = rng();
+      std::vector<float> scales(n);
+      for (float &s : scales) s = scaleDist(rng);
+      model.projections.emplace_back(
+          n, k,
+          BlockWeights{{QuantizedSegment::trellis(code, rotIn, TRELLIS_OUTPUT_BLOCK, n, k, upload(backend, interleaved),
+                                                  upload(backend, signs), upload(backend, scales))}});
+    }
+  return withLayers(std::move(model));
+}
+
 // Which layers and shares the split takes.
 void takes(const Model &mlx, const Model &gguf) {
   if (AneFfn::unsupported(mlx.layers) || AneFfn::unsupported(gguf.layers))
@@ -467,14 +501,18 @@ struct Chunk {
   PrefillFfnBuffers ffn;
   std::array<MetalBuffer, 2> hidden;
 };
-Chunk chunk(MetalBackend &backend, uint32_t rows, uint32_t hidden = kHidden) {
+Chunk chunk(MetalBackend &backend, uint32_t rows, uint32_t hidden = kHidden,
+            std::span<const SwiGluProjections> layers = {}) {
   const auto bf16Rows = [&](uint32_t width) { return test::sharedBuffer(backend, uint64_t{rows} * width * 2); };
   const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
   LinearScratchSize size = linear.scratchSize({kIntermediate, hidden}, SPLASH_PREFILL_TOKEN_BUDGET);
   size.include(linear.scratchSize({hidden, kIntermediate}, SPLASH_PREFILL_TOKEN_BUDGET));
+  for (const SwiGluProjections &layer : layers)
+    for (const Projection *p : {layer.gate, layer.up, layer.down})
+      size.include(linear.scratchSize(p->shape(), SPLASH_PREFILL_TOKEN_BUDGET));
   const auto bytes = [&](uint64_t count) { return count ? test::sharedBuffer(backend, count) : MetalBuffer{}; };
   return {{bf16Rows(hidden), bf16Rows(kIntermediate), bf16Rows(kIntermediate),
-           {.input = bytes(size.input), .sums = bytes(size.sums)}},
+           {.input = bytes(size.input), .sums = bytes(size.sums), .rotated = bytes(size.rotated)}},
           {bf16Rows(2 * hidden), bf16Rows(2 * hidden)}};
 }
 // Normal values scaled by row(r) into the leading rows of the chunk's normalized rows.
@@ -591,13 +629,70 @@ constexpr AneFfn::Shares kShares{kAneUnits, kAneUnits};
 constexpr AneFfn::Rows kBothRows{AneFfn::kMinimumRows, 2 * AneFfn::kMinimumRows};
 constexpr AneFfn::Rows kOneStep{AneFfn::kMinimumRows, 0};
 std::unique_ptr<AneFfn> splitOf(MetalBackend &backend, const Model &model, AneFfn::Shares shares = kShares,
-                                AneFfn::Rows rows = kBothRows, std::optional<bool> blocks = std::nullopt) {
+                                AneFfn::Rows rows = kBothRows, std::optional<bool> blocks = std::nullopt,
+                                AneFfn::Precision precision = AneFfn::Precision::Int8) {
   const std::vector<Projection> copies = model.projections;
   std::vector<SwiGluProjections> layers;
   for (uint32_t layer = 0; layer < kLayers; ++layer)
     layers.push_back({&copies[3 * layer], &copies[3 * layer + 1], &copies[3 * layer + 2]});
   return std::make_unique<AneFfn>(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill),
-                                  layers, shares, rows, nullptr, blocks, model.end());
+                                  layers, shares, rows, nullptr, blocks, model.end(), precision);
+}
+
+void splitPrecisionAndTrellis(MetalBackend &backend, const Linear &linear, const Model &gguf, const Chunk &buffers) {
+  // 1. GGUF int4: calibrationKey separation, plannedBytes reduction, allocatedBytes <= planned, verify() passes.
+  const std::string keyInt8 = AneFfn::calibrationKey(gguf.layers, linear, AneFfn::Precision::Int8);
+  const std::string keyInt4 = AneFfn::calibrationKey(gguf.layers, linear, AneFfn::Precision::Int4);
+  if (keyInt8 == keyInt4) fail("int8 and int4 share a calibration key");
+  const uint64_t bytesInt8 = AneFfn::plannedBytes(gguf.layers, kShares, gguf.end(), AneFfn::Precision::Int8);
+  const uint64_t bytesInt4 = AneFfn::plannedBytes(gguf.layers, kShares, gguf.end(), AneFfn::Precision::Int4);
+  if (!(bytesInt4 < bytesInt8 * 3 / 4))
+    fail("int4 plannedBytes (" + std::to_string(bytesInt4) + ") did not save expected memory vs int8 (" +
+         std::to_string(bytesInt8) + ")");
+  for (const bool blocks : {false, true}) {
+    const std::unique_ptr<AneFfn> split4 =
+        splitOf(backend, gguf, kShares, kBothRows, blocks, AneFfn::Precision::Int4);
+    if (split4->allocatedBytes() > bytesInt4)
+      fail("GGUF int4 allocated " + std::to_string(split4->allocatedBytes()) + " > planned " +
+           std::to_string(bytesInt4));
+    const double err = split4->verify(gguf.layers, buffers.ffn, buffers.hidden);
+    std::cout << "  GGUF int4 (" << (blocks ? "blocks" : "whole") << "): " << 100.0 * err
+              << "% from the GPU alone on the Neural Engine's part (planned " << bytesInt4 / (1024 * 1024)
+              << " MiB vs int8 " << bytesInt8 / (1024 * 1024) << " MiB)\n";
+  }
+  section("int4 GGUF: calibration key distinct, planned memory reduced, and verify() passes whole and in blocks");
+
+  // 2. oQh v2 Trellis (Muse-Glimmer hidden=6656, rotIn=512 AND wide hidden=5120, rotIn=1024) in both int8 and int4.
+  const Model trellisMuse = trellisModel(backend, "oQh v2 Trellis (H=6656, rotIn=512)", kMuseHidden,
+                                         {{{TrellisT3, TrellisT4, TrellisT3},
+                                           {TrellisT4, TrellisT3p5, TrellisT4},
+                                           {TrellisT3, TrellisT4, TrellisT5}}});
+  if (const char *why = AneFfn::unsupported(trellisMuse.layers))
+    fail(std::string("oQh v2 Trellis rejected: ") + why);
+  const Chunk museChunk = chunk(backend, AneFfn::kMaximumRows, kMuseHidden, trellisMuse.layers);
+  for (const AneFfn::Precision prec : {AneFfn::Precision::Int8, AneFfn::Precision::Int4}) {
+    const uint64_t planned = AneFfn::plannedBytes(trellisMuse.layers, kShares, trellisMuse.end(), prec);
+    const std::unique_ptr<AneFfn> splitT = splitOf(backend, trellisMuse, kShares, kBothRows, std::nullopt, prec);
+    if (splitT->allocatedBytes() > planned)
+      fail("oQh v2 Trellis allocated " + std::to_string(splitT->allocatedBytes()) + " > planned " +
+           std::to_string(planned));
+    const double err = splitT->verify(trellisMuse.layers, museChunk.ffn, museChunk.hidden);
+    std::cout << "  oQh v2 Trellis H=6656 " << (prec == AneFfn::Precision::Int4 ? "int4" : "int8") << ": "
+              << 100.0 * err << "% from the GPU alone on the Neural Engine's part (planned "
+              << planned / (1024 * 1024) << " MiB)\n";
+  }
+  const Model trellisWide = trellisModel(backend, "oQh v2 Trellis (H=5120, rotIn=1024)", kHidden,
+                                         {{{TrellisT4, TrellisT4, TrellisT4},
+                                           {TrellisT3, TrellisT3, TrellisT3},
+                                           {TrellisT4, TrellisT4, TrellisT4}}});
+  const Chunk wideChunk = chunk(backend, AneFfn::kMaximumRows, kHidden, trellisWide.layers);
+  for (const AneFfn::Precision prec : {AneFfn::Precision::Int8, AneFfn::Precision::Int4}) {
+    const std::unique_ptr<AneFfn> splitW = splitOf(backend, trellisWide, kShares, kBothRows, std::nullopt, prec);
+    const double err = splitW->verify(trellisWide.layers, wideChunk.ffn, wideChunk.hidden);
+    std::cout << "  oQh v2 Trellis H=5120 (rotIn=1024) " << (prec == AneFfn::Precision::Int4 ? "int4" : "int8") << ": "
+              << 100.0 * err << "% from the GPU alone on the Neural Engine's part\n";
+  }
+  section("oQh v2 Trellis: H=6656 (rotIn=512) and H=5120 (rotIn=1024) pass verify() in both int8 and int4");
 }
 
 void split(MetalBackend &backend, const Linear &linear, const Model &model, const Chunk &chunk) {
@@ -1139,6 +1234,7 @@ void split(MetalBackend &backend) {
   const Chunk buffers = chunk(backend, AneFfn::kMaximumRows);
   split(backend, linear, mlx, buffers);
   split(backend, linear, gguf, buffers);
+  splitPrecisionAndTrellis(backend, linear, gguf, buffers);
   pipelined(backend, linear, mlx, buffers);
   pipelined(backend, linear, gguf, buffers);
   programAndInFlight(backend, linear, mlx, buffers);

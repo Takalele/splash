@@ -120,8 +120,9 @@ std::string splitReason(const AneFfnPrepared &prepared, ops::AneFfn::Shares shar
   if (rows.oneStep && rows.twoSteps) reason << " and ";
   if (rows.twoSteps)
     reason << static_cast<double>(shares.twoSteps) / units << " in two steps from " << rows.twoSteps << " rows";
-  reason << timed << ", " << fixed(100.0 * prepared.error) << "% from the GPU alone on the Neural Engine's part ("
-         << how << ")";
+  reason << timed << ", " << fixed(100.0 * prepared.error) << "% from the GPU alone on the Neural Engine's part";
+  if (prepared.split && prepared.split->precision() == ops::AneFfn::Precision::Int4) reason << ", int4 weights";
+  reason << " (" << how << ")";
   return reason.str();
 }
 

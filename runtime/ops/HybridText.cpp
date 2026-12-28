@@ -160,7 +160,7 @@ void HybridText::projectTrellis(CommandGraph &graph, const TextMatrix &m, const 
                                      : std::string("gguf_matrix_trellis_") + (staged ? "s" : "") + ep + "_m" +
                                            std::to_string(trellisKernelRows(rows, staged));
   GgufTrellisParams params{rows, k, outStride, {n, 0u, 0u}, {code, 0u, 0u}, {outOffset, 0u, 0u}, 1u, block, sumsOff,
-                           lowOff};
+                           lowOff, 0u};
   metal::BufferList bindings{trellisRotated_, m.values, m.signs, m.scales, m.values, m.signs, m.scales,
                              m.values,        m.signs,  m.scales, out,     residual ? out : trellisRotated_};
   if (prefill) {

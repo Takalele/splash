@@ -630,7 +630,8 @@ RuntimeResources::RuntimeResources(
     std::unique_ptr<model::QwenStateStorage> stateStorage,
     std::unique_ptr<KvPageTier> kvTier, std::unique_ptr<DiskSpace> diskSpace,
     std::unique_ptr<KvPool> kvPool, std::unique_ptr<engine::Cache> cache,
-    AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
+    AneFfnStart aneFfn, ops::AneFfn::Precision aneFfnWeights, kv::Format kvFormat, std::string buildId,
+    std::function<bool()> cancelled,
     std::unique_ptr<model::KvBlockCache> blockCache,
     std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
     model::VerifyRows verifyRows)
@@ -650,7 +651,7 @@ RuntimeResources::RuntimeResources(
                                                 [this] {
                                                   if (aneFfn_) aneFfn_->restore();
                                                 }}),
-      aneFfnOutcome_(aneFfn.outcome), kvFormat_(kvFormat), buildId_(std::move(buildId)),
+      aneFfnOutcome_(aneFfn.outcome), aneFfnWeights_(aneFfnWeights), kvFormat_(kvFormat), buildId_(std::move(buildId)),
       cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows) {
   memoryGovernor_->setUnheld([this] { return model_.unheldVisionBytes(); });
   if (aneFfn.outcome.kind == AneFfnOutcome::Kind::Pending) aneFfnPending_ = std::move(aneFfn);
@@ -661,6 +662,7 @@ void RuntimeResources::finishAneFfn(double prefillMilliseconds, model::RuntimeMo
   AneFfnTiming timing;
   timing.cancelled = cancelled_;
   timing.buffers = [&runtime](const AneFfnTiming::Use &use) { runtime.withPrefillFfn(use); };
+  timing.weights = aneFfnWeights_;
   AneFfnFinished finished =
       engine::finishAneFfn(aneFfnModel(*backend_, model_, operators_, kvFormat_, buildId_, std::move(timing)),
                            *aneFfnPending_, prefillMilliseconds, cancelled_);
@@ -926,7 +928,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // The automatic tier gives way where the start holds more without its staging and floors.
     if (stateStagingBytes && config.cacheDisk.automatic) {
       const AneFfnModel split =
-          aneFfnModel(*backend, files.target, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
+          aneFfnModel(*backend, files.target, operators, config.kvFormat, config.buildId,
+                      {config.cancelled, {}, config.aneFfn.weights});
       // From what a start needs most to least.
       const std::array<std::string, 5> parts{
           "the model", "more of a " + std::to_string(requestedContextTokens) + "-token context",
@@ -1013,7 +1016,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     weights.hostHeldBackBytes = stats.chargedBytes - (stats.liveBytes - stats.loanBytes);
   }
   const AneFfnModel splitModel =
-      aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
+      aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId,
+                  {config.cancelled, {}, config.aneFfn.weights});
   reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr);
 
   const auto requirePlan = [&] {
@@ -1196,7 +1200,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(operators), std::move(memoryPlan), std::move(cacheIdentity),
         std::move(memoryGovernor), startClaim, std::move(startScope), std::move(kvPages), std::move(stateStorage),
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
-        std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
+        std::move(aneFfn), config.aneFfn.weights, config.kvFormat, config.buildId, config.cancelled,
+        std::move(blockCache),
         std::move(historyStream), config.kvSpillAlways, config.verifyRows));
     result->adoptPersistentCache();
     return result;
@@ -1434,10 +1439,11 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
       std::visit([](const auto &layout) { return layout.ffnEndsOnResidual; }, loaded.descriptor.target)
           ? ops::AneFfn::End::Residual
           : ops::AneFfn::End::PostNorm;
-  model.plannedBytes = [layers, end](uint32_t aneUnits) {
+  const ops::AneFfn::Precision precision = timing.weights;
+  model.plannedBytes = [layers, end, precision](uint32_t aneUnits) {
     // Commands of one step alone hold twice the rows a step, of one step's surfaces.
-    return std::max(ops::AneFfn::plannedBytes(*layers, {aneUnits, aneUnits}, end),
-                    ops::AneFfn::plannedBytes(*layers, {aneUnits, 0}, end));
+    return std::max(ops::AneFfn::plannedBytes(*layers, {aneUnits, aneUnits}, end, precision),
+                    ops::AneFfn::plannedBytes(*layers, {aneUnits, 0}, end, precision));
   };
   const auto on = [&backend, &loaded, &operators, format, buffers = timing.buffers](const AneFfnTiming::Use &use) {
     if (buffers)
@@ -1447,9 +1453,9 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   };
   const ops::Linear &linear = operators.linear();
   const std::function<bool()> cancelled = timing.cancelled;
-  const auto measured = [&backend, &linear, layers, cancelled, on](const auto &measure) {
+  const auto measured = [&backend, &linear, layers, cancelled, on, precision](const auto &measure) {
     on([&](const ops::PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
-      ops::ane_ffn::Measurement measurement(backend, linear, *layers, ffn, hidden, cancelled);
+      ops::ane_ffn::Measurement measurement(backend, linear, *layers, ffn, hidden, cancelled, precision);
       measure(measurement);
     });
   };
@@ -1463,20 +1469,22 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
     measured([&](ops::ane_ffn::Measurement &measurement) { timing = measurement.time(aneUnits); });
     return timing;
   };
-  model.prepare = [&backend, &linear, layers, cancelled, on, end](ops::AneFfn::Shares shares, ops::AneFfn::Rows rows,
-                                                                  bool timeChunks) {
+  model.prepare = [&backend, &linear, layers, cancelled, on, end, precision](ops::AneFfn::Shares shares,
+                                                                             ops::AneFfn::Rows rows,
+                                                                             bool timeChunks) {
     AneFfnPrepared prepared;
     on([&](const ops::PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
       // Timed on a split of its own before this one is made, so that no two splits are held at once.
       if (timeChunks)
-        prepared.chunks = ops::ane_ffn::Measurement(backend, linear, *layers, ffn, hidden, cancelled).chunks(shares);
-      prepared.split =
-          std::make_unique<ops::AneFfn>(backend, linear, *layers, shares, rows, cancelled, std::nullopt, end);
+        prepared.chunks =
+            ops::ane_ffn::Measurement(backend, linear, *layers, ffn, hidden, cancelled, precision).chunks(shares);
+      prepared.split = std::make_unique<ops::AneFfn>(backend, linear, *layers, shares, rows, cancelled, std::nullopt,
+                                                     end, precision);
       prepared.error = prepared.split->verify(*layers, ffn, hidden);
     });
     return prepared;
   };
-  const std::string key = ops::AneFfn::calibrationKey(*layers, linear) + " device " +
+  const std::string key = ops::AneFfn::calibrationKey(*layers, linear, precision) + " device " +
                           backend.capabilities().deviceName + " macos " +
                           [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String + " build " +
                           std::string(buildId) + " most ";
