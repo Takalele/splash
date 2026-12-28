@@ -89,6 +89,8 @@ struct MoeShape final {
   // Zero for hiddenSize.
   uint32_t routerInputSize = 0;
   ExpertActivation activation = ExpertActivation::SwiGlu;
+  // Edge0's routed experts project through a latent space instead of grouped GGUF tiles.
+  uint32_t edge0Latent = 0;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     // The intermediate width fills 64-column tiles.
@@ -197,6 +199,7 @@ private:
 
 struct MoeScratch;
 struct MoeBuffers;
+struct Edge0Weights;
 class MoePlan;
 class MoeExpertStream;
 
@@ -226,6 +229,8 @@ struct BlockMoeWeights final {
   bool fusedTrellisGateUp = false;
   // External expert backend (e.g. Fermion FV51) supplies routing and expert outputs directly.
   bool externalExperts = false;
+  // Replaces the routed segments and their slot tables; shared projections remain in the block.
+  std::shared_ptr<const Edge0Weights> edge0{};
   [[nodiscard]] bool loads() const;
 };
 // Whether a block's passes take int8 rows: a gated one's down pass only after its gate/up pass, an ungated one's each by
@@ -235,11 +240,13 @@ struct BlockMoeWeights final {
          (!p.shared.outputSize || quant_moe_int8_format(p.shared.formatId));
 }
 [[nodiscard]] inline bool moeInt8GateUp(const BlockMoeWeights &block) noexcept {
+  if (!block.up.routed.outputSize) return false;
   if (!block.gate.routed.outputSize) return quant_moe_int8_block_format(block.up.routed.formatId);
   return moeInt8Projection(block.gate) && moeInt8Projection(block.up);
 }
 [[nodiscard]] inline bool moeInt8Down(const BlockMoeWeights &block) noexcept {
   const BlockExpertProjection &p = block.down;
+  if (!p.routed.outputSize) return false;
   if (!block.gate.routed.outputSize) return quant_moe_int8_block_format(p.routed.formatId);
   return moeInt8GateUp(block) && quant_moe_int8_down_format(p.routed.formatId) &&
          (!p.shared.outputSize || quant_moe_int8_down_format(p.shared.formatId));
@@ -390,10 +397,11 @@ public:
   [[nodiscard]] uint32_t maximumTiles() const noexcept { return maximumTiles_; }
   // The gated GGUF staged passes read a step of at most MOE_NARROW_ROWS rows in place.
   [[nodiscard]] bool narrow() const noexcept {
-    return rows_ <= MOE_NARROW_ROWS && !config_.matrixTile && !shape_.trellisExperts && shape_.gated();
+    return rows_ <= MOE_NARROW_ROWS && !config_.matrixTile && !shape_.trellisExperts && !shape_.edge0Latent &&
+           shape_.gated();
   }
-  // The gate/up pass reads the rows through the grouped routes, and no gather runs.
-  [[nodiscard]] bool readsInPlace() const noexcept { return narrow() || config_.matrixTile; }
+  // The expert passes read the input directly and no gather runs.
+  [[nodiscard]] bool readsInPlace() const noexcept { return narrow() || config_.matrixTile || shape_.edge0Latent; }
   // A narrow step's matmul reads past its rows, and discards those sums.
   [[nodiscard]] uint32_t inputRows() const noexcept {
     return narrow() ? moe_matmul_rows(rows_, MOE_NARROW_ROWS) : rows_;

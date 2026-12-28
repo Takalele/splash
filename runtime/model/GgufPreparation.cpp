@@ -432,15 +432,6 @@ void quantizeFloat16Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
   }
 }
 
-// E4M3: 1.mmm * 2^(e - 7), or m * 2^-9 for e 0; no infinities, NaN only at S.1111.111.
-float widenFloat8(uint8_t bits) {
-  const int exponent = bits >> 3 & 15, mantissa = bits & 7;
-  const float magnitude = exponent == 15 && mantissa == 7 ? std::numeric_limits<float>::quiet_NaN()
-                          : exponent                      ? std::ldexp(float(8 + mantissa), exponent - 10)
-                                                          : std::ldexp(float(mantissa), -9);
-  return bits & 0x80 ? -magnitude : magnitude;
-}
-
 // E4M3 values times their tensor scale in F32, rounded to the nearest bf16 as the FP8 gather does. A NaN is refused.
 void scaleFloat8Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint8_t *to, SourceRead read) {
   const std::vector<float> g = tensorScales(rows, start, count, read);

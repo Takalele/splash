@@ -18,7 +18,7 @@ from pathlib import Path
 
 from server.images import PIXTRAL_MEAN, PIXTRAL_SIDE, PIXTRAL_STD
 
-from . import assembly, families, gguf, hub, models
+from . import assembly, edge0, families, gguf, hub, models
 
 # The tokenizer files an MLX target may supply, linked when present, from
 # its root or, where only it holds a tokenizer.json, from TOKENIZER_COMPAT.
@@ -88,8 +88,10 @@ def projector_named(name):
 
 
 def companion_named(name):
-    """Whether a GGUF is named as an MTP head, a DFlash draft or an importance matrix,
+    """Whether a GGUF is an embedding, MTP head, DFlash draft or importance matrix
     published beside a model; none is a target."""
+    if name.lower() == edge0.PLE:
+        return True
     stem = Path(name).stem.lower()
     return stem.startswith(("mtp-", "dflash-", "imatrix")) or stem.endswith(
         (".imatrix", "-imatrix")
@@ -704,6 +706,12 @@ def gguf_target(repo, names, scratch, *, projector=None):
     files = {"target/" + link: part for link, part in zip(linked, names, strict=True)}
     target = scratch / "target"
     target.mkdir()
+    pack = None
+    if names == [edge0.SKELETON] and (
+        edge0.MANIFEST in repo.files or edge0.PLE in repo.files
+    ):
+        pack, companions = edge0.inspect(repo, target)
+        files.update(("target/" + name, name) for name in companions)
     # The first part describes the model; of a later one the engine reads only split.no.
     first = None
     for link, part in zip(linked, names, strict=True):
@@ -715,7 +723,7 @@ def gguf_target(repo, names, scratch, *, projector=None):
         elif first.values.get("general.architecture") == "nemochonk":
             first.include_nano_part(header)
     config = scratch / "config.json"
-    config.write_bytes(models.json_bytes(gguf.model_config(first)))
+    config.write_bytes(models.json_bytes(gguf.model_config(first, edge0=pack)))
     family = check_headers("gguf", config, target)
     if family.name == families.RESIDENT_NANO:
         folder, sep, _ = names[0].rpartition("/")
@@ -732,7 +740,7 @@ def gguf_target(repo, names, scratch, *, projector=None):
         name, vision_header = projector(repo, family)
         try:
             _validate_processor(gguf.processor_config(vision_header), family)
-            vision_config = gguf.model_config(first, vision_header)
+            vision_config = gguf.model_config(first, vision_header, edge0=pack)
         except models.ModelError as error:
             raise models.VisionError(f"vision projector {name}: {error}") from None
         config.write_bytes(models.json_bytes(vision_config))

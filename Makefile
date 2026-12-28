@@ -262,6 +262,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/Lora.cpp \
 	runtime/ops/KernelSelection.cpp \
 	runtime/ops/MoE.cpp \
+	runtime/ops/Edge0.cpp \
 	runtime/ops/Normalization.cpp \
 	runtime/ops/HybridText.cpp \
 	runtime/ops/Pixtral.cpp \
@@ -316,6 +317,8 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/GgufFile.cpp \
 	runtime/model/GgufImage.cpp \
 	runtime/model/GgufTarget.cpp \
+	runtime/model/Edge0.cpp \
+	runtime/model/Edge0Ple.cpp \
 	runtime/model/SafetensorsImage.cpp \
 	runtime/model/SafetensorsTarget.cpp \
 	runtime/model/DraftCheckpoint.cpp \

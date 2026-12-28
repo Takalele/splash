@@ -10,6 +10,7 @@ the formats below:
 | Qwen4-35B-A3B | 1,048,576 tokens | Text, images |
 | Qwen3.8-27B | 256K, to 1,010,000 [with YaRN](server.md#memory-and-context) | Text, images |
 | Qwen3.8-Flash-Next | as Qwen3.8-27B | Text, images |
+| [Edge0 120B and 145B](#edge0) | 256K | Text, images |
 | Qwen3.6-35B-A3B | as Qwen3.8-27B | Text, images |
 | Qwen3.5-122B-A10B | as Qwen3.8-27B | Text, images |
 | Muse Glimmer 1.5 | 1,048,576 tokens | Text, images, video |
@@ -127,6 +128,27 @@ precision](server.md#activation-precision)) where Mistral serves 8-bit inputs to
 attention, the FFNs and the experts, of these in the IQ1 formats, IQ2_XXS, IQ3_XXS and
 IQ3_S. The delta products and the projections around the experts stay in BF16, as
 Mistral's.
+
+### Edge0
+
+Splash runs [Edge0 120B and 145B](https://huggingface.co/Edge0) in Metal, without
+Strata. Both `q3k` and `NVFP4` packs use the Q8 group projections and the
+Flash-Next DFlash2 draft. Splash does not run the commands in `model.json` or
+use the bundled MTP draft.
+
+```bash
+splash serve --model Edge0/Edge0-120B-q3k
+splash serve --model-dir /models/Edge0-145B-NVFP4 --language-only
+```
+
+Pass the complete model folder, not the skeleton alone. For local images, add
+`--mmproj /models/Edge0-145B-NVFP4/mmproj-BF16.gguf` instead of `--language-only`.
+As with other [local models](#local-model-files), keep the draft in the Hub cache
+or pass its folder with `--draft-model`.
+
+The routed experts stay in memory; `--expert-memory` does not stream Edge0 packs.
+The FP8 n-gram table stays on disk. Leave `--ple-memory` at `auto` or set a cache
+size, not `off`. A local SSD avoids a network round trip for uncached rows.
 
 ### Starts and installations
 

@@ -1,4 +1,6 @@
 #include "model/GgufTarget.hpp"
+#include "model/Edge0.hpp"
+#include "model/Edge0Ple.hpp"
 #include "model/GgufPreparation.hpp"
 
 #include <algorithm>
@@ -7,7 +9,8 @@
 #include <string>
 
 namespace splash::model {
-std::vector<std::filesystem::path> findTargetGgufs(const std::filesystem::path &directory) {
+std::vector<std::filesystem::path> findTargetGgufs(const std::filesystem::path &directory, bool edge0) {
+  if (edge0) return {directory / "model-skeleton.gguf"};
   std::vector<std::filesystem::path> found;
   std::error_code error;
   for (const auto &entry : std::filesystem::directory_iterator(directory, error))
@@ -62,12 +65,26 @@ GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &i
   planned_->images = plan.images(planned_->source.file(), options);
 }
 
+std::vector<ops::Edge0Weights> GgufTargetLoader::loadEdge0(const QwenTargetDimensions &layout,
+                                                         std::vector<WeightFileRecord> &records) {
+  if (!tableOptions().cacheBytes) throw WeightStoreError("Edge0 requires a streaming PLE cache (--ple-memory auto)");
+  const auto directory = file().source().path().parent_path();
+  planned_->ple.emplace(std::vector{directory / "ple-fp8.gguf"});
+  planned_->images.push_back(edge0PleImage(pleFile(), layout.pleLayer, layout.pleHeadDimension));
+  return loadEdge0Weights(weightImages(), directory, layout.edge0Latent, layout.edge0Nvfp4, records);
+}
+
 std::optional<TargetImages::StreamedTable> GgufTargetLoader::streamTable() const {
   const gguf::Image *plan = tablePlan();
   if (!plan) return std::nullopt;
   const gguf::StreamedRows &rows = *plan->streamedRows;
-  const WeightSource &source = file().source(rows.file);
+  const WeightSource &source = pleFile().source(rows.file);
   source.checkUnchanged();
+  if (planned_->ple) {
+    auto options = tableOptions();
+    options.fileCache = tableFileCache(false);
+    return StreamedTable{edge0PleStore(*plan, {planned_, &source}, options), rows.format, tableRecord(*plan)};
+  }
   const SparseRowTable table{rows.tensor, rows.rows, rows.rowBytes, rows.offset};
   return StreamedTable{
       std::make_shared<SparseRowStore>(

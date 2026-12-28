@@ -1,4 +1,5 @@
 #include "Qwen4Exp.hpp"
+#include "ops/Edge0.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/QwenTargetLoader.hpp"
@@ -65,7 +66,8 @@ Qwen4PleHash checkedPleHash(const Qwen4ExpLayout &layout, std::span<const uint64
   return hash;
 }
 
-Qwen4PleHash readPleHash(const GgufFile &file, const Qwen4ExpLayout &layout) {
+Qwen4PleHash readPleHash(const GgufTargetLoader &gguf, const Qwen4ExpLayout &layout) {
+  const GgufFile &file = gguf.file();
   const std::string key = std::string(Qwen4ExpLayout::ggufArchitecture) + ".ple.";
   const auto array = [&](const char *name, size_t count, double limit) {
     const std::optional<std::span<const double>> values = file.numericArray(key + name);
@@ -82,7 +84,7 @@ Qwen4PleHash readPleHash(const GgufFile &file, const Qwen4ExpLayout &layout) {
   const Qwen4PleHash hash = checkedPleHash(layout, array("layer_multipliers", layout.pleNgram, kMultiplierLimit),
                                            array("head_offsets", heads, kHeadValueLimit),
                                            array("head_vocab_sizes", heads, kHeadValueLimit),
-                                           file.require("per_layer_token_embd.weight").rows());
+                                           gguf.pleFile().require("per_layer_token_embd.weight").rows());
   const std::optional<uint64_t> eos = file.metadata().unsignedValue(key + "eos_token_id");
   const std::optional<uint64_t> image = file.metadata().unsignedValue(key + "image_token_id");
   if (!eos) throw GgufError("GGUF PLE metadata is missing: ple.eos_token_id");
@@ -135,9 +137,6 @@ Qwen4PleHash readPleHash(const SafetensorsCheckpoint &checkpoint, const Qwen4Exp
                         values("ngram_heads_offsets", layout.pleHeads(), kHeadValueLimit), sizes, tableRows);
 }
 
-Qwen4PleHash readPleHash(const GgufTargetLoader &gguf, const Qwen4ExpLayout &layout) {
-  return readPleHash(gguf.file(), layout);
-}
 Qwen4PleHash readPleHash(const SafetensorsTargetLoader &safetensors, const Qwen4ExpLayout &layout) {
   return readPleHash(safetensors.checkpoint(), layout);
 }
@@ -180,6 +179,9 @@ Qwen4ExpWeights loadTargetWeights(metal::MetalBackend &backend, Qwen4ExpLayout l
       backend, weightLayout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
         Qwen4ExpWeights result;
         result.layout = layout;
+        std::vector<ops::Edge0Weights> edge0;
+        if (layout.edge0Latent)
+          edge0 = std::get<std::reference_wrapper<GgufTargetLoader>>(files).get().loadEdge0(layout, result.files);
         result.pleHash = readPleHash(loader, layout);
         result.layers.reserve(weightLayout.layers);
         const uint32_t streams = layout.streamWidth();
@@ -192,6 +194,7 @@ Qwen4ExpWeights loadTargetWeights(metal::MetalBackend &backend, Qwen4ExpLayout l
           if (fullAttention) layer.indexer = readIndexer(file, format, layout);
           layer.ffnHyper = readHyper(file, format, layout, true, "ffn-hyper");
           layer.ffn = readMoeBlock(file, layout, experts, index);
+          if (layout.edge0Latent) layer.ffn.edge0 = std::make_shared<ops::Edge0Weights>(std::move(edge0.at(index)));
           if (index == layout.pleLayer) {
             Qwen4PleWeights ple;
             ple.key = format.projection(file, streams, layout.pleWidth(), "ple-key");

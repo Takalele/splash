@@ -1,5 +1,8 @@
+#include "Bfloat16.hpp"
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
+#include "TestGguf.hpp"
+#include "model/Edge0Ple.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/WeightSource.hpp"
 
@@ -7,6 +10,7 @@
 #include <mach/mach.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -27,7 +31,7 @@ using splash::test::require;
 
 namespace {
 
-// main sets each in turn: 160 values in IQ4_NL (90 bytes) and in Q8_0 (170).
+// main sets each in turn: 160 values in IQ4_NL (90 bytes), Q8_0 (170) and BF16 (320).
 uint32_t rowBytes = 0;
 constexpr uint64_t kOffset = 77; // rows start past a header
 // The ids every test store reserves stage scratch for.
@@ -585,6 +589,58 @@ void readsThroughTheFileCache(const std::filesystem::path &directory) {
   }
 }
 
+// Edge0 stores one byte per value, addressed in the file at half the stride of a staged BF16 row.
+void readsEdge0Ple(const std::filesystem::path &directory) {
+  namespace fixture = splash::test::gguf;
+  const auto path = directory / "ple-fp8.gguf";
+  constexpr uint32_t columns = 160, count = 53;
+  constexpr float scale = 0x1.a2p-13F;
+  const std::vector keys{fixture::stringKey("general.architecture", "strata-ple"),
+                         fixture::stringKey("strata.ple.format", "f8_e4m3"),
+                         fixture::float32Key("strata.ple.scale", scale)};
+  constexpr std::array<uint8_t, 10> codes{0x00, 0x80, 0x01, 0x87, 0x08, 0x38, 0xbc, 0x69, 0x7e, 0xfe};
+  constexpr std::array<float, 10> values{0, -0.0F, 1.0F / 512, -7.0F / 512, 1.0F / 64, 1, -1.5F, 72, 448, -448};
+  constexpr uint64_t padding = 64;
+  fixture::Bytes data(padding + columns * count);
+  for (uint32_t row = 0; row < count; ++row)
+    for (uint32_t column = 0; column < columns; ++column)
+      data[padding + row * columns + column] = codes[(row + column) % codes.size()];
+  data[padding + columns] = 0xff; // unrequested until the last stage
+  splash::test::writeFile(path, fixture::file(keys, {{"per_layer_token_embd.weight", {columns, count}, 24,
+                                                     std::move(data), padding}}));
+  auto source = std::make_shared<WeightSource>(path);
+  const GgufFile file(*source);
+  const gguf::Image image = edge0PleImage(file, 1, columns);
+  require(image.streamedRows && !gguf::loadedBytes(image) && image.streamedRows->format == GGUF_FMT_BF16 &&
+              image.streamedRows->rowBytes == rowBytes,
+          "the Edge0 PLE table must stream into BF16 rows");
+  for (const TableFileCache cache : {TableFileCache::Off, TableFileCache::On}) {
+    auto options = optionsOf(bytesFor(3, 1), 2, 1);
+    options.fileCache = cache;
+    auto store = edge0PleStore(image, source, options);
+    constexpr std::array<uint32_t, 4> ids{count - 1, 0, 25, count - 1};
+    std::array<uint32_t, ids.size()> slots;
+    std::vector<uint8_t> staged(ids.size() * rowBytes);
+    const auto result = store->stage(ids, staged, slots, SparseRowUse::Prefill);
+    require(result.readRows == 3 && slots.front() == slots.back(), "did not stage just the requested Edge0 rows");
+    for (size_t i = 0; i < ids.size(); ++i)
+      for (uint32_t column = 0; column < columns; ++column) {
+        uint16_t bits;
+        std::memcpy(&bits, staged.data() + slots[i] * rowBytes + column * 2, 2);
+        require(bits == splash::roundBfloat16(values[(ids[i] + column) % values.size()] * scale),
+                "incorrect scaled E4M3 value in a staged Edge0 PLE row");
+      }
+    require(store->stage(ids, staged, slots, SparseRowUse::Decode).hitRows == 3,
+            "Edge0 decode did not reuse the PLE rows cached in prefill");
+    const auto spans = store->stats().fileCache;
+    require(cache == TableFileCache::Off ? !spans : spans && spans->bytes == columns * count,
+            "the PLE file cache must account for the original FP8 bytes");
+    constexpr std::array<uint32_t, 1> invalid{1};
+    rejects([&] { store->stage(invalid, staged, slots, SparseRowUse::Decode); }, "NaN",
+            "a NaN in the requested Edge0 PLE row was silently decoded");
+  }
+}
+
 // Rows that straddle block boundaries, and a short last block.
 void readsRowsAcrossBlocks(const std::filesystem::path &directory) {
   const auto path = directory / "blocks.bin";
@@ -638,10 +694,12 @@ int main() {
       readsThroughTheFileCache(directory.path());
       keepsTheSourceIdentity(directory.path());
     }
+    rowBytes = 320;
+    readsEdge0Ple(splash::test::TemporaryDirectory("edge0-ple").path());
   } catch (const std::exception &error) {
     std::cerr << "sparse row store test failed at " << rowBytes << "-byte rows: " << error.what() << '\n';
     return 1;
   }
-  std::cout << "sparse row store tests passed (90- and 170-byte rows)\n";
+  std::cout << "sparse row store tests passed (90-, 170- and 320-byte rows)\n";
   return 0;
 }

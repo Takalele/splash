@@ -85,6 +85,7 @@ $T/muse-glimmer-target $(LIB) dev/tests/fixtures/muse-glimmer-target bitwise
 $(METAL_TEST_ENV) $T/nemochonk-target $(LIB) dev/tests/fixtures/nemochonk-target
 $T/nemochonk-target $(LIB) dev/tests/fixtures/nemochonk-target bitwise
 $(METAL_TEST_ENV) $T/stream-mix $(LIB)
+$(METAL_TEST_ENV) $T/edge0-metal $(LIB)
 $(METAL_TEST_ENV) $T/convolution-mix-kernels $T/production-and-test.metallib
 $T/convolution-mix-kernels $T/production-and-test.metallib bitwise
 $(METAL_TEST_ENV) $T/paged-attention-plan $T/production-and-test.metallib
@@ -269,6 +270,7 @@ $T/muse-glimmer-target: dev/tests/engine/muse_glimmer_target_test.mm $(ENGINE_IN
 	$(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
 $T/nemochonk-target: dev/tests/engine/nemochonk_target_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
 $T/stream-mix: dev/tests/engine/stream_mix_metal_test.mm $(LIB)
+$T/edge0-metal: dev/tests/engine/edge0_metal_test.mm $(LIB)
 $T/muse-glimmer-image-rows: dev/tests/engine/muse_glimmer_image_rows_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) \
 	$(LIB)
 $T/convolution-mix-kernels: dev/tests/engine/convolution_mix_kernels_test.mm $T/production-and-test.metallib

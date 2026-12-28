@@ -74,6 +74,7 @@ protected:
     return found == images_->end() ? nullptr : &*found;
   }
   [[nodiscard]] const SparseRowStoreOptions &tableOptions() const noexcept { return table_; }
+  [[nodiscard]] WeightImages &weightImages() const noexcept { return weightImages_; }
   // `planes`: every row is built from a quantized tensor's planes.
   [[nodiscard]] TableFileCache tableFileCache(bool planes) const {
     return tableFileCacheOf(table_.fileCache, planes, backend_.capabilities().physicalMemoryBytes);

@@ -268,6 +268,19 @@ void testFamilies(const std::filesystem::path &fixtures) {
               flashDescriptor.targetSource == model::TargetSource::Gguf &&
               flashDescriptor.draft == test::flashNextDraft(),
           "a GGUF Qwen3.8-Flash-Next made another descriptor");
+  const SourceModel edgeBase = mlxModel(fixtures, "qwen3.8-flash-next").with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
+  const auto edgePack = [&](std::string_view name) {
+    return edgeBase.with(&SourceModel::config, "{", "{\"edge0\":\"" + std::string(name) + "\",");
+  };
+  for (const auto &[name, latent, nvfp4] : {std::tuple{"edge0-120b-q3k", 1280u, false}, {"edge0-120b-fp4", 1280u, true},
+                                           {"edge0-145b-q3k", 1792u, false}, {"edge0-145b-fp4", 1792u, true}}) {
+    const auto edge = inspect(edgePack(name));
+    const auto &layout = std::get<model::Qwen4ExpLayout>(edge.target);
+    require(layout.moeBlockShape().edge0Latent == latent && layout.edge0Nvfp4 == nvfp4 &&
+                layout.moeBlockShape().routerInputs() == 2560 && edge.draft == flashDescriptor.draft,
+            "Edge0 pack has incorrect projection dimensions or draft");
+  }
+  refuses(edgePack("edge0-120b"), "unsupported Edge0 pack: edge0-120b", "unknown Edge0 format accepted");
   // Its KV pages also hold the QSA indexer's pooled keys and its states the
   // PLE convolution's history and the indexer's pending keys, which another
   // family's do not.
