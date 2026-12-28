@@ -184,16 +184,17 @@ struct ProjectionLora final {
 class Projection final {
 public:
   Projection() = default;
-  Projection(uint32_t output, uint32_t input, BlockWeights weights)
+  Projection(uint32_t output, uint32_t input, BlockWeights weights, bool allowGaps = false)
       : outputSize(output), inputSize(input), weights_(std::move(weights)) {
     if (weights_.segments.empty()) throw std::invalid_argument("block projection has no segments");
     uint32_t covered = 0;
     for (const QuantizedSegment &s : weights_.segments) {
-      if (s.inputSize != input || s.columnOffset != covered || !s.outputSize || s.outputSize > output - covered)
+      if (s.inputSize != input || (allowGaps ? s.columnOffset < covered : s.columnOffset != covered) || !s.outputSize ||
+          s.outputSize > output - s.columnOffset)
         throw std::invalid_argument("block segments do not tile the projection");
       if (!s.isFloat() && s.isTrellis() != weights_.segments.front().isTrellis())
         throw std::invalid_argument("a projection cannot mix trellis and GGUF planes");
-      covered += s.outputSize;
+      covered = s.columnOffset + s.outputSize;
     }
     if (!isTrellis()) return;
     // The segments share one rotation, so all must have the first one's block and input sign words.

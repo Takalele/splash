@@ -1,0 +1,203 @@
+#pragma once
+
+#include "ane/Handoff.hpp"
+#include "ane/Program.hpp"
+#include "metal/CommandGraph.hpp"
+#include "metal/abi/ExecutionGeometry.h"
+#include "ops/AneFfn.hpp"
+#include "ops/Linear.hpp"
+#include "ops/MoE.hpp"
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace splash::ops {
+
+// One Sparse-MoE layer's mixer input projection and gated shared expert for Neural Engine prefill offloading.
+// Every layer must expose the same mixer ANE slice width (typically attentionWidth: GDN-z on GDN layers, and the
+// second half of attn-q on full-attention layers) and the same shared expert intermediate width.
+struct AneMoeLayer final {
+  const Projection *mixerInput = nullptr;
+  uint32_t mixerAneOffset = 0;
+  uint32_t mixerAneWidth = 0;
+  const QuantizedSegment *sharedGate = nullptr;
+  const QuantizedSegment *sharedUp = nullptr;
+  const QuantizedSegment *sharedDown = nullptr;
+  bool sharedLora = false;
+};
+
+// Offloads each Sparse-MoE layer's mixer gate slice (parallel to the GPU's remaining mixer projections) and gated
+// shared expert (parallel to the GPU's routed experts) to the Neural Engine during prefill chunks.
+// Any failure stops the split for the life of the process and the caller reruns on the GPU alone.
+class AneMoe final {
+public:
+  // 7 row buckets x 2 procedures (mixer + shared) = 14 functions <= Apple9's 15-function program limit.
+  static constexpr uint32_t kMinimumRows = 512;
+  static constexpr uint32_t kProgramStep = 256;
+  static constexpr uint32_t kMaximumRows = SPLASH_PREFILL_TOKEN_BUDGET;
+  static_assert((kMaximumRows - kMinimumRows) % kProgramStep == 0 &&
+                    2 * ((kMaximumRows - kMinimumRows) / kProgramStep + 1) <= 15,
+                "mixer and shared procedures fit inside the 15-function ANE program limit");
+  static constexpr uint32_t kMostInFlight = AneFfn::kMostInFlight;
+  using Precision = AneFfn::Precision;
+
+  AneMoe(metal::MetalBackend &backend, const Linear &linear, std::span<const AneMoeLayer> layers,
+         std::function<bool()> interrupted, Precision precision = Precision::Int8);
+  AneMoe(const AneMoe &) = delete;
+  AneMoe &operator=(const AneMoe &) = delete;
+
+  // Why the split does not take `layers`, or null when it does.
+  [[nodiscard]] static const char *unsupported(std::span<const AneMoeLayer> layers);
+  [[nodiscard]] static uint64_t plannedBytes(std::span<const AneMoeLayer> layers,
+                                             Precision precision = Precision::Int8);
+
+  [[nodiscard]] uint64_t allocatedBytes() const noexcept { return allocatedBytes_; }
+  [[nodiscard]] Precision precision() const noexcept { return precision_; }
+  [[nodiscard]] uint32_t minimumRows() const noexcept { return kMinimumRows; }
+  [[nodiscard]] uint32_t mixerWidth() const noexcept { return shape_.mixerWidth; }
+  [[nodiscard]] uint32_t sharedIntermediate() const noexcept { return shape_.sharedIntermediate; }
+  [[nodiscard]] bool splits(uint32_t rows) const noexcept {
+    return rows >= kMinimumRows && rows <= kMaximumRows && !handoff_.retired();
+  }
+  [[nodiscard]] const Projection &gpuMixer(uint32_t layer) const { return layers_.at(layer).gpuMixer; }
+  [[nodiscard]] bool hasPendingJobs() const noexcept { return !jobs_.empty(); }
+  [[nodiscard]] uint32_t remainingEvaluations() const noexcept {
+    return handoff_.retired() || jobs_.size() >= kMostInFlight
+               ? 0u
+               : static_cast<uint32_t>(kMostInFlight - jobs_.size());
+  }
+  [[nodiscard]] bool retired() const { return handoff_.retired(); }
+  [[nodiscard]] std::string reason() const { return handoff_.reason(); }
+
+  struct Served final {
+    uint64_t commands = 0, evaluations = 0;
+    double milliseconds = 0.0;
+  };
+  [[nodiscard]] const Served &served() const noexcept { return served_; }
+
+  // Verifies both the mixer slice and the shared expert against the GPU alone across distinct layer layouts.
+  // Throws ane::Refused (stopping the split) if either exceeds tolerance or fails.
+  [[nodiscard]] double verify(std::span<const AneMoeLayer> layers);
+
+  // Command encoding lifecycle (mirrors AneFfn).
+  bool begin();
+  // Splits `layer`'s mixer input projection: launches ANE on the slice [mixerAneOffset, +mixerAneWidth), runs the
+  // remaining segments on the GPU in parallel, waits for ANE, and writes the ANE slice into `output`.
+  void addMixer(metal::CommandGraph &graph, uint32_t layer, const metal::MetalBuffer &normalized,
+                const metal::MetalBuffer &output, uint32_t rows, const LinearScratch &linearScratch,
+                PreparedInput prepared = {});
+  // Launches `layer`'s shared expert on the ANE from `normalized`; runs concurrently with GPU routed experts.
+  void addShared(metal::CommandGraph &graph, uint32_t layer, const metal::MetalBuffer &normalized, uint32_t rows);
+  // Waits for the pending shared expert ANE evaluation and adds it weighted by `routingWeights` into `output`.
+  void joinShared(metal::CommandGraph &graph, const metal::MetalBuffer &output,
+                  const metal::MetalBuffer &routingWeights, uint32_t routesPerRow, uint32_t sharedSlot, uint32_t rows);
+  [[nodiscard]] metal::CommandTicket commit(const metal::CommandGraph &graph, metal::CommandCompletion completion);
+  [[nodiscard]] bool finish();
+
+  // Idle release / restore of the compiled ANE program (keeps surfaces allocated).
+  [[nodiscard]] bool release();
+  void restore() noexcept;
+
+private:
+  struct Shape final {
+    uint32_t hidden = 0, mixerWidth = 0, sharedIntermediate = 0, layers = 0;
+    std::vector<uint32_t> inputSegments, downSegments;
+  };
+  struct SourceSlice final {
+    std::array<metal::MetalBuffer, 3> buffers;
+    uint32_t rowOffset = 0, rows = 0, cols = 0;
+    uint32_t groups = 0, format = 0;
+    bool trellis = false;
+    uint32_t trellisCode = 0, rotIn = 0, fullK = 0;
+  };
+  struct LayerData final {
+    Projection gpuMixer;
+    uint32_t mixerOutStride = 0;
+    uint32_t mixerAneOffset = 0;
+    SourceSlice mixer, sharedGate, sharedUp, sharedDown;
+  };
+  struct WeightSet final {
+    std::vector<ane::Surface> mixer, mixerGroupScale;
+    ane::Surface mixerScale;
+    std::vector<ane::Surface> gate, up, down;
+    std::vector<ane::Surface> gateGroupScale, upGroupScale, downGroupScale;
+    ane::Surface gateScale, upScale, downScale;
+  };
+  struct Memory final {
+    metal::MetalBuffer signs, codes, status, oqhScratch;
+    metal::MetalBuffer mixerRowScales, sharedRowScales;
+    std::vector<ane::Surface> inputs;
+    ane::Surface tokenScale, mixerPartial, sharedPartial;
+    std::array<WeightSet, 2> sets;
+  };
+  struct Input final {
+    std::string name;
+    std::array<const ane::Surface *, 2> surfaces;
+    uint32_t rows = 0, width = 0;
+  };
+  struct Evaluation final {
+    uint32_t rows = 0;
+    std::array<ane::Program::Binding, 2> bindings;
+  };
+  struct Job final {
+    bool shared = false;
+    uint32_t evaluation = 0, set = 0;
+    uint64_t ready = 0, done = 0;
+  };
+  enum class SharedMatrix : uint8_t { Gate, Up, Down };
+
+  [[nodiscard]] static Shape shapeOf(std::span<const AneMoeLayer> layers);
+  template <class MakeBuffer, class MakeSurface>
+  [[nodiscard]] static Memory allocate(const Shape &shape, bool hasTrellis, Precision precision, MakeBuffer &&buffer,
+                                       MakeSurface &&surface);
+  [[nodiscard]] static std::vector<Input> mixerInputs(const Shape &shape, const Memory &memory, Precision precision);
+  [[nodiscard]] static std::vector<Input> sharedInputs(const Shape &shape, const Memory &memory, Precision precision);
+  [[nodiscard]] static std::string mixerFunction(const Shape &shape, std::span<const Input> inputs,
+                                                 const ane::Surface &output, uint32_t rows, Precision precision);
+  [[nodiscard]] static std::string sharedFunction(const Shape &shape, std::span<const Input> inputs,
+                                                  const ane::Surface &output, uint32_t rows, Precision precision);
+
+  [[nodiscard]] metal::MetalBuffer mixerScales(uint32_t layer) const;
+  [[nodiscard]] metal::MetalBuffer sharedScales(uint32_t layer, SharedMatrix matrix) const;
+  void addPackInputs(metal::CommandGraph &graph, const metal::MetalBuffer &normalized, uint32_t rows) const;
+  void addStageMatrix(metal::CommandGraph &graph, const SourceSlice &src, const metal::MetalBuffer &rowScales,
+                      std::span<const ane::Surface> outputs, std::span<const ane::Surface> groupScales,
+                      const ane::Surface &scale, std::span<const uint32_t> segments) const;
+  void stageMixer(metal::CommandGraph &graph, uint32_t layer, uint32_t set) const;
+  void stageShared(metal::CommandGraph &graph, uint32_t layer, uint32_t set) const;
+  [[nodiscard]] uint32_t bucketIndex(uint32_t rows) const;
+  void queue(const Job &job);
+  [[nodiscard]] std::optional<ane::Handoff::Ran> completed();
+  void warnStopped();
+
+  metal::MetalBackend &backend_;
+  const Linear linear_;
+  Precision precision_;
+  bool hasTrellis_ = false;
+  Shape shape_;
+  std::vector<LayerData> layers_;
+  Memory memory_;
+  std::unique_ptr<ane::Program> program_;
+  std::vector<Evaluation> mixerEvals_, sharedEvals_;
+  std::vector<Job> jobs_;
+  std::array<uint32_t, 2> mixerStagedLayer_{~0u, ~0u};
+  std::array<uint32_t, 2> sharedStagedLayer_{~0u, ~0u};
+  uint64_t pendingSharedDone_ = 0;
+  uint32_t pendingSharedRows_ = 0;
+  uint32_t committedEvaluations_ = 0;
+  Served served_;
+  bool unfinished_ = false;
+  bool released_ = false;
+  bool warned_ = false;
+  uint64_t allocatedBytes_ = 0;
+  // Destroyed first: waits for in-flight ANE evaluations.
+  ane::Handoff handoff_;
+};
+
+} // namespace splash::ops

@@ -23,6 +23,8 @@
 
 namespace splash::ops {
 class AneFfn;
+class AneMoe;
+struct AneMoeLayer;
 } // namespace splash::ops
 
 namespace splash::model {
@@ -122,6 +124,8 @@ struct RuntimeContext final {
   const ops::ExecutionPlans &operators;
   // The prefill FFN's Neural Engine split, if any.
   ops::AneFfn *aneFfn = nullptr;
+  // The prefill Sparse-MoE mixer + shared-expert Neural Engine split, if any.
+  ops::AneMoe *aneMoe = nullptr;
   // Both or neither: what a spill-capable target's spilled K/V is read through.
   KvBlockCache *blockCache = nullptr;
   KvHistoryStream *historyStream = nullptr;
@@ -163,6 +167,8 @@ loadModel(metal::MetalBackend &backend,
 
 // The FFN layers of a target whose every layer's FFN is dense, else none.
 [[nodiscard]] std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model);
+// The mixer + gated shared expert layers of a Qwen hybrid Sparse-MoE target, else none.
+[[nodiscard]] std::vector<ops::AneMoeLayer> aneMoeLayers(const LoadedModel &model);
 // Runs `use` on a prefill arena allocated for the call: a full chunk's dense FFN buffers and the two hidden rows.
 void withPrefillArena(
     metal::MetalBackend &backend, const LoadedModel &model, const ops::ExecutionPlans &operators, kv::Format format,

@@ -5,6 +5,7 @@
 #include "model/Qwen3_8.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneMoe.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/LogitFinish.hpp"
 #include "ops/Normalization.hpp"
@@ -183,9 +184,37 @@ ops::AneFfn *QwenTarget::splitOf(std::span<const QwenTargetPrefillChunk> chunks,
   return aneFfn;
 }
 
+ops::AneMoe *QwenTarget::splitMoeOf(std::span<const QwenTargetPrefillChunk> chunks, QwenPrefillLayers,
+                                    ops::AneMoe *aneMoe) const {
+  if (!aneMoe || aneMoe->retired() || chunks.front().decode) return nullptr;
+  for (const QwenTargetPrefillChunk &chunk : chunks)
+    if (aneMoe->splits(chunk.rows)) return aneMoe;
+  return nullptr;
+}
+
+bool QwenTarget::aneMoeCanQueueShared(const ops::AneMoe *aneMoe, uint32_t rows, uint32_t futureMixers) noexcept {
+  return aneMoe && aneMoe->splits(rows) && aneMoe->remainingEvaluations() > futureMixers;
+}
+
+void QwenTarget::addAneMoeShared(PrefillStep &step, uint32_t index) {
+  step.aneMoe->addShared(step.graph, index, step.ffn.input, step.outputRows());
+}
+
+void QwenTarget::joinAneMoeShared(PrefillStep &step) {
+  step.aneMoe->joinShared(step.graph, step.ffn.output, step.ffn.scratch.routingWeights,
+                          step.moe->shape().routesPerToken(), step.moe->shape().expertsPerToken, step.outputRows());
+}
+
+const ops::Projection &QwenTarget::mixerInputProjection(const PrefillStep &step, uint32_t index,
+                                                        const ops::Projection &full) {
+  if (step.aneMoe && step.aneMoe->splits(step.rows) && step.aneMoe->remainingEvaluations() > 0)
+    return step.aneMoe->gpuMixer(index);
+  return full;
+}
+
 QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, const QwenTargetPrefillChunk &chunk,
                                                 const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                                ops::AneFfn *aneFfn) const {
+                                                ops::AneFfn *aneFfn, ops::AneMoe *aneMoe) const {
   if (chunk.sequences.empty() || chunk.sequences.size() > ExecutionLimits::maximumBatchWidth || !chunk.rows ||
       chunk.rows > ExecutionLimits::prefillTokenBudget)
     throw std::invalid_argument("invalid Qwen prefill chunk");
@@ -221,6 +250,7 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
     step.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, chunk.rows,
                               chunk.decode ? ops::StepKind::Decode : ops::StepKind::Prefill);
   step.aneFfn = aneFfn;
+  step.aneMoe = (aneMoe && aneMoe->splits(chunk.rows)) ? aneMoe : nullptr;
   return step;
 }
 
@@ -312,10 +342,15 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.gdnLayer++;
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  if (step.aneMoe && step.aneMoe->splits(step.rows) && step.aneMoe->remainingEvaluations() > 0) {
+    step.aneMoe->addMixer(step.graph, step.layerIndex, b.normalized, b.gdnPacked, step.rows, b.linearScratch,
+                          std::move(normalized));
+  } else {
+    linear.add(step.graph,
+               {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
+                .prepared = std::move(normalized)},
+               mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  }
   const ops::LinearPlan outputPlan = linear.plan(
       mixer.outputProjection, step.rows, output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None);
   ops::PreparedInput hidden;
@@ -372,10 +407,15 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows = step.attentionRows(variant.windowTokens != 0);
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(layer)];
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  if (step.aneMoe && step.aneMoe->splits(step.rows) && step.aneMoe->remainingEvaluations() > 0) {
+    step.aneMoe->addMixer(step.graph, step.layerIndex, b.normalized, b.fullPacked, step.rows, b.linearScratch,
+                          std::move(normalized));
+  } else {
+    linear.add(step.graph,
+               {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
+                .prepared = std::move(normalized)},
+               mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  }
   // The q/k projection stores each row's key and value in its page slot.
   ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
                                      b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
@@ -548,8 +588,9 @@ public:
 
   std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph, std::span<const QwenTargetPrefillChunk> chunks,
                                              const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                             QwenPrefillLayers layers, ops::AneFfn *aneFfn) override {
-    std::vector<PrefillStep> steps = prefillSteps(graph, chunks, kv, spilled, layers, aneFfn);
+                                             QwenPrefillLayers layers, ops::AneFfn *aneFfn,
+                                             ops::AneMoe *aneMoe) override {
+    std::vector<PrefillStep> steps = prefillSteps(graph, chunks, kv, spilled, layers, aneFfn, aneMoe);
     for (PrefillStep &step : steps) planAttention(step);
     return addPrefillLayers(std::span(steps), *this, layers);
   }
@@ -573,9 +614,10 @@ private:
     planOutputRows(step, index);
     const metal::MetalBuffer residual = std::visit(
         [&](const auto &mixer) {
+          const ops::Projection &planProj = mixerInputProjection(step, index, mixer.inputProjection);
           const ops::PreparedInput normalized = ops::Normalization::addRms(
               step.graph, input, layer.inputNorm, b.normalized, geometry_.hiddenSize, step.rows, b.linearScratch,
-              linear(step).plan(mixer.inputProjection, step.rows).input());
+              linear(step).plan(planProj, step.rows).input());
           const BlockOutput block{mixerOutput(b, mixer), input};
           addPrefillMixer(step, mixer, normalized, block);
           return block.rows;

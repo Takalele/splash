@@ -384,6 +384,8 @@ struct MoeBuffers final {
   // A decode step's lanes, a SplashLaneRows each; 0 for a prompt chunk, whose every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
+  // When true, the GPU skips the shared expert tiles and routes (the Neural Engine computes and joins them).
+  bool skipShared = false;
 };
 
 // What moe_combine reads (kernels/shared/moe.metal).

@@ -128,6 +128,7 @@ struct FamilyFacts final {
   bool pleTable = false;
   bool sparseKv = false;
   bool denseFfn = false;
+  bool aneSplit = false;
   uint32_t contextTokens = 0;
   uint32_t maximumContextTokens = 0;
   std::string_view activations = "auto";

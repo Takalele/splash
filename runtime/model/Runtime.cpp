@@ -21,6 +21,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneMoe.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/Linear.hpp"
 #include "ops/PagedAttention.hpp"
@@ -518,6 +519,7 @@ struct Runtime::Impl {
   // How often lookup chains are accepted, taught by every unconstrained request under --verify-rows auto.
   LookupAcceptance lookupAcceptance;
   ops::AneFfn *aneFfn;
+  ops::AneMoe *aneMoe;
   // The readers of spilled K/V; null when the target's K/V does not spill.
   KvBlockCache *blockCache;
   KvHistoryStream *historyStream;
@@ -685,7 +687,7 @@ struct Runtime::Impl {
                    std::holds_alternative<Inkling2LoopWeights>(value.model.target)
                        ? std::get<Inkling2LoopWeights>(value.model.target).fv51.get()
                        : nullptr),
-        aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
+        aneFfn(value.aneFfn), aneMoe(value.aneMoe), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(limitsWith(aneFfn)) {
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
@@ -1832,12 +1834,14 @@ struct Runtime::Impl {
   // Creates the pipelines of a prompt's first chunk without running it, its FFN on the GPU as prepareLongestPrefill's.
   void prepareFirstPrefill(const ModelBatchItem &item) {
     ops::AneFfn *const split = std::exchange(aneFfn, nullptr);
+    ops::AneMoe *const moeSplit = std::exchange(aneMoe, nullptr);
     Request *entry = nullptr;
     CommandGraph graph, encodes;
     SpilledKvReads reads;
     static_cast<void>(encodePrefillGraph(graph, encodes, std::span(&item, 1), std::span(&entry, 1), reads,
                                          {0, geometry.target.layers}));
     aneFfn = split;
+    aneMoe = moeSplit;
     backend.preparePipelines(graph.dispatches());
   }
 
@@ -2144,7 +2148,7 @@ struct Runtime::Impl {
       model.sequences = sequences[c];
     }
     const std::vector<MetalBuffer> finalHidden =
-        targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn);
+        targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn, aneMoe);
     for (uint32_t c = 0; ends && c < chunks.size(); ++c) addDraftContext(graph, chunks, c);
 
     std::vector<PrefillOutput> outputs(lanes);
@@ -3400,6 +3404,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
     for (const ModelBatchItem &item : items) rows += item.tokenCount;
     impl_->aneFfn->begin(impl_->aneFfn->steps(rows));
   }
+  if (impl_->aneMoe) static_cast<void>(impl_->aneMoe->begin());
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
   CommandGraph encodes;
   auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
@@ -3417,7 +3422,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
                  items = std::move(copiedItems)](CommandTiming &timing) mutable {
     // The GPU runs a chunk whose Neural Engine work failed again, alone. That is safe only because nothing of the
     // chunk is committed above: the rerun must find state, lengths and image rows as the first run did.
-    if (impl->aneFfn && !impl->aneFfn->finish(timing)) {
+    if ((impl->aneFfn && !impl->aneFfn->finish(timing)) || (impl->aneMoe && !impl->aneMoe->finish())) {
       reads->end();
       CommandGraph again, encodes;
       // The rerun may split the rows differently, so its row and capture spans replace the first run's.
@@ -3575,8 +3580,9 @@ Runtime::prefillAsync(const BatchPlan &plan,
     return results;
   };
   const auto submit = [impl, graph = std::make_shared<CommandGraph>(std::move(graph)), completion] {
-    return impl->aneFfn ? impl->aneFfn->commit(*graph, completion)
-                        : impl->backend.submitCommandAsync(graph->command(), completion);
+    if (impl->aneFfn) return impl->aneFfn->commit(*graph, completion);
+    if (impl->aneMoe && impl->aneMoe->hasPendingJobs()) return impl->aneMoe->commit(*graph, completion);
+    return impl->backend.submitCommandAsync(graph->command(), completion);
   };
   std::array<PrefillLane, kLaneCount> lanes{};
   for (uint32_t lane = 0; lane < items.size(); ++lane)
@@ -4475,6 +4481,8 @@ void Runtime::setAneFfn(ops::AneFfn *split) {
   impl_->limits = impl_->limitsWith(split);
 }
 
+void Runtime::setAneMoe(ops::AneMoe *split) { impl_->aneMoe = split; }
+
 void Runtime::withPrefillFfn(const PrefillFfnUse &use) {
   const QwenTargetPrefillBuffers buffers = prefillBuffers(*impl_->prefillArena, 0);
   use(buffers.ffn(), buffers.hidden);
@@ -4510,6 +4518,52 @@ std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
           layers.push_back(*dense);
         }
         return layers;
+      },
+      model.target);
+}
+
+std::vector<ops::AneMoeLayer> aneMoeLayers(const LoadedModel &model) {
+  return std::visit(
+      [](const auto &weights) -> std::vector<ops::AneMoeLayer> {
+        using W = std::decay_t<decltype(weights)>;
+        if constexpr (!std::is_same_v<W, Qwen4ExpWeights> && !std::is_same_v<W, Qwen3_6MoeWeights>) {
+          return {};
+        } else {
+          const auto &layout = weights.layout;
+          const ops::MoeShape moe = layout.moeBlockShape();
+          if (layout.ffnKind != QwenFfnKind::SparseMoe || moe.sharedSlices != 1 || !moe.sharedGate ||
+              !layout.gdnStateLayout().layers)
+            return {};
+          const auto extract = [&](const auto &layer) {
+            ops::AneMoeLayer out{};
+            std::visit(
+                [&](const auto &mixer) {
+                  out.mixerInput = &mixer.inputProjection;
+                  out.mixerAneWidth = layout.attentionWidth;
+                  if constexpr (std::is_same_v<std::decay_t<decltype(mixer)>, QwenGdnWeights>)
+                    out.mixerAneOffset = layout.convolutionDimension;
+                  else
+                    out.mixerAneOffset = layout.attentionWidth;
+                },
+                layer.mixer);
+            out.sharedGate = &layer.ffn.gate.shared;
+            out.sharedUp = &layer.ffn.up.shared;
+            out.sharedDown = &layer.ffn.down.shared;
+            out.sharedLora = layer.ffn.sharedLora;
+            return out;
+          };
+          std::vector<ops::AneMoeLayer> layers;
+          if constexpr (std::is_same_v<W, Qwen4ExpWeights>) {
+            const LayerLoop loop = layout.loop();
+            layers.reserve(loop.applications());
+            for (uint32_t app = 0; app < loop.applications(); ++app)
+              layers.push_back(extract(weights.layers[loop.weightLayer(app)]));
+          } else {
+            layers.reserve(weights.layers.size());
+            for (const auto &layer : weights.layers) layers.push_back(extract(layer));
+          }
+          return layers;
+        }
       },
       model.target);
 }

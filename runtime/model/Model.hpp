@@ -32,6 +32,7 @@ class MetalBuffer;
 } // namespace metal
 namespace ops {
 class AneFfn;
+class AneMoe;
 struct PrefillFfnBuffers;
 } // namespace ops
 
@@ -886,6 +887,7 @@ public:
   [[nodiscard]] virtual ModelTelemetry telemetry() const noexcept = 0;
   // Set between commands only; it changes commandLimits(). Null for the GPU alone.
   virtual void setAneFfn(ops::AneFfn *split) { static_cast<void>(split); }
+  virtual void setAneMoe(ops::AneMoe *split) { static_cast<void>(split); }
   // Runs `use` between commands on prefill buffers it may overwrite. Throws if the runtime has none.
   using PrefillFfnUse =
       std::function<void(const ops::PrefillFfnBuffers &, const std::array<metal::MetalBuffer, 2> &)>;

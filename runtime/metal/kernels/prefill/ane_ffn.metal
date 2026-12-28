@@ -134,18 +134,20 @@ constexpr bool ane_ffn_rows_descend() {
   return K * ANE_FFN_ROTATION_UNIT == ANE_FFN_INPUT_BLOCK;
 }
 
-template <uint K, class F>
+template <uint K, class F, bool Descend = true>
 inline void ane_ffn_weight_rows(device uchar *a, device uchar *b, device uchar *c, device const half *row_scale,
                                 device char *output, device half *scale, device const float *sign,
                                 constant AneFfnWeightParams &params, uint2 tile, uint simd_group, uint lane) {
   constexpr uint kBlock = K * ANE_FFN_ROTATION_UNIT;
   const uint row = tile.x * ANE_FFN_WEIGHT_ROWS + simd_group, begin = tile.y * ANE_FFN_INTERMEDIATE_BLOCK;
-  const uint source = params.row + (ane_ffn_rows_descend<K>() ? ane_ffn_descending(row, params.rows) : row);
+  const uint source =
+      params.row + (Descend && ane_ffn_rows_descend<K>() ? ane_ffn_descending(row, params.rows) : row);
   const float inverse = ANE_FFN_INT8_UNIT / float(row_scale[row]);
 #pragma unroll
   for (uint block = begin; block < begin + ANE_FFN_INTERMEDIATE_BLOCK; block += kBlock) {
     if (block >= params.width) break;
-    const uint inputs = params.input + (ane_ffn_rows_descend<K>() ? block : ane_ffn_descending(block, params.width));
+    const uint inputs =
+        params.input + (Descend && !ane_ffn_rows_descend<K>() ? ane_ffn_descending(block, params.width) : block);
     float value[K][4];
     for (uint k = 0; k < K; ++k)
       ane_ffn_gguf_values<F>(value[k], a, b, c, params.groups, source, inputs + k * ANE_FFN_ROTATION_UNIT + lane * 4);
@@ -159,12 +161,13 @@ inline void ane_ffn_weight_rows(device uchar *a, device uchar *b, device uchar *
 }
 
 // Each row's shared int8 scale, times the ANE's ANE_FFN_INT8_UNIT.
-template <uint K, class F>
+template <uint K, class F, bool Descend = true>
 inline void ane_ffn_row_scales(device uchar *a, device uchar *b, device uchar *c, device half *row_scale,
                                device const float *sign, constant AneFfnWeightParams &params, uint tile,
                                uint simd_group, uint lane) {
   const uint row = tile * ANE_FFN_WEIGHT_ROWS + simd_group;
-  const uint source = params.row + (ane_ffn_rows_descend<K>() ? ane_ffn_descending(row, params.rows) : row);
+  const uint source =
+      params.row + (Descend && ane_ffn_rows_descend<K>() ? ane_ffn_descending(row, params.rows) : row);
   float peak = 0.0f;
   for (uint block = 0; block < params.width; block += K * ANE_FFN_ROTATION_UNIT) {
     float value[K][4];
@@ -181,7 +184,7 @@ inline void ane_ffn_row_scales(device uchar *a, device uchar *b, device uchar *c
 
 constant uint kFormat [[function_constant(ANE_FFN_CONSTANT_FORMAT)]];
 // a, b, c: a projection's plane0, plane1 and meta.
-template <uint K>
+template <uint K, bool Descend = true>
 kernel void ane_ffn_weights_gguf(device uchar *a [[buffer(0)]], device uchar *b [[buffer(1)]],
     device uchar *c [[buffer(2)]], device const half *row_scale [[buffer(3)]], device char *output [[buffer(4)]],
     device half *scale [[buffer(5)]], device const float *sign [[buffer(6)]],
@@ -189,16 +192,17 @@ kernel void ane_ffn_weights_gguf(device uchar *a [[buffer(0)]], device uchar *b 
     uint2 tile [[threadgroup_position_in_grid]], uint simd_group [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   quant_format_switch(kFormat, [&](auto format) {
-    ane_ffn_weight_rows<K, decltype(format)>(a, b, c, row_scale, output, scale, sign, params, tile, simd_group, lane);
+    ane_ffn_weight_rows<K, decltype(format), Descend>(a, b, c, row_scale, output, scale, sign, params, tile,
+                                                      simd_group, lane);
   });
 }
-template <uint K>
+template <uint K, bool Descend = true>
 kernel void ane_ffn_row_scale_gguf(device uchar *a [[buffer(0)]], device uchar *b [[buffer(1)]],
     device uchar *c [[buffer(2)]], device half *row_scale [[buffer(3)]], device const float *sign [[buffer(4)]],
     constant AneFfnWeightParams &params [[buffer(5)]], uint tile [[threadgroup_position_in_grid]],
     uint simd_group [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   quant_format_switch(kFormat, [&](auto format) {
-    ane_ffn_row_scales<K, decltype(format)>(a, b, c, row_scale, sign, params, tile, simd_group, lane);
+    ane_ffn_row_scales<K, decltype(format), Descend>(a, b, c, row_scale, sign, params, tile, simd_group, lane);
   });
 }
 
@@ -215,6 +219,9 @@ template [[host_name("ane_ffn_weights_gguf_intermediate")]] kernel AneFfnWeights
 template [[host_name("ane_ffn_row_scale_gguf_inputs")]] kernel AneFfnRowScaleKernel ane_ffn_row_scale_gguf<kInputUnits>;
 template [[host_name("ane_ffn_row_scale_gguf_intermediate")]] kernel AneFfnRowScaleKernel
     ane_ffn_row_scale_gguf<kIntermediateUnits>;
+template [[host_name("ane_moe_weights_gguf")]] kernel AneFfnWeightsKernel ane_ffn_weights_gguf<kInputUnits, false>;
+template [[host_name("ane_moe_row_scale_gguf")]] kernel AneFfnRowScaleKernel
+    ane_ffn_row_scale_gguf<kInputUnits, false>;
 
 // Max across each 8-lane subgroup (lanes 0..7, 8..15, 16..23, 24..31 = 32 values at 4 per lane).
 inline float ane_ffn_sub8_max(float v) {
@@ -226,14 +233,15 @@ inline float ane_ffn_sub8_max(float v) {
 
 // GGUF -> packed 4-bit weights (two symmetric [-7..7] nibbles per int8 byte, group_size = ANE_FFN_INT4_GROUP = 32).
 // half_pass == 0 writes low nibbles for cols [0, width/2); half_pass == 1 merges high nibbles for cols [width/2, width).
-template <uint K, class F>
+template <uint K, class F, bool Descend = true>
 inline void ane_ffn_weight_rows_int4(device uchar *a, device uchar *b, device uchar *c, device const half *row_scale,
                                      device char *output, device half *scale, device half *group_scale,
                                      device const float *sign, constant AneFfnInt4WeightParams &params, uint2 tile,
                                      uint simd_group, uint lane) {
   constexpr uint kBlock = K * ANE_FFN_ROTATION_UNIT;
   const uint row = tile.x * ANE_FFN_WEIGHT_ROWS + simd_group, begin = tile.y * ANE_FFN_INTERMEDIATE_BLOCK;
-  const uint source = params.row + (ane_ffn_rows_descend<K>() ? ane_ffn_descending(row, params.rows) : row);
+  const uint source =
+      params.row + (Descend && ane_ffn_rows_descend<K>() ? ane_ffn_descending(row, params.rows) : row);
   const float rscale = float(row_scale[row]);
   const uint half_w = params.width / 2, half_g = half_w / ANE_FFN_INT4_GROUP;
 #pragma unroll
@@ -241,7 +249,8 @@ inline void ane_ffn_weight_rows_int4(device uchar *a, device uchar *b, device uc
     if (block >= params.width) break;
     if (params.half_pass == 0 && block >= half_w) continue;
     if (params.half_pass == 1 && block + kBlock <= half_w) continue;
-    const uint inputs = params.input + (ane_ffn_rows_descend<K>() ? block : ane_ffn_descending(block, params.width));
+    const uint inputs =
+        params.input + (Descend && !ane_ffn_rows_descend<K>() ? ane_ffn_descending(block, params.width) : block);
     float value[K][4];
     for (uint k = 0; k < K; ++k)
       ane_ffn_gguf_values<F>(value[k], a, b, c, params.groups, source, inputs + k * ANE_FFN_ROTATION_UNIT + lane * 4);
@@ -276,7 +285,7 @@ inline void ane_ffn_weight_rows_int4(device uchar *a, device uchar *b, device uc
   if (params.half_pass == 0 && tile.y == 0 && lane == 0) scale[row * params.scale_stride] = row_scale[row];
 }
 
-template <uint K>
+template <uint K, bool Descend = true>
 kernel void ane_ffn_weights_gguf_int4(device uchar *a [[buffer(0)]], device uchar *b [[buffer(1)]],
     device uchar *c [[buffer(2)]], device const half *row_scale [[buffer(3)]], device char *output [[buffer(4)]],
     device half *scale [[buffer(5)]], device half *group_scale [[buffer(6)]], device const float *sign [[buffer(7)]],
@@ -284,8 +293,8 @@ kernel void ane_ffn_weights_gguf_int4(device uchar *a [[buffer(0)]], device ucha
     uint2 tile [[threadgroup_position_in_grid]], uint simd_group [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   quant_format_switch(kFormat, [&](auto format) {
-    ane_ffn_weight_rows_int4<K, decltype(format)>(a, b, c, row_scale, output, scale, group_scale, sign, params, tile,
-                                                  simd_group, lane);
+    ane_ffn_weight_rows_int4<K, decltype(format), Descend>(a, b, c, row_scale, output, scale, group_scale, sign,
+                                                           params, tile, simd_group, lane);
   });
 }
 
@@ -296,6 +305,8 @@ template [[host_name("ane_ffn_weights_gguf_int4_inputs")]] kernel AneFfnInt4Weig
     ane_ffn_weights_gguf_int4<kInputUnits>;
 template [[host_name("ane_ffn_weights_gguf_int4_intermediate")]] kernel AneFfnInt4WeightsKernel
     ane_ffn_weights_gguf_int4<kIntermediateUnits>;
+template [[host_name("ane_moe_weights_gguf_int4")]] kernel AneFfnInt4WeightsKernel
+    ane_ffn_weights_gguf_int4<kInputUnits, false>;
 
 // ============================================================================
 // oQh v2 (Trellis) -> ANE unrotation & packing kernels
@@ -738,6 +749,73 @@ kernel void ane_ffn_join(device bfloat *output [[buffer(0)]],
   for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
     if (row + j >= params.rows) continue;
     const uint index = (row + j) * params.hidden + channel + position.x;
+    output[index] = bfloat(float(output[index]) + staged[position.x][j] * scale[j]);
+  }
+}
+
+// Writes the ANE mixer projection slice [out_offset, out_offset + width) directly into the packed mixer output.
+kernel void ane_moe_write_mixer(device bfloat *output [[buffer(0)]],
+                                device const half *partial [[buffer(1)]],
+                                device const half *token_scale [[buffer(2)]],
+                                device atomic_uint *status [[buffer(3)]],
+                                constant AneMoeWriteMixerParams &params [[buffer(4)]],
+                                uint2 tile [[threadgroup_position_in_grid]],
+                                uint2 position [[thread_position_in_threadgroup]]) {
+  threadgroup float staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
+  threadgroup float scale[ANE_FFN_TILE];
+  const uint row = tile.x * ANE_FFN_TILE, channel = tile.y * ANE_FFN_TILE, token = row + position.x;
+  const bool chunk = token < params.rows;
+  bool finite = true;
+  for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
+    const half value = partial[ulong(channel + j) * params.partial_stride + token];
+    finite &= !(chunk && ane_ffn_not_finite(value));
+    staged[j][position.x] = float(value);
+  }
+  if (position.y == 0) {
+    const half input = token_scale[token];
+    finite &= !(chunk && ane_ffn_not_finite(input));
+    scale[position.x] = float(input);
+  }
+  if (!finite) atomic_store_explicit(status, 1u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
+    if (row + j >= params.rows) continue;
+    const ulong index = ulong(row + j) * params.out_stride + params.out_offset + channel + position.x;
+    output[index] = bfloat(staged[position.x][j] * scale[j]);
+  }
+}
+
+// Adds the ANE shared expert output weighted by the router's shared scalar gate weight into the combined MoE output.
+kernel void ane_moe_join_shared(device bfloat *output [[buffer(0)]],
+                                device const half *partial [[buffer(1)]],
+                                device const half *token_scale [[buffer(2)]],
+                                device const float *routing_weights [[buffer(3)]],
+                                device atomic_uint *status [[buffer(4)]],
+                                constant AneMoeJoinSharedParams &params [[buffer(5)]],
+                                uint2 tile [[threadgroup_position_in_grid]],
+                                uint2 position [[thread_position_in_threadgroup]]) {
+  threadgroup float staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
+  threadgroup float scale[ANE_FFN_TILE];
+  const uint row = tile.x * ANE_FFN_TILE, channel = tile.y * ANE_FFN_TILE, token = row + position.x;
+  const bool chunk = token < params.rows;
+  bool finite = true;
+  for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
+    const half value = partial[ulong(channel + j) * params.partial_stride + token];
+    finite &= !(chunk && ane_ffn_not_finite(value));
+    staged[j][position.x] = float(value);
+  }
+  if (position.y == 0) {
+    const half intermediate = partial[ulong(params.hidden) * params.partial_stride + token];
+    const half input = token_scale[token];
+    finite &= !(chunk && (ane_ffn_not_finite(intermediate) || ane_ffn_not_finite(input)));
+    const float gate = chunk ? routing_weights[ulong(token) * params.routes_per_row + params.shared_slot] : 0.0f;
+    scale[position.x] = float(intermediate) * float(input) * gate;
+  }
+  if (!finite) atomic_store_explicit(status, 1u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
+    if (row + j >= params.rows) continue;
+    const ulong index = ulong(row + j) * params.hidden + channel + position.x;
     output[index] = bfloat(float(output[index]) + staged[position.x][j] * scale[j]);
   }
 }

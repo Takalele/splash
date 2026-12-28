@@ -107,6 +107,24 @@ struct AneFfnJoinParams {
   uint32_t rows;
 };
 
+// output[t][out_offset + c] = partial[c][t] * token_scale[t]; partial_stride in halves, out_stride in bfloats.
+struct AneMoeWriteMixerParams {
+  uint32_t width;
+  uint32_t out_stride;
+  uint32_t out_offset;
+  uint32_t partial_stride;
+  uint32_t rows;
+};
+
+// output[t][c] += routing_weights[t * routes_per_row + shared_slot] * partial[c][t] * partial[hidden][t] * token_scale[t].
+struct AneMoeJoinSharedParams {
+  uint32_t hidden;
+  uint32_t partial_stride;
+  uint32_t rows;
+  uint32_t routes_per_row;
+  uint32_t shared_slot;
+};
+
 static_assert(sizeof(AneFfnRotateParams) == 4, "ANE FFN rotate parameters are 4 bytes");
 static_assert(sizeof(AneFfnPackParams) == 12, "ANE FFN pack parameters are 12 bytes");
 static_assert(sizeof(AneFfnWeightParams) == 28, "ANE FFN weight parameters are 28 bytes");
@@ -114,3 +132,5 @@ static_assert(sizeof(AneFfnInt4WeightParams) == 36, "ANE FFN int4 weight paramet
 static_assert(sizeof(AneFfnOqhUnrotateParams) == 36, "ANE FFN oQh unrotate parameters are 36 bytes");
 static_assert(sizeof(AneFfnOqhPackParams) == 48, "ANE FFN oQh pack parameters are 48 bytes");
 static_assert(sizeof(AneFfnJoinParams) == 12, "ANE FFN join parameters are 12 bytes");
+static_assert(sizeof(AneMoeWriteMixerParams) == 20, "ANE MoE write mixer parameters are 20 bytes");
+static_assert(sizeof(AneMoeJoinSharedParams) == 20, "ANE MoE join shared parameters are 20 bytes");

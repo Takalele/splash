@@ -279,20 +279,22 @@ namespace {
 // enough threadgroups; not over int8 rows, nor for an adapted shared expert, whose rows come from dense projections.
 bool combinesShared(const MoePlan &plan, const BlockMoeWeights &weights, const MoeBuffers &buffers) {
   const MoeConfig config = plan.configuration();
-  return config.downColumnTiles > 1 && !buffers.lanes && plan.shape().sharedSlices && !weights.sharedLora &&
-         !int8Runs(plan, weights).down;
+  return !buffers.skipShared && config.downColumnTiles > 1 && !buffers.lanes && plan.shape().sharedSlices &&
+         !weights.sharedLora && !int8Runs(plan, weights).down;
 }
 
 MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, const MoeBuffers &buffers) {
   const MoeShape shape = plan.shape();
   const bool trellis = weights.gate.routed.isTrellis();
+  const uint32_t sharedMode =
+      buffers.skipShared ? MOE_SHARED_SKIPPED : (combinesShared(plan, weights, buffers) ? 1u : 0u);
   MoeGroupParams group{plan.rows(), shape.expertsPerToken, plan.tileRows(), shape.experts,
                        shape.expertIntermediateSize /
                            (int8Runs(plan, weights).gateUp ? GGUF_PREFILL_INT8_GROUP : GGUF_STAGED_COLUMNS),
                        shape.hiddenSize / GGUF_TILE_COLUMNS / plan.configuration().downColumnTiles,
                        weights.loads(), buffers.lanes,
                        plan.configuration().chainedPasses && !weights.loads() && !trellis,
-                       combinesShared(plan, weights, buffers)};
+                       sharedMode};
   // The trellis passes' threadgroups each run an output block of a tile (moe_trellis_pass): the gate's and the
   // up's, then the down's.
   if (trellis) {

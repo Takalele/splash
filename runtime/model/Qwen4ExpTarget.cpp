@@ -198,8 +198,9 @@ std::unique_ptr<Qwen4ExpTarget::LeadParts> Qwen4ExpTarget::leadParts(const Prefi
 std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                                           QwenPrefillLayers layers, ops::AneFfn *aneFfn) {
-  std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneFfn);
+                                                           QwenPrefillLayers layers, ops::AneFfn *aneFfn,
+                                                           ops::AneMoe *aneMoe) {
+  std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneFfn, aneMoe);
   const std::vector<uint32_t> offsets = indexOffsets(kv, geometry_.kvLayout.attentionLayers);
   // Inputs are written once, for the chunks' first layer.
   const bool begins = !layers.first;
@@ -379,9 +380,10 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   }
   std::visit(
       [&](const auto &mixer) {
+        const ops::Projection &planProj = mixerInputProjection(step, index, mixer.inputProjection);
         const ops::PreparedInput input =
             addMix(step, layer.mixerHyper, b.normalized, pendingBranches(step, index), h.weights,
-                   linear(step).plan(mixer.inputProjection, step.rows).input());
+                   linear(step).plan(planProj, step.rows).input());
         // The mix just written is what the draft reads as the previous layer's output.
         if (geometry_.draftReadsNextMix && index) addDraftCapture(step, index - 1, b.normalized);
         planOutputRows(step, index);

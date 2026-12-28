@@ -61,7 +61,9 @@ inline bool moe_column_tile(Tiles tiles, uint32_t t) {
 }
 
 // lanes: a verified grouping's, which keeps routes of rows no lane holds out of every tile, their route row ~0u.
-// shared_apart: the down grids end before the shared slices' tiles, whose products the combine runs.
+// shared_apart: 1 = the down grids end before the shared slices' tiles (combine runs them);
+//               MOE_SHARED_SKIPPED (2) = skip shared slices completely (e.g. computed on the Neural Engine).
+#define MOE_SHARED_SKIPPED 2u
 struct MoeGroupParams {
   uint32_t rows;
   uint32_t top_k;

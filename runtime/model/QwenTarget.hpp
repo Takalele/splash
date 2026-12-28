@@ -28,6 +28,7 @@
 
 namespace splash::ops {
 class AneFfn;
+class AneMoe;
 } // namespace splash::ops
 
 namespace splash::kv {
@@ -422,7 +423,8 @@ public:
                                                                    std::span<const QwenTargetPrefillChunk> chunks,
                                                                    const kv::PageStorage &kv, SpilledKvReads &spilled,
                                                                    QwenPrefillLayers layers,
-                                                                   ops::AneFfn *aneFfn = nullptr) = 0;
+                                                                   ops::AneFfn *aneFfn = nullptr,
+                                                                   ops::AneMoe *aneMoe = nullptr) = 0;
   // For warmup: adds what only a capture inside a sequence's rows runs, after the first row of a sequence.
   virtual void addInsideCapture(metal::CommandGraph &graph, metal::MetalBuffer auxiliaryIn,
                                 metal::MetalBuffer captured) const;
@@ -498,6 +500,8 @@ protected:
     // Shared by the layer's routing, its load and its routed work.
     ops::MoeBuffers ffn{};
     ops::AneFfn *aneFfn = nullptr;
+    ops::AneMoe *aneMoe = nullptr;
+    uint32_t layerIndex = 0;
     uint32_t gdnLayer = 0;
     uint32_t attentionLayer = 0;
     // The layer's rows that something reads, ascending; empty for all. State writes run on every row, output on these.
@@ -526,13 +530,15 @@ protected:
   [[nodiscard]] std::vector<Step> prefillSteps(metal::CommandGraph &graph,
                                                std::span<const QwenTargetPrefillChunk> chunks,
                                                const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                               QwenPrefillLayers layers, ops::AneFfn *aneFfn) const {
+                                               QwenPrefillLayers layers, ops::AneFfn *aneFfn,
+                                               ops::AneMoe *aneMoe = nullptr) const {
     ops::AneFfn *split = splitOf(chunks, layers, aneFfn);
+    ops::AneMoe *moeSplit = splitMoeOf(chunks, layers, aneMoe);
     requirePrefill(chunks, kv, layers);
     std::vector<Step> steps;
     steps.reserve(chunks.size());
     for (const QwenTargetPrefillChunk &chunk : chunks)
-      steps.push_back(Step{prefillStep(graph, chunk, kv, spilled, split)});
+      steps.push_back(Step{prefillStep(graph, chunk, kv, spilled, split, moeSplit)});
     for (Step &step : steps) {
       step.alone = steps.size() == 1;
       step.ownScratch = step.alone || geometry_.joinsExperts();
@@ -562,6 +568,9 @@ protected:
     }
     // A split FFN joins before its step's next mixer, so that the Neural Engine runs beside the other step's layer.
     auto *const split = steps.front().aneFfn;
+    uint32_t aneMoeMixers = 0;
+    for (const Step &step : steps)
+      if (step.aneMoe) ++aneMoeMixers;
     const auto endLayer = [&](size_t at, uint32_t index) {
       if (split) split->join(steps[at].graph, static_cast<uint32_t>(at));
       layers.addPrefillLayerEnd(steps[at], index);
@@ -569,6 +578,7 @@ protected:
     for (uint32_t index = range.first; index < range.end; ++index) {
       const uint32_t attentionLayer = steps.front().attentionLayer;
       for (size_t at = 0; at < steps.size(); ++at) {
+        steps[at].layerIndex = index;
         if (split && index > range.first) endLayer(at, index - 1);
         layers.addPrefillLayer(steps[at], index);
       }
@@ -577,9 +587,14 @@ protected:
                          !ffn->externalExperts &&
                          std::ranges::all_of(steps, [](const Step &step) { return step.readRows.empty(); });
       const std::span<Step> runs = joins ? std::span<Step>(joined) : steps;
+      const uint32_t futureMixers = (range.end - 1 - index) * aneMoeMixers;
       std::vector<ops::MoeLoadPart> parts;
       for (size_t run = 0; ffn && !ffn->externalExperts && run < runs.size(); ++run) {
         if (joins) runs[run].ffn = steps[run ? ends[run - 1] : 0].ffn;
+        const bool aneShared = !ffn->sharedLora && runs[run].aneMoe && runs[run].readRows.empty() &&
+                               aneMoeCanQueueShared(runs[run].aneMoe, runs[run].outputRows(), futureMixers);
+        runs[run].ffn.skipShared = aneShared;
+        if (aneShared) addAneMoeShared(runs[run], index);
         ops::MoE::addRouting(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
         parts.push_back({&runs[run].ffn, &*runs[run].moe});
       }
@@ -592,7 +607,10 @@ protected:
         });
       for (size_t run = 0, at = 0; run < runs.size(); ++run) {
         if (streams && run) ops::MoE::addResident(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
-        if (ffn) layers.addPrefillExperts(runs[run], index);
+        if (ffn) {
+          layers.addPrefillExperts(runs[run], index);
+          if (runs[run].ffn.skipShared) joinAneMoeShared(runs[run]);
+        }
         for (const size_t end = joins ? ends[run] : run + 1; !split && at < end; ++at) endLayer(at, index);
       }
     }
@@ -677,6 +695,10 @@ protected:
     return backend_.view(buffer, uint64_t{begin} * width * sizeof(T), uint64_t{count} * width * sizeof(T));
   }
 
+  // The mixer input projection for planning `addMix` / `addRms` input layout (GPU slice when ANE splits the mixer).
+  [[nodiscard]] static const ops::Projection &mixerInputProjection(const PrefillStep &step, uint32_t index,
+                                                                   const ops::Projection &full);
+
   const QwenTargetWeightsBase &weightsBase_;
   QwenTargetGeometry geometry_;
   metal::MetalBackend &backend_;
@@ -688,9 +710,15 @@ private:
   // Null where the split does not take the command of `chunks`.
   [[nodiscard]] ops::AneFfn *splitOf(std::span<const QwenTargetPrefillChunk> chunks, QwenPrefillLayers layers,
                                      ops::AneFfn *aneFfn) const;
+  [[nodiscard]] ops::AneMoe *splitMoeOf(std::span<const QwenTargetPrefillChunk> chunks, QwenPrefillLayers layers,
+                                        ops::AneMoe *aneMoe) const;
+  [[nodiscard]] static bool aneMoeCanQueueShared(const ops::AneMoe *aneMoe, uint32_t rows,
+                                                 uint32_t futureMixers) noexcept;
+  static void addAneMoeShared(PrefillStep &step, uint32_t index);
+  static void joinAneMoeShared(PrefillStep &step);
   [[nodiscard]] PrefillStep prefillStep(metal::CommandGraph &graph, const QwenTargetPrefillChunk &chunk,
                                         const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                        ops::AneFfn *aneFfn) const;
+                                        ops::AneFfn *aneFfn, ops::AneMoe *aneMoe) const;
 };
 
 // `prefillChunks` is the most chunks of a prefill command.

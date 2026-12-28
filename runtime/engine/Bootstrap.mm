@@ -498,7 +498,14 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
           " (--kv-format), cached states ",
           resources->cacheIdentity().cachedStates, " (--cached-states), activations ",
           modelRuntime->activationsDescription(config.nativeLoop.engine.maxContext), " (--activations)",
-          resources->aneFfnMinimumRows() ? "; the Neural Engine FFN split multiplies its share in int8" : "", ".");
+          resources->aneMoeActive()
+              ? std::string("; the Neural Engine MoE split runs mixer gate + shared expert in ") +
+                    ops::AneFfn::precisionName(resources->aneFfnPrecision())
+          : resources->aneFfnMinimumRows()
+              ? std::string("; the Neural Engine FFN split multiplies its share in ") +
+                    ops::AneFfn::precisionName(resources->aneFfnPrecision())
+              : std::string(),
+          ".");
   // The pools start at their floors. A memory warning that began during the start keeps them there.
   resources->memoryGovernor().growToTargets(nativeLoop->monotonicMilliseconds(),
                                             config.resources.memoryPressure ? config.resources.memoryPressure()

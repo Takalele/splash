@@ -237,12 +237,12 @@ inline void moe_group_routes_phase(
       prefix += simd_totals[group];
     total += simd_totals[group];
   }
-  const uint shared_tiles =
-      (params.rows + params.tile_rows - 1) / params.tile_rows;
+  const bool skip_shared = params.shared_apart == MOE_SHARED_SKIPPED;
+  const uint shared_tiles = skip_shared ? 0u : (params.rows + params.tile_rows - 1) / params.tile_rows;
   const uint resident = total.x + Shared * shared_tiles;
   const uint shared_first_row = total.z;
   const uint tile_offset = absent ? resident + prefix.y : prefix.x;
-  const uint first_row = absent ? shared_first_row + Shared * params.rows + prefix.w : prefix.z;
+  const uint first_row = absent ? shared_first_row + (skip_shared ? 0u : Shared * params.rows) + prefix.w : prefix.z;
   if (slot_thread)
     first_rows[thread_index] = first_row;
   for (uint tile = 0; tile < expert_tiles; ++tile) {
@@ -275,12 +275,16 @@ inline void moe_group_routes_phase(
   for (uint row = thread_index; row < params.rows; row += threads) {
     for (uint slice = 0; slice < Shared; ++slice) {
       const uint route = row * routes_per_row + params.top_k + slice;
-      const uint grouped = shared_first_row + slice * params.rows + row;
-      grouped_routes[grouped] = route;
-      route_rows[route] = grouped;
+      if (skip_shared) {
+        route_rows[route] = ~0u;
+      } else {
+        const uint grouped = shared_first_row + slice * params.rows + row;
+        grouped_routes[grouped] = route;
+        route_rows[route] = grouped;
+      }
     }
   }
-  const uint live = resident + total.y, apart = params.shared_apart ? Shared * shared_tiles : 0;
+  const uint live = resident + total.y, apart = params.shared_apart == 1u ? Shared * shared_tiles : 0u;
   if (thread_index == 0) {
     *tile_count = MoeTileCount{live, resident,
                                {params.gate_up_columns, live, 1}, {params.down_columns, live - apart, 1},

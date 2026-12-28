@@ -46,6 +46,9 @@ public:
   enum class End : uint8_t { Residual, PostNorm };
   // Weight storage on the Neural Engine: Int8 (W8A8) or packed Int4 (group_size = 32, ~44% smaller weight surfaces).
   enum class Precision : uint8_t { Int8, Int4 };
+  [[nodiscard]] static constexpr const char *precisionName(Precision p) noexcept {
+    return p == Precision::Int4 ? "int4" : "int8";
+  }
   // The queue depth of the ANE's client: a command of more evaluations stalls on it and fails.
   static constexpr uint32_t kMostInFlight = 127;
   // A command's last layer runs on the GPU alone.

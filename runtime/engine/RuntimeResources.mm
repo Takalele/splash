@@ -10,6 +10,7 @@
 #include "model/RuntimeArenas.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfnMeasurement.hpp"
+#include "ops/AneMoe.hpp"
 #include "ops/KvSlotFormat.hpp"
 
 #import <Foundation/Foundation.h>
@@ -630,7 +631,8 @@ RuntimeResources::RuntimeResources(
     std::unique_ptr<model::QwenStateStorage> stateStorage,
     std::unique_ptr<KvPageTier> kvTier, std::unique_ptr<DiskSpace> diskSpace,
     std::unique_ptr<KvPool> kvPool, std::unique_ptr<engine::Cache> cache,
-    AneFfnStart aneFfn, ops::AneFfn::Precision aneFfnWeights, kv::Format kvFormat, std::string buildId,
+    AneFfnStart aneFfn, bool aneMoePlanned, ops::AneFfn::Precision aneFfnWeights, kv::Format kvFormat,
+    std::string buildId,
     std::function<bool()> cancelled,
     std::unique_ptr<model::KvBlockCache> blockCache,
     std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
@@ -647,17 +649,47 @@ RuntimeResources::RuntimeResources(
       cache_(std::move(cache)), aneFfn_(std::move(aneFfn.split)),
       blockCache_(std::move(blockCache)), historyStream_(std::move(historyStream)),
       releasableMemory_(model_.images.get(), model_.expertStore(),
-                        ReleasableMemory::Split{[this] { return aneFfn_ && aneFfn_->release(); },
+                        ReleasableMemory::Split{[this] {
+                                                  return (aneFfn_ && aneFfn_->release()) ||
+                                                         (aneMoe_ && aneMoe_->release());
+                                                },
                                                 [this] {
                                                   if (aneFfn_) aneFfn_->restore();
+                                                  if (aneMoe_) aneMoe_->restore();
                                                 }}),
-      aneFfnOutcome_(aneFfn.outcome), aneFfnWeights_(aneFfnWeights), kvFormat_(kvFormat), buildId_(std::move(buildId)),
+      aneFfnOutcome_(aneFfn.outcome), aneMoePlanned_(aneMoePlanned), aneFfnWeights_(aneFfnWeights), kvFormat_(kvFormat),
+      buildId_(std::move(buildId)),
       cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows) {
   memoryGovernor_->setUnheld([this] { return model_.unheldVisionBytes(); });
   if (aneFfn.outcome.kind == AneFfnOutcome::Kind::Pending) aneFfnPending_ = std::move(aneFfn);
 }
 
 void RuntimeResources::finishAneFfn(double prefillMilliseconds, model::RuntimeModel &runtime) {
+  if (aneMoePlanned_) {
+    aneMoePlanned_ = false;
+    const std::vector<ops::AneMoeLayer> moeLayers = model::aneMoeLayers(model_);
+    try {
+      const auto started = AwakeClock::now();
+      auto split =
+          std::make_unique<ops::AneMoe>(*backend_, operators_.linear(), moeLayers, cancelled_, aneFfnWeights_);
+      const double error = split->verify(moeLayers);
+      aneMoe_ = std::move(split);
+      aneFfnOutcome_.kind = AneFfnOutcome::Kind::Split;
+      aneFfnOutcome_.reason.clear();
+      runtime.setAneMoe(aneMoe_.get());
+      logLine("Neural Engine MoE prefill split: mixer gate (", aneMoe_->mixerWidth(), " ch) + shared expert (",
+              aneMoe_->sharedIntermediate(), " ch) in ", ops::AneFfn::precisionName(aneFfnWeights_),
+              " on chunks of ", aneMoe_->minimumRows(), "+ rows (", std::fixed, std::setprecision(1),
+              double(aneMoe_->allocatedBytes()) / double(kMiB), " MiB, error ", std::setprecision(2),
+              100.0 * error, "%, set up in ", millisecondsSince(started) / 1000.0, " s).");
+    } catch (const std::exception &error) {
+      if ((cancelled_ && cancelled_()) || !backend_->healthy()) throw;
+      aneFfnOutcome_.kind = AneFfnOutcome::Kind::Unavailable;
+      aneFfnOutcome_.reason = error.what();
+      logWarning("Neural Engine MoE split refused (", error.what(), "); the GPU runs prefill alone.");
+    }
+    return;
+  }
   if (!aneFfnPending_) throw std::logic_error("the Neural Engine split was not left to set up");
   AneFfnTiming timing;
   timing.cancelled = cancelled_;
@@ -1091,6 +1123,27 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                : RequestedContext{.tokens = config.relaunchContext,
                                                   .relaunch = config.relaunchContext != 0};
     AneFfnStart aneFfn = startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
+    bool aneMoePlanned = false;
+    if (!splitModel.dense && config.aneFfn.enabled && !ane::unavailable()) {
+      const std::vector<ops::AneMoeLayer> moeLayers = model::aneMoeLayers(loaded);
+      if (!moeLayers.empty()) {
+        if (const char *why = ops::AneMoe::unsupported(moeLayers)) {
+          aneFfn.outcome.reason = why;
+          logLine("The GPU runs the prefill mixer and shared expert alone: ", why, ".");
+        } else {
+          const EngineMemoryPlanResult moePlan =
+              planMemory(ops::AneMoe::plannedBytes(moeLayers, config.aneFfn.weights));
+          if (moePlan.plan && (!asked || moePlan.plan->maximumContextTokens() >= asked)) {
+            aneFfn.plan = std::move(*moePlan.plan);
+            aneFfn.outcome.context = aneFfn.plan->maximumContextTokens();
+            aneMoePlanned = true;
+          } else {
+            aneFfn.outcome.reason = "the memory budget leaves no room for the Neural Engine MoE split";
+            logLine("The GPU runs the prefill mixer and shared expert alone: ", aneFfn.outcome.reason, ".");
+          }
+        }
+      }
+    }
     if (aneFfn.plan)
       memoryPlan = std::move(*aneFfn.plan);
     const uint32_t served = asked ? std::min(asked, memoryPlan.maximumContextTokens()) : aneFfn.outcome.context;
@@ -1200,7 +1253,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(operators), std::move(memoryPlan), std::move(cacheIdentity),
         std::move(memoryGovernor), startClaim, std::move(startScope), std::move(kvPages), std::move(stateStorage),
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
-        std::move(aneFfn), config.aneFfn.weights, config.kvFormat, config.buildId, config.cancelled,
+        std::move(aneFfn), aneMoePlanned, config.aneFfn.weights, config.kvFormat, config.buildId, config.cancelled,
         std::move(blockCache),
         std::move(historyStream), config.kvSpillAlways, config.verifyRows));
     result->adoptPersistentCache();
@@ -1329,7 +1382,7 @@ bool RuntimeResources::closePersistentCache() {
 model::RuntimeContext RuntimeResources::modelContext() {
   const std::string key =
       model::stepCostsKey(model_, *kvPages_, *stateStorage_, operators_, *backend_, cacheIdentity_.buildId);
-  return {*backend_, model_, *kvPages_, *stateStorage_, operators_, aneFfn_.get(), blockCache_.get(),
+  return {*backend_, model_, *kvPages_, *stateStorage_, operators_, aneFfn_.get(), aneMoe_.get(), blockCache_.get(),
           historyStream_.get(), verifyRows_, ane::recall(key).value_or(""),
           [key](std::string_view line) { ane::remember(key, line); },
           memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
@@ -1372,6 +1425,17 @@ std::optional<model::ExpertStoreStats> RuntimeResources::streamedExpertStats() c
 }
 
 AneFfnSnapshot RuntimeResources::aneFfnSnapshot() const {
+  if (aneMoe_) {
+    const bool stopped = aneMoe_->retired();
+    const ops::AneMoe::Served &served = aneMoe_->served();
+    return {stopped ? AneFfnSnapshot::State::Stopped : AneFfnSnapshot::State::Split,
+            stopped ? aneMoe_->reason() : aneFfnOutcome_.reason,
+            0.0,
+            aneMoe_->minimumRows(),
+            served.commands,
+            served.evaluations,
+            served.milliseconds};
+  }
   if (!aneFfn_)
     return {.reason = aneFfnOutcome_.reason};
   const bool stopped = aneFfn_->retired();
@@ -1409,7 +1473,7 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
     report.spilledKvTableBytes += staging.tableBytes;
   }
   report.stateStagingBytes = modelMemory.stateStagingBytes;
-  report.aneFfnBytes = aneFfn_ ? aneFfn_->allocatedBytes() : 0;
+  report.aneFfnBytes = aneFfn_ ? aneFfn_->allocatedBytes() : (aneMoe_ ? aneMoe_->allocatedBytes() : 0);
   if (const auto table = streamedTableStats()) report.streamedTableBytes = table->cacheBytes;
   // An optional warmup may end with a rolled-back allocation and no command after it, so refresh the counts.
   metal::MetalMemoryStats memory = backend_->refreshMemoryStats();

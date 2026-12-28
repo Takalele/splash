@@ -567,6 +567,7 @@ int printFamilies(int argc) {
             .field("ple_table", facts.pleTable)
             .field("sparse_kv", facts.sparseKv)
             .field("dense_ffn", facts.denseFfn)
+            .field("ane_split", facts.aneSplit)
             .field("context_tokens", facts.contextTokens)
             .field("max_context_tokens", facts.maximumContextTokens)
             .field("activations", facts.activations)

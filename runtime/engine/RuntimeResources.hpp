@@ -37,6 +37,10 @@
 #include <string_view>
 #include <thread>
 
+namespace splash::ops {
+class AneMoe;
+} // namespace splash::ops
+
 namespace splash::engine {
 
 enum class RuntimeResourceStage {
@@ -240,10 +244,14 @@ public:
     using Steps = ops::AneFfn::Steps;
     return aneFfn_ ? std::max(aneFfn_->share(Steps::One), aneFfn_->share(Steps::Two)) : 0.0;
   }
-  [[nodiscard]] uint32_t aneFfnMinimumRows() const noexcept { return aneFfn_ ? aneFfn_->minimumRows() : 0; }
+  [[nodiscard]] uint32_t aneFfnMinimumRows() const noexcept {
+    return aneFfn_ ? aneFfn_->minimumRows() : (aneMoe_ ? ops::AneFfn::kMinimumRows : 0);
+  }
+  [[nodiscard]] bool aneMoeActive() const noexcept { return aneMoe_ != nullptr; }
+  [[nodiscard]] ops::AneFfn::Precision aneFfnPrecision() const noexcept { return aneFfnWeights_; }
   [[nodiscard]] const AneFfnOutcome &aneFfnOutcome() const noexcept { return aneFfnOutcome_; }
   // True until a full chunk ran on the GPU alone, whose GPU time finishAneFfn takes; the split then serves.
-  [[nodiscard]] bool aneFfnPending() const noexcept { return aneFfnPending_.has_value(); }
+  [[nodiscard]] bool aneFfnPending() const noexcept { return aneFfnPending_.has_value() || aneMoePlanned_; }
   void finishAneFfn(double prefillMilliseconds, model::RuntimeModel &runtime);
   [[nodiscard]] AneFfnSnapshot aneFfnSnapshot() const;
   [[nodiscard]] std::optional<model::SparseRowStats> streamedTableStats() const;
@@ -275,7 +283,8 @@ private:
                    std::unique_ptr<DiskSpace> diskSpace,
                    std::unique_ptr<KvPool> kvPool,
                    std::unique_ptr<engine::Cache> cache,
-                   AneFfnStart aneFfn, ops::AneFfn::Precision aneFfnWeights, kv::Format kvFormat, std::string buildId,
+                   AneFfnStart aneFfn, bool aneMoePlanned, ops::AneFfn::Precision aneFfnWeights, kv::Format kvFormat,
+                   std::string buildId,
                    std::function<bool()> cancelled,
                    std::unique_ptr<model::KvBlockCache> blockCache,
                    std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
@@ -303,11 +312,13 @@ private:
   std::unique_ptr<KvPool> kvPool_;
   std::unique_ptr<engine::Cache> cache_;
   std::unique_ptr<ops::AneFfn> aneFfn_;
+  std::unique_ptr<ops::AneMoe> aneMoe_;
   std::unique_ptr<model::KvBlockCache> blockCache_;
   std::unique_ptr<model::KvHistoryStream> historyStream_;
   ReleasableMemory releasableMemory_;
   AneFfnOutcome aneFfnOutcome_;
   std::optional<AneFfnStart> aneFfnPending_;
+  bool aneMoePlanned_ = false;
   ops::AneFfn::Precision aneFfnWeights_ = ops::AneFfn::Precision::Int8;
   kv::Format kvFormat_;
   std::string buildId_;

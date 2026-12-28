@@ -1106,11 +1106,12 @@ SERVE_OPTIONS = (
         dict(
             action="store_true",
             default=False,
-            help="prefill on the GPU alone (default: a dense model's long "
-            "prompts also use the Neural Engine when that is faster)",
+            help="prefill on the GPU alone (default: long prompts also use the "
+            "Neural Engine for dense FFN or MoE mixer/shared-expert splits "
+            "when faster)",
         ),
         engine=EngineArgument("--ane", text=_spelled("off")),
-        needs="dense_ffn",
+        needs="ane_split",
     ),
     ServeOption(
         "--recalibrate-ane",
@@ -1135,7 +1136,7 @@ SERVE_OPTIONS = (
             "group-wise weights, ~44%% smaller ANE memory footprint)",
         ),
         engine=EngineArgument("--ane-weights"),
-        needs="dense_ffn",
+        needs="ane_split",
     ),
     ServeOption(
         "--activations",

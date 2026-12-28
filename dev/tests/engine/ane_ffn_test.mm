@@ -15,7 +15,9 @@
 #include "metal/abi/Trellis.h"
 #include "ops/AneFfn.hpp"
 #include "ops/AneFfnMeasurement.hpp"
+#include "ops/AneMoe.hpp"
 #include "ops/Linear.hpp"
+#include "ops/MoE.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1226,8 +1228,227 @@ void programAndInFlight(MetalBackend &backend, const Linear &linear, const Model
           "are the most the ANE holds in flight, and a command of 127 evaluations runs, one of 128 is refused");
 }
 
+void aneMoeSuite(MetalBackend &backend, const Linear &linear) {
+  using namespace gguf_reference;
+  const auto makeGgufSeg = [&](Fmt fmt, uint32_t outputs, uint32_t inputs, uint32_t colOffset = 0) {
+    std::uniform_real_distribution<float> range = scaleRange(fmt);
+    const std::vector<uint8_t> native =
+        affine(fmt) ? makeAffineNative(fmt, outputs, inputs, rng, [&] { return range(rng); })
+                    : makeNative(fmt, outputs, inputs, rng, [&] { return f2h(range(rng) / 32); });
+    const Packed packed = repack(fmt, native, outputs, inputs, nullptr);
+    QuantizedSegment seg = QuantizedSegment::planes(
+        fmt, outputs, inputs, upload(backend, packed.w0),
+        kQuantFormats[fmt].plane1_bytes ? upload(backend, packed.w1) : MetalBuffer{}, upload(backend, packed.meta));
+    seg.columnOffset = colOffset;
+    return seg;
+  };
+  const auto makeTrellisSeg = [&](uint32_t code, uint32_t n, uint32_t k, uint32_t colOffset = 0,
+                                  const std::vector<uint32_t> *sharedInSigns = nullptr) {
+    std::uniform_real_distribution<float> scaleDist(0.0005f, 0.002f);
+    const uint32_t rotIn = std::min<uint32_t>(TRELLIS_ROTATION_MAX, k & -k);
+    const uint32_t wordsPerTile = trellis_words(code);
+    std::vector<uint32_t> words(uint64_t{n} * k / 256 * wordsPerTile);
+    for (uint32_t &w : words) w = rng();
+    std::vector<uint32_t> interleaved(words.size());
+    for (size_t base = 0; base < words.size(); base += 4 * wordsPerTile)
+      for (uint32_t word = 0; word < wordsPerTile; ++word)
+        for (uint32_t tile = 0; tile < 4; ++tile)
+          interleaved[base + word * 4 + tile] = words[base + tile * wordsPerTile + word];
+    std::vector<uint32_t> signs((n + k) / 32);
+    for (uint32_t &s : signs) s = rng();
+    if (sharedInSigns) std::copy(sharedInSigns->begin(), sharedInSigns->end(), signs.begin());
+    std::vector<float> scales(n);
+    for (float &s : scales) s = scaleDist(rng);
+    QuantizedSegment seg = QuantizedSegment::trellis(code, rotIn, TRELLIS_OUTPUT_BLOCK, n, k,
+                                                     upload(backend, interleaved), upload(backend, signs),
+                                                     upload(backend, scales));
+    seg.columnOffset = colOffset;
+    return seg;
+  };
+  const auto makeFloatSeg = [&](uint32_t n, uint32_t k, uint32_t colOffset = 0) {
+    std::vector<float> vals(uint64_t{n} * k);
+    std::normal_distribution<float> dist(0.0f, 0.02f);
+    for (float &v : vals) v = dist(rng);
+    QuantizedSegment seg = QuantizedSegment::floats(n, k, upload(backend, vals));
+    seg.columnOffset = colOffset;
+    return seg;
+  };
+
+  struct SynthMoe final {
+    std::vector<Projection> mixers;
+    std::vector<QuantizedSegment> shGate, shUp, shDown;
+    std::vector<AneMoeLayer> layers;
+  };
+  const auto buildSynth = [&](uint32_t hidden, uint32_t gdnQkv, uint32_t attnWidth, uint32_t kvWidth,
+                              uint32_t gdnAb, uint32_t sharedI, bool trellis) {
+    SynthMoe m;
+    m.mixers.reserve(4);
+    m.shGate.reserve(4);
+    m.shUp.reserve(4);
+    m.shDown.reserve(4);
+    for (uint32_t l = 0; l < 4; ++l) {
+      std::vector<uint32_t> inSigns(hidden / 32);
+      for (uint32_t &s : inSigns) s = rng();
+      const bool full = (l == 3);
+      if (!full) {
+        QuantizedSegment qkv =
+            trellis ? makeTrellisSeg(TrellisT4, gdnQkv, hidden, 0, &inSigns) : makeGgufSeg(Q4K, gdnQkv, hidden, 0);
+        QuantizedSegment z = trellis ? makeTrellisSeg(TrellisT4, attnWidth, hidden, gdnQkv, &inSigns)
+                                     : makeGgufSeg(Q4K, attnWidth, hidden, gdnQkv);
+        QuantizedSegment ab =
+            trellis ? makeFloatSeg(gdnAb, hidden, gdnQkv + attnWidth) : makeGgufSeg(Q80, gdnAb, hidden, gdnQkv + attnWidth);
+        m.mixers.emplace_back(gdnQkv + attnWidth + gdnAb, hidden, BlockWeights{{qkv, z, ab}});
+      } else {
+        QuantizedSegment q = trellis ? makeTrellisSeg(TrellisT4, 2 * attnWidth, hidden, 0, &inSigns)
+                                     : makeGgufSeg(Q4K, 2 * attnWidth, hidden, 0);
+        QuantizedSegment k = trellis ? makeTrellisSeg(TrellisT4, kvWidth, hidden, 2 * attnWidth, &inSigns)
+                                     : makeGgufSeg(Q4K, kvWidth, hidden, 2 * attnWidth);
+        QuantizedSegment v = trellis ? makeTrellisSeg(TrellisT4, kvWidth, hidden, 2 * attnWidth + kvWidth, &inSigns)
+                                     : makeGgufSeg(Q4K, kvWidth, hidden, 2 * attnWidth + kvWidth);
+        m.mixers.emplace_back(2 * attnWidth + 2 * kvWidth, hidden, BlockWeights{{q, k, v}});
+      }
+      m.shGate.push_back(trellis ? makeTrellisSeg(TrellisT3, sharedI, hidden) : makeGgufSeg(Q4K, sharedI, hidden));
+      m.shUp.push_back(trellis ? makeTrellisSeg(TrellisT3, sharedI, hidden) : makeGgufSeg(Q4K, sharedI, hidden));
+      m.shDown.push_back(trellis ? makeTrellisSeg(TrellisT4, hidden, sharedI) : makeGgufSeg(Q5K, hidden, sharedI));
+    }
+    for (uint32_t l = 0; l < 4; ++l) {
+      const bool full = (l == 3);
+      m.layers.push_back({.mixerInput = &m.mixers[l],
+                          .mixerAneOffset = full ? attnWidth : gdnQkv,
+                          .mixerAneWidth = attnWidth,
+                          .sharedGate = &m.shGate[l],
+                          .sharedUp = &m.shUp[l],
+                          .sharedDown = &m.shDown[l]});
+    }
+    return m;
+  };
+
+  // 1. Qwen4-35B-A3B shape (H=2048, GDN 8192+4096+64, Full 8192+512+512, sharedI=512) in GGUF Q4_K/Q5_K & oQh v2 Trellis.
+  for (const bool trellis : {false, true}) {
+    const SynthMoe qwen4 = buildSynth(2048, 8192, 4096, 512, 64, 512, trellis);
+    if (const char *why = AneMoe::unsupported(qwen4.layers))
+      fail(std::string("AneMoe rejected Qwen4 ") + (trellis ? "Trellis" : "GGUF") + ": " + why);
+    for (const AneMoe::Precision prec : {AneMoe::Precision::Int8, AneMoe::Precision::Int4}) {
+      const uint64_t planned = AneMoe::plannedBytes(qwen4.layers, prec);
+      AneMoe split(backend, linear, qwen4.layers, nullptr, prec);
+      if (split.allocatedBytes() > planned)
+        fail("AneMoe allocated " + std::to_string(split.allocatedBytes()) + " > planned " + std::to_string(planned));
+      const double err = split.verify(qwen4.layers);
+      std::cout << "  AneMoe Qwen4-35B (" << (trellis ? "oQh v2 Trellis" : "GGUF Q4_K") << ", "
+                << AneFfn::precisionName(prec) << "): " << 100.0 * err << "% RMS from GPU ("
+                << double(split.allocatedBytes()) / (1024.0 * 1024.0) << " MiB, planned "
+                << double(planned) / (1024.0 * 1024.0) << " MiB)\n";
+      if (!trellis && prec == AneMoe::Precision::Int8) {
+        if (!split.release()) fail("AneMoe idle release returned false");
+        split.restore();
+        if (split.retired()) fail("AneMoe retired after restore: " + split.reason());
+        static_cast<void>(split.verify(qwen4.layers));
+      }
+    }
+  }
+  section("AneMoe Qwen4-35B: GGUF Q4_K and oQh v2 Trellis pass verify() in int8 and int4, plus idle release/restore");
+
+  // 2. Qwen3.8-Flash-Next shape (H=2560, GDN 10240+6144+64, Full 12288+512+512, non-512-multiple sharedI=640).
+  {
+    const SynthMoe flash = buildSynth(2560, 10240, 6144, 512, 64, 640, false);
+    if (const char *why = AneMoe::unsupported(flash.layers))
+      fail(std::string("AneMoe rejected Qwen3.8-Flash-Next: ") + why);
+    AneMoe split(backend, linear, flash.layers, nullptr, AneMoe::Precision::Int8);
+    const double err = split.verify(flash.layers);
+    std::cout << "  AneMoe Qwen3.8-Flash-Next (H=2560, mixer=6144, sharedI=640, int8): " << 100.0 * err
+              << "% RMS from GPU (" << double(split.allocatedBytes()) / (1024.0 * 1024.0) << " MiB)\n";
+  }
+  section("AneMoe Qwen3.8-Flash-Next: non-512-multiple sharedI=640 passes verify()");
+
+  // 3. End-to-end MoE skipShared + AneMoe::addShared/joinShared parity against GPU-only MoE.
+  {
+    constexpr uint32_t kH = 2048, kI = 512, kE = 16, kTopK = 4, kRows = AneMoe::kMaximumRows;
+    const SynthMoe synth = buildSynth(kH, 8192, 4096, 512, 64, kI, false);
+    AneMoe split(backend, linear, synth.layers, nullptr, AneMoe::Precision::Int8);
+
+    BlockMoeWeights block;
+    std::vector<float> rtr(uint64_t{kE} * kH);
+    std::normal_distribution<float> normDist(0.0f, 0.05f);
+    for (float &v : rtr) v = normDist(rng);
+    block.router = QuantizedSegment::floats(kE, kH, upload(backend, rtr));
+    std::vector<float> sg(kH);
+    for (float &v : sg) v = normDist(rng);
+    block.sharedScalarGate = QuantizedSegment::floats(1, kH, upload(backend, sg));
+    block.gate = {makeGgufSeg(Q4K, kE * kI, kH), synth.shGate[0]};
+    block.up = {makeGgufSeg(Q4K, kE * kI, kH), synth.shUp[0]};
+    block.down = {makeGgufSeg(Q5K, kE * kH, kI), synth.shDown[0]};
+    block.expertScales = upload(backend, std::vector<float>(3u * kE, 1.0f));
+    block.slots = kE;
+    std::vector<uint32_t> slotIds(kE);
+    std::iota(slotIds.begin(), slotIds.end(), 0u);
+    block.slotTable = upload(backend, slotIds);
+    block.chunks = residentExpertChunks(block);
+
+    MoeShape shape{.hiddenSize = kH,
+                   .experts = kE,
+                   .expertsPerToken = kTopK,
+                   .expertIntermediateSize = kI,
+                   .router = MoeRouter::Softmax,
+                   .sharedSlices = 1,
+                   .sharedGate = true};
+    const MoePlan plan = MoE::plan(shape, kRows, MoeConfig{});
+    const MoeWorkspace &ws = plan.workspace();
+    const auto alloc = [&](uint64_t bytes) { return bytes ? test::sharedBuffer(backend, bytes) : MetalBuffer{}; };
+    MoeScratch moeScratch;
+    for (const MoeScratchField &f : kMoeScratchFields) moeScratch.*(f.buffer) = alloc(ws.*(f.bytes));
+    const MetalBuffer input = alloc(uint64_t{kRows} * kH * 2);
+    const MetalBuffer residual = alloc(uint64_t{kRows} * kH * 2);
+    const MetalBuffer outGpu = alloc(uint64_t{kRows} * kH * 2);
+    const MetalBuffer outAne = alloc(uint64_t{kRows} * kH * 2);
+    std::normal_distribution<float> xDist(0.0f, 1.0f);
+    auto *inPtr = static_cast<uint16_t *>(input.contents());
+    auto *resPtr = static_cast<uint16_t *>(residual.contents());
+    for (uint64_t i = 0; i < uint64_t{kRows} * kH; ++i) {
+      inPtr[i] = floatToBf16(xDist(rng));
+      resPtr[i] = floatToBf16(0.25f * xDist(rng));
+    }
+    // GPU-only MoE
+    {
+      CommandGraph gpu;
+      MoeBuffers mb{.input = input, .residual = residual, .output = outGpu, .scratch = moeScratch, .skipShared = false};
+      MoE::addRouting(gpu, mb, block, plan);
+      MoE::addRouted(gpu, mb, block, plan);
+      run(backend, gpu);
+    }
+    // GPU routed (skipShared=true) + ANE shared
+    {
+      CommandGraph ane;
+      static_cast<void>(split.begin());
+      MoeBuffers mb{.input = input, .residual = residual, .output = outAne, .scratch = moeScratch, .skipShared = true};
+      split.addShared(ane, 0, input, kRows);
+      MoE::addRouting(ane, mb, block, plan);
+      MoE::addRouted(ane, mb, block, plan);
+      split.joinShared(ane, outAne, moeScratch.routingWeights, shape.routesPerToken(), shape.expertsPerToken, kRows);
+      static_cast<void>(split.commit(ane, {}).wait());
+      if (!split.finish()) fail("AneMoe skipShared MoE command did not finish: " + split.reason());
+    }
+    double diff = 0.0, mag = 0.0;
+    bool finite = true;
+    const auto *g = contents<uint16_t>(outGpu);
+    const auto *a = contents<uint16_t>(outAne);
+    for (uint64_t i = 0; i < uint64_t{kRows} * kH; ++i) {
+      const float gv = bf16ToFloat(g[i]), av = bf16ToFloat(a[i]);
+      finite &= std::isfinite(av);
+      const double d = double(av) - double(gv);
+      diff += d * d;
+      mag += double(gv) * double(gv);
+    }
+    const double err = std::sqrt(diff / mag);
+    std::cout << "  AneMoe skipShared + MoE end-to-end (2048 rows): " << 100.0 * err << "% RMS from GPU-only MoE\n";
+    if (!finite || !(err <= kMaximumError))
+      fail("AneMoe skipShared + MoE differs from GPU-only MoE by " + std::to_string(100.0 * err) + "%");
+  }
+  section("AneMoe MoE integration: skipShared + ANE shared expert matches GPU-only MoE within bound");
+}
+
 void split(MetalBackend &backend) {
   const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
+  aneMoeSuite(backend, linear);
   const Model mlx = mlxModel(backend), gguf = ggufModel(backend);
   takes(mlx, gguf);
   keys(backend.capabilities(), mlx, gguf);

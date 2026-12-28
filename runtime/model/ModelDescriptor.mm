@@ -1428,19 +1428,25 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
 std::vector<FamilyFacts> familyFacts() {
   std::vector<FamilyFacts> facts;
   forEachFamily([&](const auto &layout) {
+    const bool dense = layout.ffnKind == QwenFfnKind::Dense;
+    const ops::MoeShape moe = layout.moeBlockShape();
+    const bool aneMoe =
+        layout.ffnKind == QwenFfnKind::SparseMoe && layout.gdnStateLayout().layers > 0 &&
+        moe.sharedSlices == 1 && moe.sharedGate;
     facts.push_back({.family = layout.family,
                      .experts = layout.ffnKind == QwenFfnKind::SparseMoe,
                      .recurrentState = layout.gdnStateLayout().layers > 0,
                      .pleTable = layout.pleNgram > 0,
                      .sparseKv = sparseKvShape(layout).has_value(),
-                     .denseFfn = layout.ffnKind == QwenFfnKind::Dense,
+                     .denseFfn = dense,
+                     .aneSplit = dense || aneMoe,
                      .contextTokens = layout.nativeContextTokens,
                      .maximumContextTokens = layout.maximumContextTokens(),
                      .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16",
                      .kvFormats = layout.kvFormats});
   });
   facts.push_back({.family = NemoChonk::family, .experts = true, .recurrentState = true,
-                   .sparseKv = true, .denseFfn = true, .contextTokens = NemoChonk::maximumContext,
+                   .sparseKv = true, .denseFfn = true, .aneSplit = false, .contextTokens = NemoChonk::maximumContext,
                    .maximumContextTokens = NemoChonk::maximumContext, .activations = "bf16",
                    .kvFormats = kv::kElementFormats | kv::formatBit(kv::Format::Q4)});
   return facts;
