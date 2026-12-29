@@ -567,7 +567,10 @@ void testFixedMemoryStatus() {
   sample.metalMemory.allocatedBytes = kGiB;
   sample.engine.cancelled = 3;
   sample.metrics.prefillInputTokens = 4097;
+  sample.residentLanes = 8;
+  sample.engine.scheduler.decodeBatchesByWidth[7] = 17;
   const auto status = runtimeStatusJson(sample);
+  require(status.find("\"b8\":17") != std::string::npos, "resident target omitted its eight-lane decode batches");
   require(status.find("\"ready\":true") != std::string::npos && status.find("\"cancelled\":3") != std::string::npos &&
               status.find("\"prefill_input_tokens\":4097") != std::string::npos &&
               status.find("\"memory_plan\"") == std::string::npos,

@@ -601,6 +601,16 @@ def _adapt_served_args(served, installed, family_info, overrides, family_name=No
     if family_name == families.PADDLEOCR_VL:
         fixed = serve_options.PADDLEOCR_OPTIONS
         max_tokens = max_tokens or PADDLEOCR_MAX_CONTEXT
+        limit = serve_options.PADDLEOCR_MAX_CONCURRENT_REQUESTS
+        if served.max_concurrent_requests > limit:
+            if "max_concurrent_requests" in per_model:
+                raise launcher.LauncherError(
+                    f"{installed.model}: max-concurrent-requests must be between 1 and {limit}"
+                )
+            diagnostics.print_line(
+                f"Note · {installed.model} caps --max-concurrent-requests to {limit}"
+            )
+            served.max_concurrent_requests = limit
     elif family_name == families.RESIDENT_NANO:
         fixed = serve_options.RESIDENT_OPTIONS
         supported_kv = supported_kv or ("int8", "bf16", "q4_gs32_zpf16")

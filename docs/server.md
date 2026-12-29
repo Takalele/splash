@@ -201,7 +201,7 @@ Completion suggests commands, installed and suggested models
 | `--request-timeout` | None | The most time a request may take from its arrival; a request's own `timeout` can only shorten it. |
 | `--shutdown-timeout` | `5` | Seconds running requests get to finish when the server stops, at most 15; `0` or `off` ends them at once. |
 | `--queue-size` | `auto` | Requests accepted at once, running or waiting, at most 3,000; more get 503. `auto` is twice `--max-concurrent-requests`, at least 32; a smaller size than `--max-concurrent-requests` is raised to it. |
-| `--max-concurrent-requests` | `4` | Requests that run at once, 1 to 64. More answer more clients together, each more slowly, and take memory. See [many requests at once](#many-requests-at-once). |
+| `--max-concurrent-requests` | `4` | Requests that run at once, 1 to 64 ([PaddleOCR-VL](models.md#paddleocr-vl-18): 1 to 8). More answer more clients together, each more slowly, and take memory. See [many requests at once](#many-requests-at-once). |
 | `--decode-share` | `0.5` | GPU time for running answers beside long prompts, per unit of the prompts' time: higher keeps the answers faster and slows the prompts, `0` alternates one command each. |
 | `--decode-gap` | `500` | The longest a prompt may hold up running answers, in milliseconds, 1 to 30,000. Lower is smoother for them and slower for the prompt. See [prompts beside running requests](#prompts-beside-running-requests). |
 | `--gpu-share` | `100` | The percentage of time the GPU works, 50 to 100. Less cools and quiets the Mac at about that much speed: 75 writes at 70 to 75%, 50 at 44 to 50%. `POST /v1/gpu-share` changes it while the server runs. |

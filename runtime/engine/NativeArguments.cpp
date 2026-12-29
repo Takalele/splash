@@ -130,7 +130,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
   std::optional<bool> edge0Mtp;
-  bool explicitLanes = false, explicitKv = false;
+  bool explicitKv = false;
   std::optional<std::filesystem::path> loopAdapter;
   uint32_t moeTopK = 0;
   int next = 5;
@@ -237,7 +237,6 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
           result.gpuSharePercent > 100)
         throw UsageError("--gpu-share requires a percent in [" + std::to_string(kLeastGpuSharePercent) + ", 100]");
     } else if (option == "--max-concurrent-requests") {
-      explicitLanes = true;
       if (!parsePositive(value, resources.lanes) || resources.lanes > model::ExecutionLimits::maximumBatchWidth)
         throw UsageError("--max-concurrent-requests requires an integer in [1, " +
                          std::to_string(model::ExecutionLimits::maximumBatchWidth) + "]");
@@ -268,11 +267,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     using Ocr = model::PaddleDecoder;
     if (loopAdapter || edge0Mtp || moeTopK || resources.expertCacheBias || !resources.persistentCacheKey.empty())
       throw UsageError("PaddleOCR-VL runs without MoE, adapters, a draft or persistent cache");
-    if (explicitLanes && resources.lanes > Ocr::maximumLanes)
-      throw UsageError("PaddleOCR-VL requires --max-concurrent-requests 1");
+    if (resources.lanes > Ocr::maximumLanes)
+      throw UsageError("PaddleOCR-VL requires --max-concurrent-requests in [1, " +
+                       std::to_string(Ocr::maximumLanes) + "]");
     if (explicitKv && resources.kvFormat != kv::Format::BFloat16)
       throw UsageError("PaddleOCR-VL requires --kv-format bf16");
-    resources.lanes = Ocr::maximumLanes;
     resources.kvFormat = kv::Format::BFloat16;
     resources.maximumImagePatches = std::min(resources.maximumImagePatches, Ocr::maximumImagePatches);
     if (result.maxContext > Ocr::maximumContext) throw UsageError("MAX_CONTEXT exceeds the target's native context");

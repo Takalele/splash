@@ -5,6 +5,7 @@
 #include "model/Thinking.hpp"
 #include "ops/PaddleText.hpp"
 #include "ops/PaddleVision.hpp"
+#include "ops/RowCopy.hpp"
 #include "ops/Sampling.hpp"
 
 #include <cstring>
@@ -18,6 +19,12 @@ constexpr uint64_t kEmbeddingBytes = PADDLE_TEXT_HIDDEN * ops::kBf16Bytes;
 constexpr uint64_t kPixelBytes = 4 * ops::kImageChannels * PaddleDecoder::imagePatchPixels * PaddleDecoder::imagePatchPixels;
 constexpr uint32_t kVocabulary = PaddleDecoder::vocabulary;
 constexpr uint32_t kMaskWords = maskWordsPerToken(kVocabulary);
+constexpr uint64_t kLogitBytes = kVocabulary * sizeof(float);
+constexpr uint32_t kLanes = PaddleDecoder::maximumLanes;
+
+std::array<uint64_t, 2> batchLayout(uint32_t lanes) {
+  return {lanes * sizeof(PaddlePositions::Row), lanes * kLogitBytes};
+}
 static_assert(kVocabulary == PADDLE_TEXT_VOCAB && kEmbeddingBytes <= kPixelBytes);
 static_assert(sizeof(PaddlePositions::Row) == 4 * sizeof(uint32_t));
 
@@ -28,7 +35,7 @@ enum Buffer : uint32_t {
 
 std::array<uint64_t, Count> layout() {
   const auto sampling = ops::Sampling::workspace(1);
-  return {kRows * sizeof(PaddlePositions::Row), kVocabulary * sizeof(float), kVocabulary * sizeof(uint32_t),
+  return {kRows * sizeof(PaddlePositions::Row), kLogitBytes, kVocabulary * sizeof(uint32_t),
           kMaskWords * sizeof(uint32_t), sizeof(uint32_t), sampling.partialMassesBytes, sampling.vocabularyRowsBytes,
           sampling.argmaxValuesBytes, sampling.argmaxIndicesBytes, sizeof(ops::TreeRow), sizeof(ops::LaneRows),
           SPLASH_TARGET_VERIFY_ROWS * sizeof(uint32_t)};
@@ -83,18 +90,21 @@ struct Sequence final {
 
 class Step final : public ModelBatchTicket {
 public:
-  Step(uint64_t id, WorkKind kind, ModelTelemetry &metrics) : kind_(kind), metrics_(metrics) {
-    result().requestId = id;
+  using Finish = std::function<void(ModelStepResult &)>;
+  Step(std::span<const BatchItem> items, WorkKind kind, ModelTelemetry &metrics)
+      : kind_(kind), metrics_(metrics), results_(items.size()) {
+    for (size_t i = 0; i < items.size(); ++i) results_[i].requestId = items[i].requestId;
   }
 
-  ModelStepResult &result() { return results_.front(); }
+  ModelStepResult &result(size_t index) { return results_[index]; }
   bool ready() const noexcept override { return !command || command->ready(); }
   std::vector<ModelStepResult> wait() override {
     const double gpu = command ? command->wait().gpuSeconds : 0;
-    if (finish) finish(result());
+    for (size_t i = 0; i < results_.size(); ++i)
+      if (finish[i]) finish[i](results_[i]);
     timing.wallMilliseconds = awakeMilliseconds() - started_;
     if (kind_ == WorkKind::Prefill) {
-      metrics_.targetPrefillRows += result().consumedPromptTokens;
+      for (const auto &result : results_) metrics_.targetPrefillRows += result.consumedPromptTokens;
       metrics_.totalPrefillGpuSeconds += metrics_.lastPrefillGpuSeconds = gpu;
       metrics_.totalPrefillWallSeconds += metrics_.lastPrefillWallSeconds = timing.wallMilliseconds / 1000;
     } else if (command) {
@@ -107,35 +117,24 @@ public:
 
   CommandSample timing;
   std::optional<metal::CommandTicket> command;
-  std::function<void(ModelStepResult &)> finish;
+  std::array<Finish, kLanes> finish;
 
 private:
   WorkKind kind_;
   ModelTelemetry &metrics_;
   double started_ = awakeMilliseconds();
-  std::vector<ModelStepResult> results_{1};
+  std::vector<ModelStepResult> results_;
 };
 
-} // namespace
-
-struct PaddleDecoder::Impl final {
-  Impl(metal::MetalBackend &backend, const std::filesystem::path &root, uint32_t context, uint32_t maxPatches)
-      : backend(backend), weights(backend, root / "target"), text(backend, tensors(weights), context),
-        scratch(backend, layout()),
+// A physical lane outlives its requests. Its logits can wait for a grammar mask while other lanes run.
+struct Slot final {
+  Slot(metal::MetalBackend &backend, uint32_t index, uint32_t context, bool vision)
+      : index(index), scratch(backend, layout()),
         buffers{.logits = scratch[Logits], .partialMasses = scratch[Masses], .vocabularyRows = scratch[VocabularyRows],
                 .constraintMasks = scratch[Mask], .outputTokens = scratch[Selected], .argmaxValues = scratch[MaxValues],
                 .argmaxIndices = scratch[MaxIndices], .inputTokens = scratch[Inputs], .treeRows = scratch[Tree],
                 .laneRows = scratch[Lane], .cutoffTokens = scratch[Cutoff]} {
-    if (maxPatches) {
-      vision.emplace(backend, tensors(weights), maxPatches);
-      pixels = backend.allocateBuffer(imageBytes(context), metal::BufferStorage::Shared, "paddle-images");
-      metrics.visionArenaBytes = ops::PaddleVision::workspaceBytes(maxPatches) + pixels.allocatedBytes();
-    }
-  }
-
-  Sequence &resident(uint64_t id) const {
-    if (!active || active->id != id) throw std::logic_error("unknown PaddleOCR lane");
-    return *active;
+    if (vision) pixels = backend.allocateBuffer(imageBytes(context), metal::BufferStorage::Shared, "paddle-images");
   }
 
   std::span<uint32_t> penaltyWords() const {
@@ -150,11 +149,12 @@ struct PaddleDecoder::Impl final {
     images.assign(request.images.begin(), request.images.end());
     encoded = 0;
     if (!images.empty()) {
-      if (!vision || imageSpansValidationError(images, prefill, imagePatchPixels, 0, imageRowSeparators))
+      if (!pixels || imageSpansValidationError(images, prefill, PaddleDecoder::imagePatchPixels, 0,
+                                               PaddleDecoder::imageRowSeparators))
         return {.lane = {}, .failure = StateFailure::VisionUnreadable};
       auto remaining = request.imagePixels;
       for (const ImageSpan &span : images) {
-        const uint64_t bytes = span.pixelBytes(imagePatchPixels);
+        const uint64_t bytes = span.pixelBytes(PaddleDecoder::imagePatchPixels);
         if (span.pixelsOmitted || bytes > remaining.size())
           return {.lane = {}, .failure = StateFailure::VisionUnreadable};
         std::memcpy(static_cast<uint8_t *>(pixels.contents()) + span.offset * kPixelBytes, remaining.data(), bytes);
@@ -166,16 +166,17 @@ struct PaddleDecoder::Impl final {
                                          sequence.sampling.repetitionPenalty != 1);
     masked = !sequence.suspendedMask.empty();
     if (masked) {
-      std::memcpy(scratch[Mask].contents(), sequence.suspendedMask.data(), scratch[Mask].sizeBytes());
+      std::memcpy(scratch[Mask].contents(), sequence.suspendedMask.data(), kMaskWords * sizeof(uint32_t));
       sequence.suspendedMask.clear();
     }
     active = &sequence;
-    return {.lane = 0};
+    return {.lane = index};
   }
 
   // An unconstrained row selects in the same graph as its head. With a grammar, that row waits in Logits until
   // ApplyInitialMask. Neither selection commits the token: its next regular decode owns the KV write.
-  void select(metal::CommandGraph &graph, Step &step, Sequence &sequence) {
+  void select(metal::CommandGraph &graph, Step::Finish &finish, const metal::MetalBuffer &logits) {
+    Sequence &sequence = *active;
     const auto &p = sequence.sampling;
     ops::SamplingPolicy policy{.topK = p.topK,
                                .temperature = p.temperature,
@@ -188,13 +189,14 @@ struct PaddleDecoder::Impl final {
                                .noise = ops::samplingNoise(p.seed, positions.logical)};
     thinkingPolicy(policy, sequence.thinking, sequence.flags, sequence.constraint, sequence.header, {});
     constexpr std::array<uint32_t, 1> row{0};
-    sampling.addInitial(graph, {&policy, 1}, buffers, row, {endToken}, {scratch[Penalties], row});
+    buffers.logits = logits;
+    sampling.addInitial(graph, {&policy, 1}, buffers, row, {PaddleDecoder::endToken}, {scratch[Penalties], row});
     masked = false;
-    step.finish = [this, &sequence](ModelStepResult &result) {
+    finish = [this, &sequence](ModelStepResult &result) {
       const auto token = *static_cast<const uint32_t *>(scratch[Selected].contents());
-      if (token >= vocabulary) {
+      if (token >= kVocabulary) {
         result.failure = "no finite token satisfies the output constraint";
-      } else if (token == endToken) {
+      } else if (token == PaddleDecoder::endToken) {
         result.finished = true;
       } else {
         sequence.pending = token;
@@ -203,8 +205,9 @@ struct PaddleDecoder::Impl final {
     };
   }
 
-  void forward(metal::CommandGraph &graph, Step &step, Sequence &sequence, std::span<const uint32_t> tokens,
-               bool last) {
+  void forward(metal::CommandGraph &graph, const ops::PaddleText &text, Step &step, size_t item,
+               std::span<const uint32_t> tokens, bool last) {
+    Sequence &sequence = *active;
     const uint32_t first = positions.logical;
     overlays.clear();
     positions.write(tokens, images, static_cast<PaddlePositions::Row *>(scratch[Inputs].contents()),
@@ -215,10 +218,10 @@ struct PaddleDecoder::Impl final {
                     });
     const bool project = last && !sequence.pending;
     text.encode(graph, scratch[Inputs], overlays, static_cast<uint32_t>(tokens.size()), first,
-                project ? scratch[Logits] : metal::MetalBuffer{});
+                project ? scratch[Logits] : metal::MetalBuffer{}, index);
     if (!project) return;
     if (!sequence.scoreTokens.empty()) {
-      step.finish = [this, &sequence](ModelStepResult &result) {
+      step.finish[item] = [this, &sequence](ModelStepResult &result) {
         const auto *logits = static_cast<const float *>(scratch[Logits].contents());
         result.scoreLogits.reserve(sequence.scoreTokens.size());
         for (const auto token : sequence.scoreTokens) {
@@ -231,22 +234,17 @@ struct PaddleDecoder::Impl final {
         result.finished = true;
       };
     } else if (sequence.constraint == ConstraintMode::TokenMask && !masked) {
-      step.result().nextDecodeStage = DecodeStage::ApplyInitialMask;
+      step.result(item).nextDecodeStage = DecodeStage::ApplyInitialMask;
     } else {
-      select(graph, step, sequence);
+      select(graph, step.finish[item], scratch[Logits]);
     }
   }
 
-  metal::MetalBackend &backend;
-  PaddleWeights weights;
-  ops::PaddleText text;
-  std::optional<ops::PaddleVision> vision;
+  uint32_t index;
   ops::ScratchArena scratch;
   ops::SamplingBuffers buffers;
   ops::Sampling sampling{kVocabulary};
   metal::MetalBuffer pixels;
-  ModelTelemetry metrics;
-  std::unordered_map<uint64_t, Sequence> sequences;
   Sequence *active = nullptr;
   PaddlePositions positions;
   std::vector<ImageSpan> images;
@@ -256,24 +254,71 @@ struct PaddleDecoder::Impl final {
   bool masked = false;
 };
 
-uint64_t PaddleDecoder::requiredBytes(uint32_t context, uint32_t maxPatches) {
-  return PaddleWeights::weightBytes + ops::PaddleText::workspaceBytes(context) + ops::ScratchArena::bytes(layout()) +
-         (maxPatches ? ops::PaddleVision::workspaceBytes(maxPatches) + imageBytes(context) : 0);
+} // namespace
+
+struct PaddleDecoder::Impl final {
+  Impl(metal::MetalBackend &backend, const std::filesystem::path &root, uint32_t context, uint32_t maxPatches,
+       uint32_t lanes)
+      : backend(backend), weights(backend, root / "target"), text(backend, tensors(weights), context, lanes),
+        batch(backend, batchLayout(lanes)) {
+    if (maxPatches) {
+      vision.emplace(backend, tensors(weights), maxPatches);
+      metrics.visionArenaBytes = ops::PaddleVision::workspaceBytes(maxPatches);
+    }
+    slots.reserve(lanes);
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      auto &slot = slots.emplace_back(backend, lane, context, maxPatches != 0);
+      if (maxPatches) metrics.visionArenaBytes += slot.pixels.allocatedBytes();
+    }
+  }
+
+  Slot *find(uint64_t id) {
+    for (auto &slot : slots)
+      if (slot.active && slot.active->id == id) return &slot;
+    return nullptr;
+  }
+
+  Slot &resident(uint64_t id) {
+    if (auto *slot = find(id)) return *slot;
+    throw std::logic_error("unknown PaddleOCR lane");
+  }
+
+  StateAdmission activate(Sequence &sequence, const ModelRequest &request) {
+    for (auto &slot : slots)
+      if (!slot.active) return slot.activate(sequence, request);
+    return {.lane = {}, .failure = StateFailure::ConcurrencyLimit};
+  }
+
+  metal::MetalBackend &backend;
+  PaddleWeights weights;
+  ops::PaddleText text;
+  std::optional<ops::PaddleVision> vision;
+  ops::ScratchArena batch;
+  ModelTelemetry metrics;
+  std::vector<Slot> slots;
+  std::unordered_map<uint64_t, Sequence> sequences;
+};
+
+uint64_t PaddleDecoder::requiredBytes(uint32_t context, uint32_t maxPatches, uint32_t lanes) {
+  return PaddleWeights::weightBytes + ops::PaddleText::workspaceBytes(context, lanes) +
+         ops::ScratchArena::bytes(batchLayout(lanes)) + lanes * ops::ScratchArena::bytes(layout()) +
+         (maxPatches ? ops::PaddleVision::workspaceBytes(maxPatches) + lanes * imageBytes(context) : 0);
 }
 
 PaddleDecoder::PaddleDecoder(metal::MetalBackend &backend, const std::filesystem::path &root, uint32_t context,
-                             uint32_t maxPatches)
-    : impl_(std::make_unique<Impl>(backend, root, context, maxPatches)),
-      pages_(kv::pagesOf(context + ExecutionLimits::speculativeScratchTokens)) {}
+                             uint32_t maxPatches, uint32_t lanes)
+    : impl_(std::make_unique<Impl>(backend, root, context, maxPatches, lanes)),
+      pages_(lanes * kv::pagesOf(context + ExecutionLimits::speculativeScratchTokens)) {}
 
 PaddleDecoder::~PaddleDecoder() = default;
 WeightMemory &PaddleDecoder::weightMemory() noexcept { return impl_->weights.weightMemory(); }
 ModelTelemetry PaddleDecoder::telemetry() const noexcept { return impl_->metrics; }
 void PaddleDecoder::checkHealth() { impl_->backend.checkHealth(); }
-CommandLimits PaddleDecoder::commandLimits() const noexcept { return {.commandRows = kRows, .lanes = maximumLanes}; }
+CommandLimits PaddleDecoder::commandLimits() const noexcept {
+  return {.commandRows = kRows, .lanes = static_cast<uint32_t>(impl_->slots.size())};
+}
 
 StateAdmission PaddleDecoder::begin(const ModelRequest &request) {
-  if (impl_->active) return {.lane = {}, .failure = StateFailure::ConcurrencyLimit};
   const auto [it, inserted] = impl_->sequences.try_emplace(request.id, request);
   if (!inserted) throw std::logic_error("duplicate PaddleOCR request");
   auto admission = impl_->activate(it->second, request);
@@ -282,89 +327,122 @@ StateAdmission PaddleDecoder::begin(const ModelRequest &request) {
 }
 
 void PaddleDecoder::suspend(uint64_t id) {
-  auto &sequence = impl_->resident(id);
-  if (impl_->masked) {
-    const auto *mask = static_cast<const uint32_t *>(impl_->scratch[Mask].contents());
-    sequence.suspendedMask.assign(mask, mask + kMaskWords);
+  auto &slot = impl_->resident(id);
+  if (slot.masked) {
+    const auto *mask = static_cast<const uint32_t *>(slot.scratch[Mask].contents());
+    slot.active->suspendedMask.assign(mask, mask + kMaskWords);
   }
-  impl_->active = nullptr;
+  slot.active = nullptr;
 }
 
 StateAdmission PaddleDecoder::resume(const ModelRequest &request) {
-  if (impl_->active) return {.lane = {}, .failure = StateFailure::ConcurrencyLimit};
   return impl_->activate(impl_->sequences.at(request.id), request);
 }
 
 void PaddleDecoder::end(uint64_t id) {
-  if (impl_->active && impl_->active->id == id) impl_->active = nullptr;
+  if (auto *slot = impl_->find(id)) slot->active = nullptr;
   impl_->sequences.erase(id);
 }
 
 bool PaddleDecoder::awaitsImages(const BatchItem &item) const {
-  impl_->resident(item.requestId);
-  return impl_->encoded < impl_->images.size() && impl_->images[impl_->encoded].offset < item.promptOffset + item.tokenCount;
+  const auto &slot = impl_->resident(item.requestId);
+  return slot.encoded < slot.images.size() && slot.images[slot.encoded].offset < item.promptOffset + item.tokenCount;
 }
 
 std::unique_ptr<ModelBatchTicket> PaddleDecoder::encodeImages(std::span<const BatchItem> items, double,
                                                               std::function<void()> completion) {
-  if (items.size() != 1) throw std::logic_error("PaddleOCR encodes one lane");
-  if (!awaitsImages(items.front())) return {};
-  auto step = std::make_unique<Step>(items.front().requestId, WorkKind::Prefill, impl_->metrics);
-  const auto &span = impl_->images[impl_->encoded];
-  const auto image = impl_->pixels.from(span.offset * kPixelBytes);
-  metal::CommandGraph graph;
-  impl_->vision->encode(graph, span.grid(), image, image);
-  step->command = impl_->backend.submitCommandAsync(graph.command(), std::move(completion));
-  step->finish = [this](ModelStepResult &) {
-    ++impl_->encoded;
-    ++impl_->metrics.imageEncodes;
-  };
-  return step;
+  // One bounded tower command, then replan. The ticket still covers the scheduler's entire prefill plan.
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (!awaitsImages(items[i])) continue;
+    auto &slot = impl_->resident(items[i].requestId);
+    const auto &span = slot.images[slot.encoded];
+    const auto image = slot.pixels.from(span.offset * kPixelBytes);
+    metal::CommandGraph graph;
+    impl_->vision->encode(graph, span.grid(), image, image);
+    auto step = std::make_unique<Step>(items, WorkKind::Prefill, impl_->metrics);
+    step->finish[i] = [this, &slot](ModelStepResult &) {
+      ++slot.encoded;
+      ++impl_->metrics.imageEncodes;
+    };
+    step->command = impl_->backend.submitCommandAsync(graph.command(), std::move(completion));
+    return step;
+  }
+  return {};
 }
 
 std::optional<std::string> PaddleDecoder::provideMask(uint64_t id, std::span<const uint32_t> words,
                                                       std::span<const uint32_t>) {
-  if (!impl_->active || impl_->active->id != id || impl_->active->constraint != ConstraintMode::TokenMask ||
-      words.size() != kMaskWords || impl_->active->pending || impl_->masked)
+  auto *slot = impl_->find(id);
+  if (!slot || slot->active->constraint != ConstraintMode::TokenMask || words.size() != kMaskWords ||
+      slot->active->pending || slot->masked)
     return "invalid mask for one PaddleOCR row";
-  std::memcpy(impl_->scratch[Mask].contents(), words.data(), words.size_bytes());
-  impl_->masked = true;
+  std::memcpy(slot->scratch[Mask].contents(), words.data(), words.size_bytes());
+  slot->masked = true;
   return {};
 }
 
 std::unique_ptr<ModelBatchTicket> PaddleDecoder::submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,
                                                         std::function<void()> completion) {
-  if (items.size() != 1 || items.front().logicalPosition != impl_->positions.logical || !items.front().stateCaptures.empty())
-    throw std::logic_error("unexpected PaddleOCR lane, position or capture");
-  const ModelBatchItem &item = items.front();
-  auto &sequence = impl_->resident(item.requestId);
-  auto step = std::make_unique<Step>(item.requestId, plan.kind, impl_->metrics);
-  auto &result = step->result();
+  if (items.empty() || items.size() != plan.items.size() || items.size() > impl_->slots.size())
+    throw std::logic_error("invalid PaddleOCR batch width");
+  auto step = std::make_unique<Step>(plan.items, plan.kind, impl_->metrics);
   metal::CommandGraph graph;
-  if (plan.kind == WorkKind::Prefill) {
-    if (item.inputTokens.size() != item.tokenCount || !item.tokenCount || item.tokenCount > kRows ||
-        item.logicalPosition + item.tokenCount > impl_->prefill)
-      throw std::logic_error("invalid PaddleOCR prefill span");
-    const PrefillLane lane{impl_->positions.logical, item.tokenCount};
-    step->timing.work = prefillWork({&lane, 1});
-    result.consumedPromptTokens = item.tokenCount;
-    impl_->forward(graph, *step, sequence, item.inputTokens, item.logicalPosition + item.tokenCount == impl_->prefill);
-  } else if (!sequence.pending) {
-    if (!impl_->masked) throw std::logic_error("PaddleOCR decode without a token or mask");
-    impl_->select(graph, *step, sequence);
-  } else {
-    const uint32_t token = *sequence.pending;
-    sequence.pending.reset();
-    result.outputTokens.push_back(token);
-    sequence.accept(token);
-    if (sequence.generated == sequence.limit) {
-      result.outputTokensWithoutKv = 1;
-      return step;
+  std::array<PrefillLane, kLanes> prefill;
+  std::array<ops::PaddleDecodeRow, kLanes> rows;
+  std::array<size_t, kLanes> dispatch;
+  size_t count = 0;
+  auto *inputs = static_cast<PaddlePositions::Row *>(impl_->batch[0].contents());
+  for (size_t i = 0; i < items.size(); ++i) {
+    const auto &item = items[i];
+    auto &slot = impl_->resident(item.requestId);
+    auto &sequence = *slot.active;
+    auto &result = step->result(i);
+    if (item.requestId != result.requestId || item.logicalPosition != slot.positions.logical || !item.stateCaptures.empty())
+      throw std::logic_error("unexpected PaddleOCR lane, position or capture");
+    if (plan.kind == WorkKind::Prefill) {
+      if (item.inputTokens.size() != item.tokenCount || !item.tokenCount || item.tokenCount > kRows ||
+          item.logicalPosition + item.tokenCount > slot.prefill)
+        throw std::logic_error("invalid PaddleOCR prefill span");
+      prefill[i] = {slot.positions.logical, item.tokenCount};
+      result.consumedPromptTokens = item.tokenCount;
+      slot.forward(graph, impl_->text, *step, i, item.inputTokens, item.logicalPosition + item.tokenCount == slot.prefill);
+    } else if (!sequence.pending) {
+      if (!slot.masked) throw std::logic_error("PaddleOCR decode without a token or mask");
+      slot.select(graph, step->finish[i], slot.scratch[Logits]);
+    } else {
+      const uint32_t token = *sequence.pending;
+      sequence.pending.reset();
+      result.outputTokens.push_back(token);
+      sequence.accept(token);
+      if (sequence.generated == sequence.limit) {
+        result.outputTokensWithoutKv = 1;
+        continue;
+      }
+      if (sequence.penalties().active()) ops::Sampling::countPenaltyTokens(slot.penaltyWords(), result.outputTokens);
+      // Pack only rows which still need KV. Physical slot, dispatch row and result index can all differ.
+      dispatch[count] = i;
+      rows[count] = {slot.index, slot.positions.logical++};
+      const uint32_t position = slot.positions.next++;
+      inputs[count++] = {token, position, position, position};
     }
-    if (sequence.penalties().active()) ops::Sampling::countPenaltyTokens(impl_->penaltyWords(), result.outputTokens);
-    impl_->forward(graph, *step, sequence, result.outputTokens, true);
   }
-  step->command = impl_->backend.submitCommandAsync(graph.command(), std::move(completion));
+  if (plan.kind == WorkKind::Prefill) step->timing.work = prefillWork({prefill.data(), items.size()});
+  if (count) {
+    impl_->text.decode(graph, impl_->batch[0], {rows.data(), count}, impl_->batch[1]);
+    for (size_t row = 0; row < count; ++row) {
+      const size_t i = dispatch[row];
+      auto &slot = impl_->slots[rows[row].lane];
+      const auto logits = impl_->batch[1].from(row * kLogitBytes);
+      if (slot.active->constraint == ConstraintMode::TokenMask && !slot.masked) {
+        constexpr ops::RowRegion region{.stride = kVocabulary, .element = ops::FloatOutput::Float32};
+        ops::RowCopy::add(graph, logits, region, slot.scratch[Logits], region, 1, kVocabulary);
+        step->result(i).nextDecodeStage = DecodeStage::ApplyInitialMask;
+      } else {
+        slot.select(graph, step->finish[i], logits);
+      }
+    }
+  }
+  if (!graph.empty()) step->command = impl_->backend.submitCommandAsync(graph.command(), std::move(completion));
   return step;
 }
 
@@ -395,7 +473,7 @@ void PaddleDecoder::releaseExtent(uint32_t extent) {
 }
 
 void PaddleDecoder::copyPages(std::span<const kv::PageCopy> copies) {
-  if (!copies.empty()) throw std::logic_error("a single contiguous PaddleOCR lane cannot share pages");
+  if (!copies.empty()) throw std::logic_error("contiguous PaddleOCR lanes cannot share pages");
 }
 
 void PaddleDecoder::clearPages(std::span<const uint32_t> pages) {

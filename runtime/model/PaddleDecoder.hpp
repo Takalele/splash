@@ -42,13 +42,13 @@ struct PaddlePositions final {
   }
 };
 
-// One resident, contiguous BF16 KV lane. Its pages account for capacity, not reusable prefixes. A preempted
+// Contiguous BF16 KV per resident lane. Pages account for capacity, not reusable prefixes. A preempted
 // request keeps its host sampling state and replays its committed tokens (including the images) from zero.
 class PaddleDecoder final : public Model, public kv::ExtentStorage {
 public:
   static constexpr std::string_view family = "PaddleOCR-VL-1.8";
   static constexpr uint32_t maximumContext = 131072;
-  static constexpr uint32_t maximumLanes = 1;
+  static constexpr uint32_t maximumLanes = 8;
   static constexpr uint32_t vocabulary = 103424;
   static constexpr uint32_t endToken = 2;
   static constexpr uint32_t imageToken = 100295;
@@ -56,8 +56,9 @@ public:
   static constexpr uint32_t maximumImagePatches = 8192;
   static constexpr bool imageRowSeparators = false;
 
-  [[nodiscard]] static uint64_t requiredBytes(uint32_t context, uint32_t maxPatches);
-  PaddleDecoder(metal::MetalBackend &backend, const std::filesystem::path &root, uint32_t context, uint32_t maxPatches);
+  [[nodiscard]] static uint64_t requiredBytes(uint32_t context, uint32_t maxPatches, uint32_t lanes);
+  PaddleDecoder(metal::MetalBackend &backend, const std::filesystem::path &root, uint32_t context, uint32_t maxPatches,
+                uint32_t lanes);
   ~PaddleDecoder() override;
   [[nodiscard]] WeightMemory &weightMemory() noexcept;
   [[nodiscard]] ModelTelemetry telemetry() const noexcept;

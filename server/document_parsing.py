@@ -2,6 +2,8 @@
 
 import json
 import threading
+from collections import deque
+from contextlib import closing
 from dataclasses import dataclass
 
 from . import images
@@ -57,7 +59,12 @@ def _layout_page(index, image, regions):
     }
 
 
-def _recognize(exchange, body, deadline, flags, task, crop, remaining, idle):
+def _acquire(slot, check):
+    while not slot.acquire(timeout=min(0.1, check())):
+        pass
+
+
+def _submit(exchange, body, deadline, flags, task, crop, remaining):
     content = [
         {"type": "image_url", "image_url": {"url": images.png_url(crop)}},
         {"type": "text", "text": task},
@@ -69,15 +76,18 @@ def _recognize(exchange, body, deadline, flags, task, crop, remaining, idle):
     }
     job = exchange.app.prepare(request, deadline=deadline, flags=flags)
     exchange.submit(job)
-    return exchange.collect(job, on_idle=idle)
+    return job
 
 
 class DocumentParser:
-    def __init__(self, directory):
+    def __init__(self, directory, lanes):
         self.path = directory / "inference.onnx"
         self.detector = None
-        # Keep at most one full-resolution source page alive across requests.
-        self.slot = threading.Lock()
+        self.detection = threading.Lock()
+        # At most one decoded page per admitted document. Region slots are
+        # shared across documents, not a separate window of `lanes` for each.
+        self.documents = threading.BoundedSemaphore(lanes)
+        self.regions = threading.BoundedSemaphore(lanes)
 
     def _detect(self, image):
         if self.detector is None:
@@ -91,68 +101,146 @@ class DocumentParser:
                 ) from error
         return self.detector.detect(image)
 
+    def _pages(self, urls, check):
+        for index, url in enumerate(urls, 1):
+            check()
+            try:
+                image = images.document_image(url)
+            except images.ImageError as error:
+                raise APIError(400, str(error)) from error
+            with closing(image):
+                _acquire(self.detection, check)
+                try:
+                    regions = self._detect(image)
+                finally:
+                    self.detection.release()
+                check()
+                yield index, image, regions
+
+    def _recognize(self, exchange, blocks, submit, result, budget, check, write, idle):
+        from .document_regions import markdown
+
+        # Only the HTTP handler touches the client. The backend runs all
+        # submitted jobs asynchronously; collect them in reading order.
+        pending = deque()
+        separator = ""
+        more = True
+        failure = None
+        try:
+            while more or pending:
+                if pending and pending[0] is None:
+                    pending.popleft()
+                    write("\n\n---\n\n")
+                    separator = ""
+                    continue
+                remaining = budget - result.completion_tokens
+                if pending and not remaining:
+                    result.reason = "length"
+                    return
+                # Never wait for another lane while holding one: every other
+                # document may be trying to fill its own window, too.
+                if more and (not pending or self.regions.acquire(blocking=False)):
+                    reserved = bool(pending)
+                    try:
+                        block = next(blocks)
+                        if block is None:
+                            pending.append(None)
+                            continue
+                        if not remaining:
+                            result.reason = "length"
+                            return
+                        # With no jobs in flight, detect the page before taking
+                        # a lane. Empty pages and end-of-input need no lane.
+                        if not reserved:
+                            _acquire(self.regions, check)
+                            reserved = True
+                        pending.append(submit(*block, remaining))
+                        reserved = False  # The pending job now owns the slot.
+                    except StopIteration:
+                        more = False
+                    except (APIError, ValueError, RuntimeError) as error:
+                        # A later page failed. Earlier blocks still stream, or
+                        # may end the document before it reaches that page.
+                        failure = error
+                        more = False
+                    finally:
+                        if reserved:
+                            self.regions.release()
+                    continue
+
+                label, job = pending[0]
+                reply = exchange.collect(job, on_idle=idle)
+                pending.popleft()
+                self.regions.release()
+                result.prompt_tokens += reply.result.prompt_tokens
+                count = reply.result.completion_tokens
+                content = reply.content
+                if count > remaining:
+                    # Paddle returns plain text. Cut before the first excess
+                    # token, not at a character count or after Markdown escaping.
+                    content = content[: reply.result.text_starts[remaining]]
+                    count = remaining
+                    result.reason = "length"
+                result.completion_tokens += count
+                text = markdown(label, content)
+                if text:
+                    write(separator + text)
+                    separator = "\n\n"
+                if result.reason == "length" or reply.result.reason == "length":
+                    result.reason = "length"
+                    return
+            if failure is not None:
+                raise failure
+        finally:
+            # The exchange remembers only its last submit. Also cancel every
+            # other outstanding region on disconnect, failure or budget cutoff.
+            for entry in pending:
+                if entry is not None:
+                    exchange.app.backend.cancel(entry[1])
+                    self.regions.release()
+
     def parse(self, exchange, body, deadline, flags, task, write, idle):
         def check():
             if exchange.client_disconnected():
                 raise ConnectionResetError
             return remaining_request_time(deadline)
 
-        while not self.slot.acquire(timeout=min(0.25, check())):
-            pass
+        def blocks():
+            from .document_regions import task_for
+
+            for index, image, regions in pages:
+                if index > 1:
+                    yield None  # Page break, even if the page has no text.
+                for region in regions:
+                    prompt = task_for(region.label)
+                    if prompt is None:
+                        continue
+                    check()
+                    yield image, region, prompt
+
+        def submit(image, region, prompt, remaining):
+            from .document_regions import crop_region
+
+            with closing(crop_region(image, region)) as crop:
+                job = _submit(exchange, body, deadline, flags, prompt, crop, remaining)
+            return region.label, job
+
+        _acquire(self.documents, check)
         try:
             urls, budget = exchange.app.document_pages(body, deadline)
             result = DocumentResult()
-            pages = []
-            for index, url in enumerate(urls, 1):
-                check()
-                try:
-                    image = images.document_image(url)
-                except images.ImageError as error:
-                    raise APIError(400, str(error)) from error
-                with image:
-                    regions = self._detect(image)
-                    check()
-                    if task == "Layout:":
-                        pages.append(_layout_page(index, image, regions))
-                        continue
-                    if index > 1:
-                        write("\n\n---\n\n")
-                    from .document_regions import crop_region, markdown, task_for
-
-                    separator = ""
-                    for region in regions:
-                        prompt = task_for(region.label)
-                        if prompt is None:
-                            continue
-                        check()
-                        remaining = budget - result.completion_tokens
-                        if remaining <= 0:
-                            result.reason = "length"
-                            return result
-                        with crop_region(image, region) as crop:
-                            reply = _recognize(
-                                exchange,
-                                body,
-                                deadline,
-                                flags,
-                                prompt,
-                                crop,
-                                remaining,
-                                idle,
-                            )
-                        result.prompt_tokens += reply.result.prompt_tokens
-                        result.completion_tokens += reply.result.completion_tokens
-                        text = markdown(region.label, reply.content)
-                        if text:
-                            write(separator + text)
-                            separator = "\n\n"
-                        if reply.result.reason == "length":
-                            result.reason = "length"
-                            return result
-            if pages:
-                write(
-                    json.dumps({"pages": pages}, separators=(",", ":"), allow_nan=False)
-                )
+            with closing(self._pages(urls, check)) as pages:
+                if task == "Layout:":
+                    layout = [_layout_page(*page) for page in pages]
+                    write(
+                        json.dumps(
+                            {"pages": layout}, separators=(",", ":"), allow_nan=False
+                        )
+                    )
+                else:
+                    self._recognize(
+                        exchange, blocks(), submit, result, budget, check, write, idle
+                    )
             return result
         finally:
-            self.slot.release()
+            self.documents.release()

@@ -625,7 +625,8 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   while (lanes.front().rows > kMinimumPrefillRows && !withinPairs(lanes))
     lanes.front().rows = tilesDown(lanes.front().rows / 2, leader.remaining());
   // Joiners never take a unit past its rows, nor a cut one past the decode gap or its leader's own time.
-  const uint32_t unitRows = bounded(*leader.request) ? kChunk : groupRows(leader);
+  // A resident target can hold less than a chunk. Joiners share that same command budget.
+  const uint32_t unitRows = std::min(limits_.commandRows, bounded(*leader.request) ? kChunk : groupRows(leader));
   uint32_t rows = std::min(unitRows, lanes.front().rows);
   if (cut)
     std::tie(rows, result.unit.cause) = cutRows(leader, rows);

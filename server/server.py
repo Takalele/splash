@@ -1340,6 +1340,14 @@ def _resident_options(args, *, paddleocr=False):
     """Match the fixed layout of the resident target before spawning it."""
     if paddleocr:
         options = serve_options.PADDLEOCR_OPTIONS
+        if (
+            args.max_concurrent_requests
+            > serve_options.PADDLEOCR_MAX_CONCURRENT_REQUESTS
+        ):
+            raise OptionError(
+                "PaddleOCR-VL requires --max-concurrent-requests between 1 and "
+                f"{serve_options.PADDLEOCR_MAX_CONCURRENT_REQUESTS}"
+            )
         args.max_image_patches = paddleocr_max_patches(args.max_image_pixels)
     else:
         options = serve_options.RESIDENT_OPTIONS

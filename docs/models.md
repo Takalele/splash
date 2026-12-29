@@ -138,8 +138,16 @@ projector, remote Python code or external OCR service.
 
 ```bash
 splash serve --model PaddlePaddle/PaddleOCR-VL-1.8 \
-  --model-dir /models/PaddleOCR-VL-1.8 --kv-format bf16 --max-concurrent-requests 1
+  --model-dir /models/PaddleOCR-VL-1.8 --kv-format bf16 --max-concurrent-requests 4
 ```
+
+Set `"max-concurrent-requests": 4` on this model in the router's `models.json`
+to allow four active recognition requests. PaddleOCR supports 1 to 8 (default 4).
+Each has its own context, up to 128K tokens. At 128K, each additional request
+slot reserves 2.25 GiB for BF16 KV plus about 294 MiB for images. Weights and
+the vision encoder are shared. Lower the context or concurrency to save memory.
+`Document:` can use free slots for regions of the same page; results still
+appear in reading order.
 
 Attach the image to a user message and use `OCR:` as the text. For an isolated
 table, formula, chart or seal, use `Table Recognition:`, `Formula Recognition:`,

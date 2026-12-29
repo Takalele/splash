@@ -208,6 +208,20 @@ class PaddleOCRTests(unittest.TestCase):
         with self.assertRaisesRegex(images.ImageError, "aspect ratio"):
             images.paddleocr_size(1, 201, images.PADDLEOCR_MAX_PIXELS)
 
+    def test_ocr_preserves_supported_lane_counts_and_refuses_more(self):
+        for lanes in (1, 2, 4, 8, 9):
+            args = server.parse_args(
+                [*SERVER_ARGS, "--max-concurrent-requests", str(lanes)]
+            )
+            if lanes > 8:
+                with self.assertRaisesRegex(
+                    server.OptionError, "max-concurrent-requests"
+                ):
+                    server._resident_options(args, paddleocr=True)
+                continue
+            server._resident_options(args, paddleocr=True)
+            self.assertEqual(args.max_concurrent_requests, lanes)
+
     def test_native_options_budget_the_largest_allowed_spotting_image(self):
         for options, patches in (([], 8192), (["--max-image-pixels", "112896"], 576)):
             args = server.parse_args([*SERVER_ARGS, *options])
@@ -216,6 +230,5 @@ class PaddleOCRTests(unittest.TestCase):
             for name, value in (
                 ("--max-image-patches", str(patches)),
                 ("--kv-format", "bf16"),
-                ("--max-concurrent-requests", "1"),
             ):
                 self.assertEqual(argv[argv.index(name) + 1], value)

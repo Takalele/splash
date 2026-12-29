@@ -1509,6 +1509,18 @@ TEST(AJoinersReadsFollowItsRows) {
   require(passes[0] == passes[1] && passes[2] > passes[1], "128 rows were charged a chunk's reads, or none");
 }
 
+TEST(JoinersRespectSubChunkCommandCapacity) {
+  Sim sim(test::kDense27B, limits(512));
+  sim.lane(1, 0, 659);
+  sim.lane(2, 0, 659);
+  const auto first = sim.plan();
+  require(rowsOf(first) == 512 && first.width() == 1, "a joined prompt exceeded the model's command capacity");
+  sim.run(first);
+  sim.lane(3, 0, 128);
+  const auto second = sim.plan();
+  require(second.width() == 2 && rowsOf(second) == 275, "short prompts did not share the smaller command");
+}
+
 // No lane joins a contended unit past G: a 300-row turn joins a 200-row one, and a prompt of 1500 waits.
 TEST(JoinersStayWithinACutUnit) {
   Sim sim(test::kStoreLessSpillFlashNext, limits(kChunk, test::kStoreLessSpillFlashNext.layers));

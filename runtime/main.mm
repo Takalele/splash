@@ -293,7 +293,8 @@ int runResident(engine::RuntimeBootstrapConfig &config, engine::FdTransport &tra
                               .aneFfn = aneSnap,
                               .thermalState = queryThermalState(),
                               .loopMaxTickMilliseconds = transport.maxTickMilliseconds(),
-                              .streamedExperts = experts});
+                              .streamedExperts = experts,
+                              .residentLanes = resources.lanes});
   });
   backend.beginServing();
   transport.setControlHandler([&] { return control.run(resources.memoryPressure()); });
@@ -307,7 +308,7 @@ int runResident(engine::RuntimeBootstrapConfig &config, engine::FdTransport &tra
   return static_cast<int>(exit);
 }
 
-// Single-sequence targets own their KV extent and state. They share the
+// Resident targets own their KV extent and state. They share the
 // native scheduler, framing, command control and memory admission with
 // targets whose external draft and paged state need a full resource plan.
 int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &transport, bool paddleOcr) {
@@ -329,16 +330,17 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   governor.setPressure(resources.memoryPressure());
   auto admit = governor.allocationAdmission();
   if (paddleOcr) {
-    // OCR's contiguous KV belongs to one active sequence, never to the prefix cache.
+    // Each OCR lane owns its context; no request shares another's prefix.
     config.nativeLoop.prefixCache = false;
-    const uint64_t bytes = PaddleModel::requiredBytes(context, core.maxImagePatches);
-    if (bytes > limit) throw UsageError("PaddleOCR-VL exceeds the memory budget; lower --max-context");
+    const uint64_t bytes = PaddleModel::requiredBytes(context, core.maxImagePatches, lanes);
+    if (bytes > limit)
+      throw UsageError("PaddleOCR-VL exceeds the memory budget; lower --max-context or --max-concurrent-requests");
     std::unique_ptr<PaddleModel> ocr;
     const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
     {
       MemoryGovernor::Scope start(governor, claim);
       const auto result = admit(bytes, [&] {
-        ocr = std::make_unique<PaddleModel>(backend, resources.modelRoot, context, core.maxImagePatches);
+        ocr = std::make_unique<PaddleModel>(backend, resources.modelRoot, context, core.maxImagePatches, lanes);
       });
       if (!result) throw UsageError("PaddleOCR-VL needs " + std::to_string(bytes >> 20) + " MiB: " +
                                     metal::allocationFailureName(result.failure));

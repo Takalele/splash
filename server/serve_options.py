@@ -36,6 +36,7 @@ MAX_QUEUE_SIZE = 3000
 # Both must equal the engine's own values.
 DEFAULT_CONCURRENT_REQUESTS = 4
 MAX_CONCURRENT_REQUESTS = 64
+PADDLEOCR_MAX_CONCURRENT_REQUESTS = 8
 DEFAULT_PORT = 8000
 _SIZE_UNITS = {None: 1, "K": 1024, "M": 1024**2, "G": 1024**3}
 # K, M or G, each also with B or iB; without one the number is whole.
@@ -1340,7 +1341,6 @@ PADDLEOCR_OPTIONS = {
     "--ane-weights": None,
     "--weights": "original",
     "--kv-format": "bf16",
-    "--max-concurrent-requests": 1,
     "--reasoning-effort": None,
     "--default-reasoning-effort": None,
     "--cache-preserving-reasoning": None,

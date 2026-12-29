@@ -322,7 +322,11 @@ class Frontend:
         self.request_timeout = request_timeout
         self.constraint_factory = constraint_factory
         self.images = image_input.ImageCache(image_format.prepare, max_image_pixels)
-        self.document_parser = DocumentParser(doc_layout) if doc_layout else None
+        self.document_parser = (
+            DocumentParser(doc_layout, served.max_concurrent_requests)
+            if doc_layout
+            else None
+        )
         # None where the model takes no video.
         if video_format is not None and chat_format.video_pad is None:
             raise ValueError("a format that takes video has a video placeholder")

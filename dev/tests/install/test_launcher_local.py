@@ -158,6 +158,7 @@ class LocalServeTests(unittest.TestCase):
                         "PaddlePaddle/PaddleOCR-VL-1.8": {
                             "model-dir": str(target),
                             "doc-layout": str(self.root / "Layout model"),
+                            "max-concurrent-requests": 2,
                         }
                     }
                 }
@@ -197,7 +198,7 @@ class LocalServeTests(unittest.TestCase):
             served = api.parse_args(server_arguments(command))
         self.assertEqual(assembly.verify(Path(served.model_root))["family"], "PaddleOCR-VL-1.8")
         self.assertEqual(served.doc_layout, self.root / "Layout model")
-        self.assertEqual(served.max_concurrent_requests, 1)
+        self.assertEqual(served.max_concurrent_requests, 2)
         self.assertEqual(served.max_context, 131072)
         self.assertEqual(served.kv_format, "bf16")
         self.assertEqual(served.activations, "bf16")
@@ -210,6 +211,24 @@ class LocalServeTests(unittest.TestCase):
         self.assertNotIn("--cache-model-slots", command)
         self.assertNotIn("--disable-ane", command)
         self.assertFalse(any(arg.startswith("--expert-memory=") for arg in command))
+
+    def test_router_caps_inherited_ocr_lanes_but_rejects_an_invalid_profile(self):
+        model = "local/ocr"
+        installed = router.Installed(model, self.root, local_source=True)
+        args = launcher.parse_args(
+            ["serve", "--model", model, "--max-concurrent-requests", "16"]
+        )
+        router._adapt_served_args(
+            args, installed, None, router.ModelOverrides.load(model), "PaddleOCR-VL-1.8"
+        )
+        self.assertEqual(args.max_concurrent_requests, 8)
+        overrides = router.ModelOverrides.load(
+            model, cli_options=[f"{model}:max-concurrent-requests=9"]
+        )
+        with self.assertRaisesRegex(launcher.LauncherError, "between 1 and 8"):
+            router._adapt_served_args(
+                args, installed, None, overrides, "PaddleOCR-VL-1.8"
+            )
 
     def test_switch_config_prepares_the_first_local_edge0_without_dflash(self):
         target = mtp_pack(self.root / "edge0", native=True)

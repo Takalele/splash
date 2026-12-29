@@ -40,7 +40,6 @@ UNUSABLE = {
         "--moe-topk",
         "--weights",
         "--kv-format",
-        "--max-concurrent-requests",
         "--reasoning-effort",
         "--default-reasoning-effort",
         "--cache-preserving-reasoning",

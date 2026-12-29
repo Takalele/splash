@@ -534,11 +534,15 @@ void testPaddleOcr() {
     return parseCommand(flags);
   };
   const auto ocr = read({"131072", "auto"});
-  require(ocr.paddleOcr && ocr.resources.kvFormat == kv::Format::BFloat16 && ocr.resources.lanes == 1,
-          "PaddleOCR without a draft must use the single-lane BF16 decoder");
+  require(ocr.paddleOcr && ocr.resources.kvFormat == kv::Format::BFloat16,
+          "PaddleOCR without a draft must use the BF16 decoder");
+  for (const uint32_t lanes : {1u, 2u, 4u, 8u}) {
+    const auto parsed = read({"131072", "auto", "--max-concurrent-requests", std::to_string(lanes)});
+    require(parsed.resources.lanes == lanes && parsed.maxContext == 131072, "PaddleOCR changed the lane/context limits");
+  }
   rejects([&] { read({"131073", "auto"}); }, "native context", "oversized PaddleOCR context accepted");
   rejects([&] { read({"auto", "auto", "--kv-format", "int8"}); }, "bf16", "unsupported KV format accepted");
-  rejects([&] { read({"auto", "auto", "--max-concurrent-requests", "2"}); }, "requires", "two OCR lanes accepted");
+  rejects([&] { read({"auto", "auto", "--max-concurrent-requests", "9"}); }, "requires", "nine OCR lanes accepted");
   auto wrong = config;
   wrong.replace(wrong.find("16,24,24"), 8, "24,16,24");
   test::writeFile(file, wrong);
