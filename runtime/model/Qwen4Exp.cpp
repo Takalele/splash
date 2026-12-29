@@ -179,6 +179,7 @@ Qwen4ExpWeights loadTargetWeights(metal::MetalBackend &backend, Qwen4ExpLayout l
       backend, weightLayout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
         Qwen4ExpWeights result;
         result.layout = layout;
+        if (layout.looped() && experts.store) experts.store->setLoop(layout.loop());
         std::vector<ops::Edge0Weights> edge0;
         if (layout.edge0Latent)
           edge0 = std::get<std::reference_wrapper<GgufTargetLoader>>(files).get().loadEdge0(layout, result.files);

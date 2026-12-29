@@ -943,6 +943,7 @@ public:
   virtual void setAneFfn(ops::AneFfn *split) { static_cast<void>(split); }
   // Returns the first prompt length that benefits from overlapping mixer outputs, zero for GPU outputs.
   virtual uint32_t setAneMoe(ops::AneMoe *, std::optional<uint32_t>) { return 0; }
+  virtual double timeMixerOutputs(uint32_t, bool) { throw std::logic_error("this model has no MoE mixer"); }
   // Runs `use` between commands on prefill buffers it may overwrite. Throws if the runtime has none.
   using PrefillFfnUse =
       std::function<void(const ops::PrefillFfnBuffers &, const std::array<metal::MetalBuffer, 2> &)>;

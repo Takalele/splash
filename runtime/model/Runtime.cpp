@@ -4563,17 +4563,17 @@ double Runtime::timeMixerOutputs(uint32_t rows, bool project) {
     requireRunwayPages(impl_->kvPages, pages, impl_->geometry.target.lanes);
     ModelBatchItem item = warmupItem(kWarmupId, 0, rows, pages);
     item.inputTokens = prompt;
-    auto &split = *impl_->aneMoe;
-    if (!split.begin()) throw std::runtime_error(split.reason());
+    auto *split = impl_->aneMoe;
+    if (split && !split->begin()) throw std::runtime_error(split->reason());
     Impl::Request *entry = nullptr;
     CommandGraph graph;
     SpilledKvReads reads;
     const uint32_t layers = std::min(5u, impl_->geometry.target.layers);
     static_cast<void>(impl_->encodePrefillGraph(graph, std::span(&item, 1), std::span(&entry, 1), reads,
                                                {0, layers, {}, project}));
-    const auto timing = split.hasPendingJobs() ? split.commit(graph, {}).wait()
-                                                : impl_->backend.submitCommandAsync(graph.command()).wait();
-    if (!split.finish()) throw std::runtime_error(split.reason());
+    const auto timing = split && split->hasPendingJobs() ? split->commit(graph, {}).wait()
+                                                         : impl_->backend.submitCommandAsync(graph.command()).wait();
+    if (split && !split->finish()) throw std::runtime_error(split->reason());
     end(kWarmupId);
     return timing.gpuSeconds * 1000;
   } catch (...) {

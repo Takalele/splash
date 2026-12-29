@@ -104,7 +104,7 @@ private:
   void beginWarmupLanes(ModelRequest request, std::span<const ModelBatchItem> items);
   // From passes of a cycle of each point of the costs (StepCosts::measure).
   void measureDecodeSteps(uint32_t width);
-  double timeMixerOutputs(uint32_t rows, bool project);
+  double timeMixerOutputs(uint32_t rows, bool project) override;
   [[nodiscard]] StateAdmission beginAt(const ModelRequest &request,
                                        uint32_t stateLane);
   [[nodiscard]] std::unique_ptr<ModelBatchTicket>

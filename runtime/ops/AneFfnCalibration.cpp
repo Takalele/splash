@@ -1,4 +1,5 @@
 #include "ops/AneFfnCalibration.hpp"
+#include "metal/abi/AneFfn.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +12,36 @@
 #include <utility>
 
 namespace splash::ops::ane_ffn {
+
+uint32_t mixerColumns(uint32_t width, double gpu, double whole, const std::function<double(uint32_t)> &measure) {
+  constexpr uint32_t tile = ANE_FFN_INPUT_BLOCK;
+  if (width < 2 * tile || width % tile || !(gpu > 0 && whole > 0)) return width;
+  const uint32_t half = (width / tile + 1) / 2 * tile;
+  const double halfTime = measure(half);
+  if (!(halfTime > 0 && halfTime < gpu)) return width;
+  // Fit the falling GPU cost at half width. Refine the crossover against the rising ANE cost
+  // using consecutive measured widths. Stop at a repeated tile or the first slower split.
+  const double saved = (gpu - halfTime) * width / half;
+  uint32_t best = halfTime < whole ? half : width, previous = width;
+  double fastest = std::min(whole, halfTime), last = whole;
+  double share = gpu / (whole + saved);
+  for (uint32_t trial = 0; trial < 4 && share > 0.5 && share < 1.0; ++trial) {
+    const uint32_t next = std::lround(share * width / tile) * tile;
+    if (next <= half || next >= previous) break;
+    const double measured = measure(next);
+    if (!(measured > 0 && measured < last)) break;
+    if (measured < fastest) {
+      fastest = measured;
+      best = next;
+    }
+    const double waits = (last - measured) * width / (previous - next);
+    share = (gpu - measured + waits * next / width) / (waits + saved);
+    previous = next;
+    last = measured;
+  }
+  return best;
+}
+
 namespace {
 
 // The predicted gain below which the GPU runs the FFN alone.

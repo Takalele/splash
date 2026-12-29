@@ -9,11 +9,14 @@
 #include "model/ExpertStore.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/WeightStore.hpp"
+#include "ops/AneFfnCalibration.hpp"
+#include "metal/abi/AneFfn.h"
 #include "ops/AneMoe.hpp"
 #include "ops/KvSlotFormat.hpp"
 
 #import <Foundation/Foundation.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <iomanip>
@@ -569,12 +572,59 @@ void RuntimeResources::finishAneFfn(double prefillMilliseconds, model::RuntimeMo
       for (auto &layer : moeLayers) layer.mixerOutput = nullptr;
     try {
       const auto started = AwakeClock::now();
-      auto split =
-          std::make_unique<ops::AneMoe>(*backend_, operators_.linear(), moeLayers, cancelled_, aneFfnWeights_);
-      const double error = split->verify(moeLayers);
+      const uint32_t width = moeLayers.front().mixerAneWidth;
+      const auto make = [&](uint32_t columns) {
+        return std::make_unique<ops::AneMoe>(*backend_, operators_.linear(), moeLayers, cancelled_, aneFfnWeights_, columns);
+      };
+      auto split = make(mixerColumns_);
+      double error = split->verify(moeLayers);
       const uint32_t rows = runtime.setAneMoe(split.get(), mixerOutputRows_);
-      if (!mixerOutputRows_ && split->takesOutputs()) ane::remember(mixerCalibrationKey_, std::to_string(rows));
-      if (mixerOutputRows_) logLine("Mixer output calibration: ", rows ? "overlap" : "GPU", " (cached).");
+      if (!mixerOutputRows_ && !rows && split->takesOutputs() &&
+          memoryPlan_.maximumContextTokens() >= 2 * model::kPrefillRows) {
+        for (auto &layer : moeLayers) layer.mixerOutput = nullptr;
+        const auto replace = [&](uint32_t columns) {
+          runtime.setAneMoe(nullptr, 0);
+          split.reset(); // Never hold two sets of ANE surfaces against one memory budget.
+          split = make(columns);
+          runtime.setAneMoe(split.get(), 0);
+        };
+        const auto median = [&] {
+          constexpr uint32_t pair = 2 * model::kPrefillRows;
+          static_cast<void>(runtime.timeMixerOutputs(pair, false)); // Compile pipelines and warm expert slots.
+          std::array<double, 5> times;
+          for (double &ms : times) ms = runtime.timeMixerOutputs(pair, false);
+          std::ranges::sort(times);
+          return times[times.size() / 2];
+        };
+        const double whole = median();
+        runtime.setAneMoe(nullptr, 0);
+        const double gpu = median();
+        uint32_t chosen = width;
+        try {
+          chosen = ops::ane_ffn::mixerColumns(width, gpu, whole, [&](uint32_t columns) {
+            replace(columns);
+            const double ms = median();
+            logLine("Mixer gate calibration: ", columns, "/", width, " columns, ", ms, " ms.");
+            return ms;
+          });
+          if (chosen < width) {
+            if (chosen != split->mixerWidth()) replace(chosen);
+            // Confirm a new winner independently of the samples that selected it.
+            if (median() >= whole * 0.99) chosen = width;
+          }
+        } catch (const ane::Refused &refusal) {
+          logWarning("Partial mixer calibration refused: ", refusal.what());
+          chosen = width;
+        }
+        if (chosen == width) replace(width);
+        error = split->verify(moeLayers);
+        logLine("Mixer gate calibration: GPU ", gpu, " ms, full gate ", whole, " ms; using ", chosen, "/", width,
+                " columns.");
+      }
+      if (!mixerOutputRows_)
+        ane::remember(mixerCalibrationKey_, std::to_string(rows) + " " + std::to_string(split->mixerWidth()));
+      else logLine("Mixer output calibration: ", rows ? "overlap" : "GPU", ", gate ", split->mixerWidth(), "/",
+                   width, " columns (cached).");
       aneMoe_ = std::move(split);
       aneFfnOutcome_.kind = AneFfnOutcome::Kind::Split;
       aneFfnOutcome_.reason.clear();
@@ -586,6 +636,7 @@ void RuntimeResources::finishAneFfn(double prefillMilliseconds, model::RuntimeMo
               100.0 * error, "%, set up in ", millisecondsSince(started) / 1000.0, " s).");
     } catch (const std::exception &error) {
       if ((cancelled_ && cancelled_()) || !backend_->healthy()) throw;
+      runtime.setAneMoe(nullptr, 0);
       aneFfnOutcome_.kind = AneFfnOutcome::Kind::Unavailable;
       aneFfnOutcome_.reason = error.what();
       logWarning("Neural Engine MoE split refused (", error.what(), "); the GPU runs prefill alone.");
@@ -1029,6 +1080,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     bool aneMoePlanned = false;
     std::string mixerKey;
     std::optional<uint32_t> outputRows;
+    uint32_t gateColumns = 0;
     if (!moeLayers.empty() && config.aneFfn.enabled && !ane::unavailable()) {
       if (const char *why = ops::AneMoe::unsupported(moeLayers)) {
         aneFfn.outcome.reason = why;
@@ -1036,17 +1088,26 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       } else {
         // A losing output split should not keep either its ANE surfaces or its four-chunk arena on later starts.
         std::ostringstream key;
-        key << "mixer-outputs " << cacheIdentity.modelLayoutSha256 << ' ' << config.buildId << ' '
+        key << "mixer-gate-share-1 " << cacheIdentity.modelLayoutSha256 << ' ' << config.buildId << ' '
             << backend->capabilities().deviceName << ' '
             << [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String << ' '
             << ops::AneFfn::precisionName(config.aneFfn.weights) << ' ' << stores.expertBytes << ' '
             << stores.tableBytes << ' ' << config.lanes << ' ' << static_cast<int>(cacheIdentity.activations)
-            << ' ' << kv::formatName(config.kvFormat);
+            << ' ' << kv::formatName(config.kvFormat) << ' ' << requestedContextTokens;
         mixerKey = key.str();
         if (!config.aneFfn.recalibrate) {
           if (auto line = ane::recall(mixerKey)) {
-            for (uint32_t threshold : {0u, model::kPrefillRows + 1, 2 * model::kPrefillRows + 1})
-              if (*line == std::to_string(threshold)) outputRows = threshold;
+            std::istringstream input(*line);
+            uint32_t threshold, columns;
+            const uint32_t width = moeLayers.front().mixerAneWidth;
+            std::string extra;
+            if (input >> threshold >> columns && !(input >> extra) &&
+                (!threshold || threshold == model::kPrefillRows + 1 || threshold == 2 * model::kPrefillRows + 1) &&
+                columns >= width / 2 && columns <= width && columns % ANE_FFN_INPUT_BLOCK == 0 &&
+                (!threshold || columns == width)) {
+              outputRows = threshold;
+              gateColumns = columns;
+            }
           }
         }
         const auto plan = [&] {
@@ -1100,6 +1161,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(startScope), std::move(aneFfn), aneMoePlanned));
     result->mixerCalibrationKey_ = std::move(mixerKey);
     result->mixerOutputRows_ = outputRows;
+    result->mixerColumns_ = gateColumns;
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {

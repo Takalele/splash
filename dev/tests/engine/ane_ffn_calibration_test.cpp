@@ -41,6 +41,19 @@ const Measured kMeasured[] = {
     {"M6", {14.0 / 34, 40.527, 45.481}, {27.0 / 34, 17.917, 31.079}, 64.007, 26},
 };
 
+TEST(MixerColumns) {
+  constexpr uint32_t width = 6144;
+  const auto crossing = [](uint32_t columns) {
+    const double share = double(columns) / width;
+    return std::max(100.0 - 20 * share, 100 * share);
+  };
+  require(mixerColumns(width, 100, crossing(width), crossing) == 5120, "missed the GPU/ANE crossover");
+  require(mixerColumns(width, 100, 80, [](uint32_t) { return 105; }) == width,
+          "a slower half gate displaced full inputs");
+  require(mixerColumns(width, 100, 160, [](uint32_t) { return 80; }) == width / 2,
+          "the half-width minimum was lost");
+}
+
 // G goes through the GPU part's timings; A is proportional to the ANE's channels through the high share's layer.
 TEST(Fit) {
   const Model model = fit({0.25, 15, 15}, {0.75, 5, 30});

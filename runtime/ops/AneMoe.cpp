@@ -70,7 +70,6 @@ bool validSegment(const QuantizedSegment &segment, uint32_t rowOffset, uint32_t 
 struct MixerMatch final {
   size_t segmentIndex = 0;
   uint32_t rowOffset = 0;
-  bool splitHalf = false;
 };
 
 std::optional<MixerMatch> findMixerSlice(const Projection &projection, uint32_t aneOffset, uint32_t aneWidth) {
@@ -81,11 +80,11 @@ std::optional<MixerMatch> findMixerSlice(const Projection &projection, uint32_t 
     const QuantizedSegment &s = segs[i];
     if (s.columnOffset == aneOffset && s.outputSize == aneWidth) {
       if (!validSegment(s, 0, aneWidth)) return std::nullopt;
-      return MixerMatch{i, 0, false};
+      return MixerMatch{i, 0};
     }
     if (s.columnOffset == 0 && s.outputSize == 2 * aneWidth && aneOffset == aneWidth) {
       if (!validSegment(s, aneWidth, aneWidth)) return std::nullopt;
-      return MixerMatch{i, aneWidth, true};
+      return MixerMatch{i, aneWidth};
     }
   }
   return std::nullopt;
@@ -214,11 +213,13 @@ const char *AneMoe::unsupported(std::span<const AneMoeLayer> layers) {
   return nullptr;
 }
 
-AneMoe::Shape AneMoe::shapeOf(std::span<const AneMoeLayer> layers) {
+AneMoe::Shape AneMoe::shapeOf(std::span<const AneMoeLayer> layers, uint32_t gateColumns) {
   if (const char *reason = unsupported(layers)) throw std::invalid_argument(reason);
   Shape shape;
   shape.hidden = layers.front().mixerInput->inputSize;
-  shape.mixerWidth = layers.front().mixerAneWidth;
+  shape.mixerWidth = gateColumns ? gateColumns : layers.front().mixerAneWidth;
+  if (shape.mixerWidth > layers.front().mixerAneWidth || shape.mixerWidth % ANE_FFN_INPUT_BLOCK)
+    throw std::invalid_argument("invalid ANE mixer gate column count");
   shape.sharedIntermediate = layers.front().sharedGate->outputSize;
   shape.layers = static_cast<uint32_t>(layers.size());
   shape.inputSegments = segments(shape.hidden);
@@ -226,6 +227,8 @@ AneMoe::Shape AneMoe::shapeOf(std::span<const AneMoeLayer> layers) {
   if (anyTrellis(layers))
     shape.oqhScratchBytes = uint64_t{ANE_FFN_OQH_CHUNK_ROWS} * std::max(shape.hidden, shape.sharedIntermediate) *
                             sizeof(_Float16);
+  // Partial inputs are tried only if overlapping outputs lost their timing comparison.
+  if (shape.mixerWidth != layers.front().mixerAneWidth) return shape;
   for (const AneMoeLayer &layer : layers) {
     const uint32_t count = outputSegmentsOf(layer);
     if (!count) continue;
@@ -575,8 +578,9 @@ std::string AneMoe::sharedFunction(const Shape &shape, std::span<const Input> in
 }
 
 AneMoe::AneMoe(metal::MetalBackend &backend, const Linear &linear, std::span<const AneMoeLayer> layers,
-               std::function<bool()> interrupted, Precision precision)
-    : backend_(backend), linear_(linear), precision_(precision), shape_(shapeOf(layers)), handoff_(backend, kHandoffBound) {
+               std::function<bool()> interrupted, Precision precision, uint32_t gateColumns)
+    : backend_(backend), linear_(linear), precision_(precision), shape_(shapeOf(layers, gateColumns)),
+      handoff_(backend, kHandoffBound) {
   const auto buffer = [&](uint64_t bytes, const char *label) {
     metal::MetalBuffer made = backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
     allocatedBytes_ += made.allocatedBytes();
@@ -615,26 +619,31 @@ AneMoe::AneMoe(metal::MetalBackend &backend, const Linear &linear, std::span<con
     const auto match = findMixerSlice(*layer.mixerInput, layer.mixerAneOffset, layer.mixerAneWidth);
     if (!match) throw std::invalid_argument("ANE MoE layer has no valid mixer slice");
     const auto &segs = layer.mixerInput->blocks().segments;
+    // Keep the prefix on the GPU: a packed attention Q and its first gate columns stay one segment,
+    // and a Trellis view retains its original input rotation. The ANE writes the disjoint suffix.
+    const uint32_t gpuGate = layer.mixerAneWidth - shape_.mixerWidth;
+    const uint32_t leading = match->rowOffset + gpuGate;
     BlockWeights gpuWeights;
     for (size_t i = 0; i < segs.size(); ++i) {
       if (i != match->segmentIndex) {
         gpuWeights.segments.push_back(segs[i]);
-      } else if (match->splitHalf) {
-        const QuantizedSegment &s = segs[i];
+      } else if (leading) {
+        QuantizedSegment s = segs[i];
+        s.columnOffset = 0;
         Projection single(s.outputSize, s.inputSize, BlockWeights{{s}});
-        QuantizedSegment lead = single.rows(backend_, {{0, layer.mixerAneWidth}}).blocks().segments.front();
-        lead.columnOffset = 0;
+        QuantizedSegment lead = single.rows(backend_, {{0, leading}}).blocks().segments.front();
+        lead.columnOffset = segs[i].columnOffset;
         gpuWeights.segments.push_back(std::move(lead));
       }
     }
     Projection gpuMixer(layer.mixerInput->outputSize, layer.mixerInput->inputSize, std::move(gpuWeights), true);
     gpuMixer.destination = layer.mixerInput->destination;
-    layers_.push_back({std::move(gpuMixer), layer.mixerInput->outputSize, layer.mixerAneOffset,
-                       makeSlice(segs[match->segmentIndex], match->rowOffset, layer.mixerAneWidth),
+    layers_.push_back({std::move(gpuMixer), layer.mixerInput->outputSize, layer.mixerAneOffset + gpuGate,
+                       makeSlice(segs[match->segmentIndex], leading, shape_.mixerWidth),
                        makeSlice(*layer.sharedGate, 0, shape_.sharedIntermediate),
                        makeSlice(*layer.sharedUp, 0, shape_.sharedIntermediate),
                        makeSlice(*layer.sharedDown, 0, shape_.hidden)});
-    if (outputSegmentsOf(layer)) layers_.back().output = *layer.mixerOutput;
+    if (shape_.outputSegments && outputSegmentsOf(layer)) layers_.back().output = *layer.mixerOutput;
   }
 
   if (layers.front().edge0Latent && precision_ == Precision::Int8) {
@@ -1447,7 +1456,7 @@ double AneMoe::verify(std::span<const AneMoeLayer> layers) {
       };
       const uint64_t mixVals = uint64_t{rows} * data.mixerOutStride;
       checkError("mixer", bf16Values(mixerOutput, mixVals), bf16Values(mixerRef, mixVals), data.mixerOutStride,
-                 data.mixerAneOffset, shape_.mixerWidth);
+                 src.mixerAneOffset, src.mixerAneWidth);
       const uint64_t shVals = uint64_t{rows} * shape_.hidden;
       checkError("shared expert", bf16Values(sharedOut, shVals), bf16Values(sharedRef, shVals), shape_.hidden, 0,
                  shape_.hidden);

@@ -332,6 +332,10 @@ void checkStoreAllocation(MetalBackend &backend, const std::filesystem::path &di
                       {.memoryBytes = bytes, .readers = readers(), .cacheBias = mlx ? 0.3 : 0.0});
     require(store.stats().liveBytes == bytes && backend.memoryStats().allocatedBytes - before == bytes,
             "the minimum expert store must match the bytes Metal allocates");
+    store.setLoop({40, 12, 28, 2});
+    store.setLoop({40, 0, 0, 1});
+    splash::test::rejects([&] { store.setLoop({40, 12, 41, 2}); }, "loop range",
+                          "an out-of-range loop passed setLoop");
   }
 }
 

@@ -1464,6 +1464,12 @@ void aneMoeSuite(MetalBackend &backend, const Linear &linear, bool outputsOnly =
       fail(std::string("AneMoe rejected Qwen3.8-Flash-Next: ") + why);
     AneMoe split(backend, linear, flash.layers, nullptr, AneMoe::Precision::Int8);
     const double err = split.verify(flash.layers);
+    for (const uint32_t columns : {3072u, 5120u}) {
+      AneMoe partial(backend, linear, flash.layers, nullptr, AneMoe::Precision::Int8, columns);
+      if (partial.mixerWidth() != columns || partial.allocatedBytes() >= split.allocatedBytes())
+        fail("partial mixer did not shrink its surfaces");
+      static_cast<void>(partial.verify(flash.layers));
+    }
     std::cout << "  AneMoe Qwen3.8-Flash-Next (H=2560, mixer=6144, sharedI=640, int8): " << 100.0 * err
               << "% RMS from GPU (" << double(split.allocatedBytes()) / (1024.0 * 1024.0) << " MiB)\n";
   }

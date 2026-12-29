@@ -218,8 +218,10 @@ Completion suggests commands, installed and suggested models
 For eligible MoE models, startup compares mixer output projections on the GPU
 and Neural Engine using the active weights. Only long prompt batches that
 benefit from overlapping chunks use this additional split. Single chunks
-continue to use the normal mixer and shared expert path. Splash remembers the
-result for the model, memory settings and device. Use `--recalibrate-ane` to
+continue to use the normal mixer and shared expert path. If output overlap
+loses, Splash also times smaller shares of the input gate, leaving the other
+columns on the GPU. The log shows the chosen and available gate columns.
+Splash remembers the result for the model, memory settings and device. Use `--recalibrate-ane` to
 measure again.
 
 Sizes are bytes, or a number with a `K`, `M` or `G` suffix in binary units: `28G`,

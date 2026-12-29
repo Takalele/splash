@@ -309,6 +309,7 @@ private:
   bool aneMoePlanned_ = false;
   std::string mixerCalibrationKey_;
   std::optional<uint32_t> mixerOutputRows_;
+  uint32_t mixerColumns_ = 0;
   ops::AneFfn::Precision aneFfnWeights_ = ops::AneFfn::Precision::Int8;
   kv::Format kvFormat_;
   std::string buildId_;

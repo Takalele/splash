@@ -14,6 +14,10 @@
 // Decides from timings how the prefill FFN's Neural Engine split runs; nothing here touches Metal or the ANE.
 namespace splash::ops::ane_ffn {
 
+// Returns the measured gate width, rounded to whole ANE tiles. One call measures one distinct candidate.
+[[nodiscard]] uint32_t mixerColumns(uint32_t width, double gpu, double whole,
+                                    const std::function<double(uint32_t)> &measure);
+
 // A full chunk's milliseconds a layer at `share`: the GPU's part, the split layer, and the GPU alone right before it.
 struct Timing final {
   double share = 0.0, gpu = 0.0, split = 0.0, alone = 0.0;

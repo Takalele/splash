@@ -52,7 +52,7 @@ public:
   using Precision = AneFfn::Precision;
 
   AneMoe(metal::MetalBackend &backend, const Linear &linear, std::span<const AneMoeLayer> layers,
-         std::function<bool()> interrupted, Precision precision = Precision::Int8);
+         std::function<bool()> interrupted, Precision precision = Precision::Int8, uint32_t gateColumns = 0);
   AneMoe(const AneMoe &) = delete;
   AneMoe &operator=(const AneMoe &) = delete;
 
@@ -181,7 +181,7 @@ private:
   };
   enum class SharedMatrix : uint8_t { Gate, Up, Down };
 
-  [[nodiscard]] static Shape shapeOf(std::span<const AneMoeLayer> layers);
+  [[nodiscard]] static Shape shapeOf(std::span<const AneMoeLayer> layers, uint32_t gateColumns = 0);
   template <class MakeBuffer, class MakeSurface>
   [[nodiscard]] static Memory allocate(const Shape &shape, Precision precision, MakeBuffer &&buffer,
                                        MakeSurface &&surface);
