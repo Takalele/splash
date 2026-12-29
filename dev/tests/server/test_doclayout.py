@@ -52,13 +52,27 @@ class DocLayoutTests(unittest.TestCase):
         feed = doclayout._inputs(image)
         np.testing.assert_array_equal(feed["im_shape"], [[800, 800]])
         np.testing.assert_array_equal(feed["scale_factor"], [[1, 2]])
-        tensor = feed["image"]
+        tensor = np.asarray(feed["image"])
         self.assertEqual(tensor.shape, (1, 3, 800, 800))
         self.assertEqual(tensor.dtype, np.float32)
         # Quarter-pixel offsets at the step: INTER_CUBIC gives 58 and 197,
         # not linear's 64 and 191. Overshoot on either side saturates at u8.
         expected = np.array([[0, 58, 197, 255], [20] * 4, [255, 197, 58, 0]])
         np.testing.assert_allclose(tensor[0, :, 100, 398:402], expected / 255)
+
+    def test_deformable_attention_interpolates_across_zero_padded_edges(self):
+        import mlx.core as mx
+
+        from server.doclayout_metal import grid_sample
+
+        features = mx.array([[[[2.0, 4.0], [6.0, 8.0]], [[10.0, 20.0], [30.0, 40.0]]]])
+        coords = mx.array(
+            [[[[-1.0, -1.0], [0.0, 0.0], [0.5, 0.5], [1.0, 0.0], [2.0, 2.0]]]]
+        )
+        result = np.asarray(grid_sample(features, coords))
+        np.testing.assert_allclose(
+            result[0, :, 0], [[0.5, 5, 8, 3, 0], [2.5, 25, 40, 15, 0]]
+        )
 
     def test_order_breaks_weak_cycle_and_groups_disconnected_queries(self):
         queries = np.array([5, 1, 4, 3, 4])

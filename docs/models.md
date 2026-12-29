@@ -155,8 +155,11 @@ hf download PaddlePaddle/PP-DocLayoutV4_onnx inference.onnx \
 
 Add `--doc-layout /models/PP-DocLayoutV4` to the serve command or set
 `"doc-layout": "/models/PP-DocLayoutV4"` on the router's PaddleOCR profile.
-Splash verifies this export on first use and runs it locally on the CPU with
-ONNX Runtime. No layout weights are downloaded by the server.
+Splash verifies this export on first use and compiles its detector for the GPU
+with Apple MLX. The file supplies only the graph and weights; inference runs
+on Metal, without ONNX Runtime or a CPU fallback. Decoding the predicted
+reading order and assembling the document run on the CPU. The server does
+not download layout weights.
 
 In Chat Completions, attach images or PDFs and send one text part:
 

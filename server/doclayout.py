@@ -1,4 +1,4 @@
-"""CPU inference and reading-order decoding for Paddle's PP-DocLayoutV4 export."""
+"""Metal inference and reading-order decoding for Paddle's PP-DocLayoutV4 export."""
 
 import hashlib
 import math
@@ -74,33 +74,19 @@ def _cubic_axis(length: int):
     center = ((a + 2) * t - (a + 3)) * t * t + 1
     right = ((a + 2) * (1 - t) - (a + 3)) * (1 - t) * (1 - t) + 1
     weights = np.stack((left, center, right, 1 - left - center - right), axis=1)
-    indices = base.astype(np.intp)[:, None] + np.arange(-1, 3)
+    indices = base.astype(np.int32)[:, None] + np.arange(-1, 3, dtype=np.int32)
     return indices.clip(0, length - 1), np.rint(weights * 2048).astype(np.int32)
 
 
-def _inputs(image: Image.Image) -> dict[str, np.ndarray]:
+def _inputs(image: Image.Image):
+    from .doclayout_metal import resize
+
     width, height = image.size
     pixels = np.asarray(image if image.mode == "RGB" else image.convert("RGB"))
-    tensor = np.empty((1, 3, _SIDE, _SIDE), np.float32)
     x, wx = _cubic_axis(width)
     y, wy = _cubic_axis(height)
-    # Only gather the source rows needed by each strip, even for large PDFs.
-    for start in range(0, _SIDE, 40):
-        strip = slice(start, start + 40)
-        rows, mapping = np.unique(y[strip], return_inverse=True)
-        horizontal = sum(
-            pixels[rows[:, None], x[:, k]] * wx[None, :, k, None] for k in range(4)
-        )
-        values = np.einsum(
-            "ykxc,yk->yxc", horizontal[mapping.reshape(-1, 4)], wy[strip]
-        )
-        values += 1 << 21
-        values >>= 22
-        np.clip(values, 0, 255, out=values)
-        tensor[0, :, strip] = values.transpose(2, 0, 1)
-    tensor *= np.float32(1 / 255)
     return {
-        "image": tensor,
+        "image": resize(pixels, x, y, wx, wy),
         "im_shape": np.array([[_SIDE, _SIDE]], np.float32),
         "scale_factor": np.array([[_SIDE / height, _SIDE / width]], np.float32),
     }
@@ -325,8 +311,7 @@ def _decode(outputs, size: tuple[int, int]) -> list[Region]:
 
 class DocLayout:
     def __init__(self, path: Path):
-        # Hash and load the same bounded byte buffer. In particular ORT must
-        # never reopen a network path that could have changed since validation.
+        # Parse exactly the bytes verified here, even on a mutable network share.
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_size != _MODEL_SIZE:
@@ -339,19 +324,12 @@ class DocLayout:
                 "PP-DocLayoutV4 inference.onnx failed SHA-256 verification"
             )
 
-        import onnxruntime as ort
+        from .doclayout_metal import MetalLayout
 
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = 4
-        options.inter_op_num_threads = 1
-        options.log_severity_level = 3
-        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-        self._session = ort.InferenceSession(
-            model, options, providers=["CPUExecutionProvider"]
-        )
+        self._session = MetalLayout(model)
 
     def detect(self, image: Image.Image) -> list[Region]:
         # A uniformly blank scan can otherwise score as a full-page table.
         if image.getcolors(maxcolors=1) is not None:
             return []
-        return _decode(self._session.run(None, _inputs(image)), image.size)
+        return _decode(self._session.run(image, _inputs), image.size)

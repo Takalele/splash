@@ -131,4 +131,3 @@ kernel void paddle_text_attention(device const bfloat4 *qkv [[buffer(0)]], devic
   }
   output[dim] = bfloat4(result / sum);
 }
-
