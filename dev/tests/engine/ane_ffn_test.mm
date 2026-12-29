@@ -1282,13 +1282,13 @@ void aneMoeSuite(MetalBackend &backend, const Linear &linear, bool outputsOnly =
     std::vector<AneMoeLayer> layers;
   };
   const auto buildSynth = [&](uint32_t hidden, uint32_t gdnQkv, uint32_t attnWidth, uint32_t kvWidth,
-                              uint32_t gdnAb, uint32_t sharedI, bool trellis) {
+                              uint32_t gdnAb, uint32_t sharedI, bool trellis, uint32_t count = 4) {
     SynthMoe m;
-    m.mixers.reserve(4);
-    m.shGate.reserve(4);
-    m.shUp.reserve(4);
-    m.shDown.reserve(4);
-    for (uint32_t l = 0; l < 4; ++l) {
+    m.mixers.reserve(count);
+    m.shGate.reserve(count);
+    m.shUp.reserve(count);
+    m.shDown.reserve(count);
+    for (uint32_t l = 0; l < count; ++l) {
       std::vector<uint32_t> inSigns(hidden / 32);
       for (uint32_t &s : inSigns) s = rng();
       const bool full = (l == 3);
@@ -1311,9 +1311,11 @@ void aneMoeSuite(MetalBackend &backend, const Linear &linear, bool outputsOnly =
       }
       m.shGate.push_back(trellis ? makeTrellisSeg(TrellisT3, sharedI, hidden) : makeGgufSeg(Q4K, sharedI, hidden));
       m.shUp.push_back(trellis ? makeTrellisSeg(TrellisT3, sharedI, hidden) : makeGgufSeg(Q4K, sharedI, hidden));
-      m.shDown.push_back(trellis ? makeTrellisSeg(TrellisT4, hidden, sharedI) : makeGgufSeg(Q5K, hidden, sharedI));
+      // The Flash shared width (640) leaves half a Q5_K block. Use whole Q8_0 blocks for that down matrix.
+      const Fmt down = sharedI % kQuantFormats[Q5K].block_elements ? Q80 : Q5K;
+      m.shDown.push_back(trellis ? makeTrellisSeg(TrellisT4, hidden, sharedI) : makeGgufSeg(down, hidden, sharedI));
     }
-    for (uint32_t l = 0; l < 4; ++l) {
+    for (uint32_t l = 0; l < count; ++l) {
       const bool full = (l == 3);
       m.layers.push_back({.mixerInput = &m.mixers[l],
                           .mixerAneOffset = full ? attnWidth : gdnQkv,
@@ -1323,6 +1325,19 @@ void aneMoeSuite(MetalBackend &backend, const Linear &linear, bool outputsOnly =
                           .sharedDown = &m.shDown[l]});
     }
     return m;
+  };
+
+  constexpr std::string_view identity = "ane-ffn-test/moe";
+  const auto compare = [](const MetalBuffer &got, const MetalBuffer &reference, uint64_t count, const char *what) {
+    const auto *actual = contents<uint16_t>(got), *ref = contents<uint16_t>(reference);
+    double diff = 0.0, mag = 0.0;
+    for (uint64_t i = 0; i < count; ++i) {
+      const double expected = bf16ToFloat(ref[i]);
+      const double delta = bf16ToFloat(actual[i]) - expected;
+      diff += delta * delta;
+      mag += expected * expected;
+    }
+    if (!(diff <= mag * kMaximumError * kMaximumError)) fail(std::string("prepared MoE differed from dynamic: ") + what);
   };
 
   // Qwen3.6/Qwen4-35B output dimensions. Keep this check independently runnable without the other ANE programs.
@@ -1411,6 +1426,21 @@ void aneMoeSuite(MetalBackend &backend, const Linear &linear, bool outputsOnly =
       if (!(error <= 0.01) || got[uint64_t{rows} * hidden] != kUntouchedHalf)
         fail("ANE mixer output differed from GPU or wrote past its rows");
     }
+    // Keep an output pending over a prepared shared expert, then consume both result surfaces.
+    split.prepareLayers(model.layers, identity, 1, {});
+    const MetalBuffer fixedShared = filled(backend, residual.sizeBytes(), 0);
+    const MetalBuffer fixedOutput = filled(backend, residual.sizeBytes(), kUntouched);
+    CommandGraph overlap;
+    static_cast<void>(split.begin());
+    split.addOutput(overlap, 0, input, rows);
+    split.addShared(overlap, 0, residual, rows);
+    split.joinShared(overlap, fixedShared, weights, 1, 0, rows);
+    split.joinOutput(overlap, fixedOutput, residual);
+    static_cast<void>(split.commit(overlap, {}).wait());
+    if (!split.finish()) return fail("prepared MoE output overlap failed: " + split.reason());
+    compare(fixedShared, shared, uint64_t{rows} * hidden, "shared expert with pending output");
+    compare(fixedOutput, results[0], uint64_t{rows} * hidden, "overlapped output with residual");
+    split.dropPrepared();
     // Queue boundaries are an encoding contract: never submit the over-limit command.
     CommandGraph full;
     static_cast<void>(split.begin());
@@ -1447,15 +1477,61 @@ void aneMoeSuite(MetalBackend &backend, const Linear &linear, bool outputsOnly =
                 << AneFfn::precisionName(prec) << "): " << 100.0 * err << "% RMS from GPU ("
                 << double(split.allocatedBytes()) / (1024.0 * 1024.0) << " MiB, planned "
                 << double(planned) / (1024.0 * 1024.0) << " MiB)\n";
-      if (!trellis && prec == AneMoe::Precision::Int8) {
-        if (!split.release()) fail("AneMoe idle release returned false");
-        split.restore();
-        if (split.retired()) fail("AneMoe retired after restore: " + split.reason());
-        static_cast<void>(split.verify(qwen4.layers));
+      if (prec == AneMoe::Precision::Int4) {
+        if (split.canPrepare()) fail("AneMoe selected prepared INT4");
+        test::rejects([&] { split.prepareLayers(qwen4.layers, identity, 1, {}); }, "INT8", "prepared INT4 accepted");
+        continue;
       }
+      if (!split.canPrepare() || !AneMoe::preparedBytes(qwen4.layers)) fail("missing Qwen4 prepared INT8 plan");
+      split.prepareLayers(qwen4.layers, identity, 1, {});
+      static_cast<void>(split.verify(qwen4.layers));
+      if (trellis) continue;
+
+      constexpr uint32_t rows = AneMoe::kMinimumRows + 1, hidden = 2048;
+      const uint64_t bytes = uint64_t{rows} * hidden * sizeof(uint16_t);
+      const MetalBuffer input = test::sharedBuffer(backend, bytes);
+      auto *values = static_cast<uint16_t *>(input.contents());
+      for (uint64_t i = 0; i < bytes / sizeof(uint16_t); ++i) values[i] = floatToBf16(float(int(i % 79) - 39) / 32.0f);
+      const MetalBuffer weights = upload(backend, std::vector<float>(rows, 1.0f));
+      CommandGraph invalid;
+      static_cast<void>(split.begin());
+      test::rejects([&] { split.addShared(invalid, 1, input, rows); }, "unprepared", "ran past the prepared prefix");
+      split.prepareLayers(qwen4.layers, identity, qwen4.layers.size(), {});
+      static_cast<void>(split.verify(qwen4.layers));
+      if (!split.release()) fail("AneMoe idle release returned false");
+      split.restore();
+      if (split.retired()) fail("AneMoe retired after restore: " + split.reason());
+
+      // More layers than the load window, all in one command. A stale binding returns another layer's weights.
+      const auto runLayers = [&] {
+        std::vector<MetalBuffer> outputs;
+        CommandGraph graph;
+        static_cast<void>(split.begin());
+        for (uint32_t l = 0; l < qwen4.layers.size(); ++l) {
+          outputs.push_back(filled(backend, bytes, 0));
+          split.addShared(graph, l, input, rows);
+          split.joinShared(graph, outputs.back(), weights, 1, 0, rows);
+        }
+        if (split.prepared()) {
+          test::rejects([&] { split.addShared(graph, 0, input, rows); }, "in order", "revisited an evictable layer");
+          test::rejects([&] { split.dropPrepared(); }, "running", "dropped a program while encoding");
+        }
+        static_cast<void>(split.commit(graph, {}).wait());
+        if (!split.finish()) fail("AneMoe shared chain failed: " + split.reason());
+        return outputs;
+      };
+      const auto fixed = runLayers();
+      split.dropPrepared();
+      if (!split.release()) fail("AneMoe dynamic idle release returned false");
+      split.restore();
+      if (split.retired()) fail("AneMoe dynamic split retired after restore: " + split.reason());
+      const auto dynamic = runLayers();
+      for (uint32_t l = 0; l < qwen4.layers.size(); ++l)
+        compare(fixed[l], dynamic[l], bytes / sizeof(uint16_t), "multi-layer shared expert");
+      static_cast<void>(split.verify(qwen4.layers));
     }
   }
-  section("AneMoe Qwen4-35B: GGUF Q4_K and oQh v2 Trellis pass verify() in int8 and int4, plus idle release/restore");
+  section("AneMoe Qwen4-35B: dynamic INT8/INT4, prepared GGUF and Trellis, prefix, eviction and idle restore");
 
   // 2. Qwen3.8-Flash-Next shape (H=2560, GDN 10240+6144+64, Full 12288+512+512, non-512-multiple sharedI=640).
   {
@@ -1464,11 +1540,18 @@ void aneMoeSuite(MetalBackend &backend, const Linear &linear, bool outputsOnly =
       fail(std::string("AneMoe rejected Qwen3.8-Flash-Next: ") + why);
     AneMoe split(backend, linear, flash.layers, nullptr, AneMoe::Precision::Int8);
     const double err = split.verify(flash.layers);
+    split.prepareLayers(flash.layers, identity, 1, {});
+    static_cast<void>(split.verify(flash.layers));
+    split.dropPrepared();
     for (const uint32_t columns : {3072u, 5120u}) {
       AneMoe partial(backend, linear, flash.layers, nullptr, AneMoe::Precision::Int8, columns);
       if (partial.mixerWidth() != columns || partial.allocatedBytes() >= split.allocatedBytes())
         fail("partial mixer did not shrink its surfaces");
       static_cast<void>(partial.verify(flash.layers));
+      if (columns == 3072) {
+        partial.prepareLayers(flash.layers, identity, 1, {});
+        static_cast<void>(partial.verify(flash.layers));
+      }
     }
     std::cout << "  AneMoe Qwen3.8-Flash-Next (H=2560, mixer=6144, sharedI=640, int8): " << 100.0 * err
               << "% RMS from GPU (" << double(split.allocatedBytes()) / (1024.0 * 1024.0) << " MiB)\n";
@@ -1559,6 +1642,15 @@ void aneMoeSuite(MetalBackend &backend, const Linear &linear, bool outputsOnly =
       fail("AneMoe skipShared + MoE differs from GPU-only MoE by " + std::to_string(100.0 * err) + "%");
   }
   section("AneMoe MoE integration: skipShared + ANE shared expert matches GPU-only MoE within bound");
+
+  // Both the normalized input and the down projection have a short second segment.
+  {
+    const SynthMoe wide = buildSynth(3072, 1024, 1024, 512, 64, 3072, false, 1);
+    AneMoe split(backend, linear, wide.layers, nullptr);
+    split.prepareLayers(wide.layers, identity, 1, {});
+    static_cast<void>(split.verify(wide.layers));
+  }
+  section("AneMoe prepared INT8: segmented inputs and shared down weights match the GPU");
 }
 
 void aneNemoSuite(MetalBackend &backend) {
@@ -1929,13 +2021,15 @@ void cacheFiles(AneSum &sum) {
   std::filesystem::permissions(directory, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
   std::string message = thrown<std::runtime_error>([&] { Program unwritable(mil, {}, kLimits, cache.path()); });
   std::filesystem::permissions(directory, std::filesystem::perms::owner_all);
-  if (message.find("unable to write") == std::string::npos) fail("an unwritable cache directory: " + message);
+  if (message.find("unable to create ANE artifact") == std::string::npos || !std::ranges::equal(test::readFile(source), other))
+    fail("an unwritable cache directory: " + message);
   if (partials()) fail("an unwritable cache directory kept a partial file");
   // A source that cannot be replaced: a directory in its place.
   std::filesystem::remove(source);
   std::filesystem::create_directories(source / "entry");
-  message = thrown<std::filesystem::filesystem_error>([&] { Program unreplaced(mil, {}, kLimits, cache.path()); });
-  if (message.find("rename") == std::string::npos) fail("a source that cannot be replaced: " + message);
+  message = thrown<std::runtime_error>([&] { Program unreplaced(mil, {}, kLimits, cache.path()); });
+  if (message.find("unsafe ANE program directory") == std::string::npos || !std::filesystem::is_directory(source / "entry"))
+    fail("a source that cannot be replaced: " + message);
   if (partials()) fail("a source that cannot be replaced left a partial file");
   section("cache: a source of the same size and other bytes is written again; a failed write leaves no partial file");
 }

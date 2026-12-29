@@ -155,6 +155,9 @@ With INT8 weights, a prompt chunk of 512–1,023 rows can also send the first
 512 rows of grouped D/U projections to the Neural Engine. When experts stream,
 D runs on the GPU alongside SSD reads. Larger chunks keep D/U on the GPU to
 leave enough queue slots for the other layers.
+The [INT8 program selection](server.md) also applies to Edge0. Its per-model
+`SPLASH_EDGE0_ANE` setting takes precedence over `SPLASH_ANE_PROGRAMS`.
+
 Use `--disable-ane` to compare GPU-only prefill. The native context is 256K;
 [YaRN](server.md#memory-and-context) changes answers even on shorter prompts.
 
@@ -164,12 +167,11 @@ pack formats. For example, `--expert-memory 28G` leaves room for context beside
 the shared expert, the draft or KV. `off` loads all experts. `auto` may load them
 all or choose an elastic store based on available space.
 
-When streaming from a network volume, Splash first copies `experts.bin` to
-`~/Library/Caches/Splash/Edge0` (override with an absolute `SPLASH_EDGE0_CACHE`
-directory on local storage). Allow space for the whole file, not just the RAM
-budget: about 37.3 GiB for 145B Q3_K. The first start includes the copy.
-The original pack must remain accessible. The copy is not needed for resident
-experts or local packs.
+Splash reads `experts.bin` directly from the model folder, including network
+volumes. A slow connection can delay cache misses. To opt into a local copy
+for streamed network packs, set `SPLASH_EDGE0_CACHE` to an absolute directory
+on a local SSD. Allow space for the whole file, not just the RAM budget:
+about 37.3 GiB for 145B Q3_K. The original pack must remain accessible.
 The FP8 n-gram table stays on disk. Leave `--ple-memory` at `auto` or set a cache
 size, not `off`. A local SSD avoids a network round trip for uncached rows.
 

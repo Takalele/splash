@@ -57,9 +57,10 @@ void addEdge0Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   auto *ane = split && split->remainingEvaluations() > buffers.futureMixers ? split->edge0() : nullptr;
   // The first streamed D already overlaps the read. Reserve the last available evaluation for U.
   const bool aneD = ane && pass == Edge0Pass::All && split->remainingEvaluations() > buffers.futureMixers + 1;
+  const auto scales = ane && split->prepared() ? split->edgeScales(buffers.edge0Layer) : metal::MetalBuffer{};
   if (aneD) {
-    ane->packD(graph, *block.edge0, buffers.input, 0);
-    split->addEdge0Projection(graph, false);
+    ane->packD(graph, *block.edge0, buffers.input, 0, bool(scales));
+    split->addEdge0Projection(graph, buffers.edge0Layer, false);
   }
   for (uint32_t first = 0; first < rows; first += kEdge0ChunkRows) {
     const uint32_t count = std::min(rows - first, kEdge0ChunkRows);
@@ -77,7 +78,7 @@ void addEdge0Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
       if (project) {
         graph.add("edge0_group", {s.selectedExperts, labels, s.routingWeights, chunk, s.routeRows, s.groupedRoutes},
                   p, {1, 1, 1}, {EDGE0_EXPERTS, 1, 1});
-        if (aneD && first < AneEdge0::kRows) ane->scatterD(graph, *block.edge0, s.groupedInput, part);
+        if (aneD && first < AneEdge0::kRows) ane->scatterD(graph, *block.edge0, s.groupedInput, part, scales);
         else graph.add("edge0_d_4", {buffers.input, d, chunk, nvfp4 ? labels : inverse, s.groupedInput}, params,
                        {latent / columns, tiles, EDGE0_GROUPS}, threads);
         if (pass == Edge0Pass::Project) return;
@@ -94,9 +95,9 @@ void addEdge0Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
       if (ane && first < AneEdge0::kRows) {
         ane->packU(graph, chunk, s.groupedInput, part);
         if (first + count == AneEdge0::kRows) {
-          ane->packUWeights(graph, *block.edge0);
-          split->addEdge0Projection(graph, true);
-          ane->scatterU(graph, s.expertOutput, 0);
+          if (!scales) ane->packUWeights(graph, *block.edge0);
+          split->addEdge0Projection(graph, buffers.edge0Layer, true);
+          ane->scatterU(graph, s.expertOutput, 0, scales);
         }
       } else {
         graph.add("edge0_u_4", {s.groupedInput, u, chunk, s.expertOutput}, params,

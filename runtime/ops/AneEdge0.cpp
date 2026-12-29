@@ -1,6 +1,7 @@
 #include "ops/AneEdge0.hpp"
 
 #include "Checked.hpp"
+#include "ane/Constants.hpp"
 #include "ops/BufferExtent.hpp"
 
 #include <stdexcept>
@@ -77,12 +78,13 @@ AneEdge0::AneEdge0(metal::MetalBackend &backend, uint32_t latent, ane::Program::
 
 // A single request for all eight products. D's input is shared; U has one matrix of pooled inputs per group.
 // The two int8 operands are each divided by 128 to keep the accumulations in fp16 range. Their row and token
-// scales, applied in fp32 at scatter, include that factor. Both procedures see the same flat weight bytes.
-std::string AneEdge0::function(bool up) const {
+// scales, applied in fp32 at scatter, include that factor. Both projections use the same flat weight layout.
+std::string AneEdge0::function(bool up, ane::Constants *constants) const {
   const uint32_t inputs = up ? latent_ : kHidden, outputs = up ? kHidden : latent_;
   const uint32_t xRows = up ? kGroups * inputs : inputs, wRows = kGroups * kHidden, yRows = kGroups * outputs;
-  std::string text = std::string("    func ") + name(up) + "<ios18>(" + memory_.input.bufferType(xRows, kRows) +
-                     " x, " + memory_.weights.bufferType(wRows, latent_) + " w) {\n";
+  std::string text = std::string("    func ") + name(up) + "<ios18>(" + memory_.input.bufferType(xRows, kRows) + " x";
+  if (!constants) text += ", " + memory_.weights.bufferType(wRows, latent_) + " w";
+  text += ") {\n";
   const auto line = [&](const char *type, uint32_t rows, uint32_t width, const std::string &variable,
                         const std::string &expression) {
     text += std::string("        tensor<") + type + ", " + dimensions(rows, width) + "> " + variable + " = " +
@@ -92,7 +94,9 @@ std::string AneEdge0::function(bool up) const {
     line("fp16", rows, width, value + "f", "dequantize(input = " + value + ", scale = fp16(0.0078125))");
   };
   line("int8", xRows, kRows, "xt", "tensor_buffer_to_tensor<ios17>(input = x)");
-  line("int8", wRows, latent_, "wt", "tensor_buffer_to_tensor<ios17>(input = w)");
+  const char *weight = constants ? (up ? "uwt" : "dwt") : "wt";
+  if (constants) text += constants->tensor(weight, memory_.weights, wRows, latent_);
+  else line("int8", wRows, latent_, weight, "tensor_buffer_to_tensor<ios17>(input = w)");
   if (!up) unpack("xt", inputs, kRows);
   std::string pieces;
   for (uint32_t group = 0; group < kGroups; ++group) {
@@ -106,7 +110,7 @@ std::string AneEdge0::function(bool up) const {
       slice("xt", x, inputs, kRows);
       unpack(x, inputs, kRows);
     }
-    slice("wt", up ? w : w + "r", kHidden, latent_);
+    slice(weight, up ? w : w + "r", kHidden, latent_);
     if (!up)
       line("int8", outputs, inputs, w,
            "reshape(x = " + w + "r, shape = tensor<int32, [4]>(" + dimensions(outputs, inputs) + "))");
@@ -132,6 +136,26 @@ ane::Program::Binding AneEdge0::bind(bool up) const {
   return program_.bind(procedure, inputs, memory_.output);
 }
 
+void AneEdge0::appendPrepared(std::string &functions, ane::Constants &constants, metal::MetalBackend &backend,
+                              const Edge0Weights &weights, std::vector<float> &scales) const {
+  scales.reserve(scales.size() + kGroups * (latent_ + kHidden));
+  for (bool up : {false, true}) {
+    metal::CommandGraph graph(1);
+    packWeights(graph, weights, up);
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    functions += function(up, &constants);
+    const auto *rows = static_cast<const float *>(memory_.weightScales.contents());
+    scales.insert(scales.end(), rows, rows + kGroups * (up ? kHidden : latent_));
+  }
+}
+
+ane::Program::Binding AneEdge0::bindPrepared(const ane::Program &program, bool up) const {
+  const uint32_t procedure = program.procedure(name(up));
+  const auto &inputs = program.inputs(procedure);
+  if (inputs.size() != 1 || inputs.front() != "x") throw ane::Refused("unexpected prepared ANE Edge0 inputs");
+  return program.bind(procedure, {&memory_.input, 1}, memory_.output);
+}
+
 bool AneEdge0::finite() noexcept {
   return std::exchange(*static_cast<uint32_t *>(memory_.status.contents()), 0u) == 0;
 }
@@ -146,21 +170,24 @@ void AneEdge0::packWeights(metal::CommandGraph &graph, const Edge0Weights &weigh
 }
 
 void AneEdge0::packD(metal::CommandGraph &graph, const Edge0Weights &weights, const metal::MetalBuffer &input,
-                     uint32_t first) const {
+                     uint32_t first, bool prepared) const {
   requireBytes(input, (uint64_t{first} + kRows) * kHidden * sizeof(uint16_t), "ANE Edge0 input");
-  packWeights(graph, weights, false);
-  graph.beside([&] {
+  const auto packInput = [&] {
     graph.add("ane_edge0_pack_d", {input, memory_.input.buffer, memory_.inputScales, memory_.status}, first,
               {kRows / kSimds, 1, 1}, {32 * kSimds, 1, 1});
-  });
+  };
+  if (prepared) return packInput();
+  packWeights(graph, weights, false);
+  graph.beside(packInput);
 }
 
 void AneEdge0::scatterD(metal::CommandGraph &graph, const Edge0Weights &weights, const metal::MetalBuffer &latentOut,
-                        uint32_t chunk) const {
+                        uint32_t chunk, const metal::MetalBuffer &scales) const {
+  if (scales) requireBytes(scales, kGroups * latent_ * sizeof(float), "ANE Edge0 D scales");
   if (!weights.nvfp4) requireBytes(weights.inverse, latent_ * sizeof(float), "ANE Edge0 inverse");
   requireBytes(latentOut, kEdge0ChunkRows * kGroups * latent_ * sizeof(float), "ANE Edge0 D output");
   const AneEdge0Params p{latent_, chunkStart(chunk), weights.nvfp4};
-  graph.add("ane_edge0_scatter_d", {memory_.output.buffer, memory_.weightScales, memory_.inputScales,
+  graph.add("ane_edge0_scatter_d", {memory_.output.buffer, scales ? scales : memory_.weightScales, memory_.inputScales,
                                     weights.nvfp4 ? weights.labels : weights.inverse, latentOut, memory_.status},
             p, {kGroups * latent_ / kTile, kEdge0ChunkRows / kTile, 1}, {kTile, kTile, 1});
 }
@@ -178,9 +205,13 @@ void AneEdge0::packU(metal::CommandGraph &graph, const metal::MetalBuffer &chunk
             {kEdge0ChunkRows / kSimds, kGroups, 1}, {32 * kSimds, 1, 1});
 }
 
-void AneEdge0::scatterU(metal::CommandGraph &graph, const metal::MetalBuffer &output, uint32_t first) const {
+void AneEdge0::scatterU(metal::CommandGraph &graph, const metal::MetalBuffer &output, uint32_t first,
+                        const metal::MetalBuffer &scales) const {
   requireBytes(output, (uint64_t{first} + kRows) * EDGE0_ROUTES * kHidden * sizeof(uint16_t), "ANE Edge0 U output");
-  graph.add("ane_edge0_scatter_u", {memory_.output.buffer, memory_.weightScales, memory_.slots, output, memory_.status},
+  if (scales) requireBytes(scales, kGroups * (latent_ + kHidden) * sizeof(float), "ANE Edge0 U scales");
+  graph.add("ane_edge0_scatter_u",
+            {memory_.output.buffer, scales ? scales.from(kGroups * latent_ * sizeof(float)) : memory_.weightScales,
+             memory_.slots, output, memory_.status},
             first, {kHidden / kTile, kRows / kTile, kGroups}, {kTile, kTile, 1});
 }
 

@@ -24,4 +24,14 @@ struct AneFfnTiming final {
                                       const ops::ExecutionPlans &operators, kv::Format format,
                                       std::string_view buildId, AneFfnTiming timing);
 
+[[nodiscard]] constexpr bool preparesLayers(std::string_view mode) noexcept {
+  return mode == "auto" || mode == "prepared" || mode == "calibrated";
+}
+
+// Compare whole FFN layers including loading/binding, not just ANE evaluation time.
+void selectDensePrograms(AneFfnFinished &result, const AneFfnModel &model, const AneFfnStart &start,
+                         const model::LoadedModel &loaded, const AneFfnTiming &timing,
+                         std::string_view identity, std::string_view mode, const std::string &key,
+                         const std::function<double(ops::AneFfn *)> &prefill);
+
 } // namespace splash::engine

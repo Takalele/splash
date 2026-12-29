@@ -50,13 +50,6 @@ bool local(const fs::path &path) {
   return volume.f_flags & MNT_LOCAL;
 }
 
-fs::path cacheRoot() {
-  if (const char *root = std::getenv("SPLASH_EDGE0_CACHE"); root && *root) return root;
-  const char *home = std::getenv("HOME");
-  if (!home || !*home) throw WeightStoreError("set SPLASH_EDGE0_CACHE to a local SSD directory (no HOME)");
-  return fs::path(home) / "Library/Caches/Splash/Edge0";
-}
-
 bool owned(const struct stat &s) {
   return s.st_uid == ::geteuid() && !(s.st_mode & (S_IWGRP | S_IWOTH));
 }
@@ -170,7 +163,9 @@ fs::path cacheEdge0Experts(const fs::path &path, const fs::path &configured) {
 }
 
 fs::path edge0ExpertPath(const fs::path &path) {
-  return local(path) ? path : cacheEdge0Experts(path, cacheRoot());
+  const char *root = std::getenv("SPLASH_EDGE0_CACHE");
+  if (!root || !*root || local(path)) return path;
+  return cacheEdge0Experts(path, root);
 }
 
 } // namespace splash::model

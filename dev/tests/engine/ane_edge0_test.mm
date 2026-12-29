@@ -1,5 +1,6 @@
 #include "Bfloat16.hpp"
 #include "TestBuffers.hpp"
+#include "ane/Constants.hpp"
 #include "ane/Handoff.hpp"
 #include "ops/AneEdge0.hpp"
 
@@ -13,7 +14,9 @@
 #include <limits>
 #include <random>
 #include <span>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace splash;
@@ -27,7 +30,7 @@ constexpr uint16_t kPoison = 0x7fc0;
 void matrix(const Buffer &buffer, uint32_t width, std::mt19937 &rng) {
   auto *data = static_cast<uint8_t *>(buffer.contents());
   for (uint32_t i = 0; i < buffer.sizeBytes() / 34; ++i, data += 34) {
-    float scale = (1 + rng() % 16) * 0x1p-16f;
+    float scale = (1 + rng() % 16) * (1 + i / (width / 32) % 4) * 0x1p-18f;
     if (i < width / 32) scale = 0;
     *reinterpret_cast<_Float16 *>(data) = _Float16((rng() & 1) ? scale : -scale);
     for (uint32_t j = 0; j < 32; ++j) data[j + 2] = uint8_t(rng());
@@ -72,16 +75,6 @@ void check(metal::MetalBackend &backend, uint32_t latent, bool nvfp4) {
   auto d = buffer(kRows / kChunk * dBytes), expectedD = buffer(d.sizeBytes());
   std::array<Buffer, kRows / kChunk> chunks, down;
   metal::CommandGraph graph;
-  const auto evaluate = [&](bool up) {
-    const auto ready = handoff.next(), done = handoff.next();
-    graph.signal(handoff.event(), ready);
-    graph.wait(handoff.event(), done);
-    handoff.queue(ready, done, [&](const auto &event, uint64_t wait, uint64_t signal, auto report) {
-      projector.program().enqueue(projector.binding(up), event, wait, signal, std::move(report));
-    });
-  };
-  projector.packD(graph, w, input, kFirst);
-  evaluate(false);
   for (uint32_t c = 0; c < chunks.size(); ++c) {
     chunks[c] = buffer(sizeof(Edge0Chunk));
     auto &chunk = *static_cast<Edge0Chunk *>(chunks[c].contents());
@@ -101,32 +94,74 @@ void check(metal::MetalBackend &backend, uint32_t latent, bool nvfp4) {
               {latent / columns, kChunk / EDGE0_TILE_ROWS, kGroups}, threads);
     graph.add("edge0_u_4", {down[c], w.u, chunks[c], expectedU}, p,
               {kHidden / columns, kChunk / EDGE0_TILE_ROWS, kGroups}, threads);
-    projector.scatterD(graph, w, d.from(c * dBytes), c);
-    projector.packU(graph, chunks[c], down[c], c);
   }
-  projector.packUWeights(graph, w);
-  evaluate(true);
-  projector.scatterU(graph, u, kFirst);
   static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
-  require(handoff.finish().has_value() && projector.finite(), "ANE Edge0 evaluation failed");
-  Error dError, uError;
-  const auto *actualD = static_cast<float *>(d.contents()), *referenceD = static_cast<float *>(expectedD.contents());
-  for (uint32_t t = 0; t < kRows; ++t)
-    for (uint32_t g = 0; g < kGroups; ++g) {
-      if ((g + t % kChunk + t / kChunk) % 5 == 0) continue;
-      for (uint32_t j = 0; j < latent; ++j) {
-        uint32_t i = (t * kGroups + g) * latent + j;
-        dError.add(actualD[i], referenceD[i]);
-      }
+  const auto run = [&](ane::Program &program, const ane::Program::Binding &dBinding,
+                       const ane::Program::Binding &uBinding, const Buffer &scales) {
+    metal::CommandGraph jobs;
+    const auto evaluate = [&](const ane::Program::Binding &binding) {
+      const auto ready = handoff.next(), done = handoff.next();
+      jobs.signal(handoff.event(), ready);
+      jobs.wait(handoff.event(), done);
+      handoff.queue(ready, done, [&](const auto &event, uint64_t wait, uint64_t signal, auto report) {
+        program.enqueue(binding, event, wait, signal, std::move(report));
+      });
+    };
+    projector.packD(jobs, w, input, kFirst, bool(scales));
+    evaluate(dBinding);
+    for (uint32_t c = 0; c < chunks.size(); ++c) {
+      projector.scatterD(jobs, w, d.from(c * dBytes), c, scales);
+      projector.packU(jobs, chunks[c], down[c], c);
     }
-  auto *got = static_cast<uint16_t *>(u.contents()), *expected = static_cast<uint16_t *>(expectedU.contents());
-  for (uint32_t i = 0; i < elements; ++i) {
-    if (expected[i] == kPoison) {
-      if (got[i] != kPoison) throw std::runtime_error("ANE Edge0 wrote a masked or shared route");
-    } else uError.add(widenBfloat16(got[i]), widenBfloat16(expected[i]));
-  }
-  std::cout << "ANE Edge0 " << latent << " relative RMS D=" << dError.relative() << " U=" << uError.relative() << '\n';
-  require(dError.relative() < 0.03 && uError.relative() < 0.03, "ANE Edge0 differs from grouped Q8 Metal");
+    if (!scales) projector.packUWeights(jobs, w);
+    evaluate(uBinding);
+    projector.scatterU(jobs, u, kFirst, scales);
+    static_cast<void>(backend.submitCommandAsync(jobs.command()).wait());
+    require(handoff.finish().has_value() && projector.finite(), "ANE Edge0 evaluation failed");
+    Error dError, uError;
+    const auto *actualD = static_cast<float *>(d.contents()), *referenceD = static_cast<float *>(expectedD.contents());
+    for (uint32_t t = 0; t < kRows; ++t)
+      for (uint32_t g = 0; g < kGroups; ++g) {
+        // The grouped Metal reference computes only routed D rows; both ANE variants compute every row.
+        if (!scales && (g + t % kChunk + t / kChunk) % 5 == 0) continue;
+        for (uint32_t j = 0; j < latent; ++j) {
+          uint32_t i = (t * kGroups + g) * latent + j;
+          dError.add(actualD[i], referenceD[i]);
+        }
+      }
+    auto *got = static_cast<uint16_t *>(u.contents()), *expected = static_cast<uint16_t *>(expectedU.contents());
+    for (uint32_t i = 0; i < elements; ++i) {
+      if (expected[i] == kPoison) {
+        if (got[i] != kPoison) throw std::runtime_error("ANE Edge0 wrote a masked or shared route");
+      } else uError.add(widenBfloat16(got[i]), widenBfloat16(expected[i]));
+    }
+    std::cout << "ANE Edge0 " << latent << (scales ? " prepared vs dynamic" : " dynamic vs Metal")
+              << " relative RMS D=" << dError.relative() << " U=" << uError.relative() << '\n';
+    if (scales)
+      require(dError.relative() < 0.01 && uError.relative() < 0.01, "prepared ANE Edge0 differs from dynamic");
+    else
+      require(dError.relative() < 0.03 && uError.relative() < 0.03, "ANE Edge0 differs from grouped Q8 Metal");
+  };
+  run(projector.program(), projector.binding(false), projector.binding(true), {});
+  std::swap(d, expectedD);
+  std::swap(u, expectedU);
+  std::fill_n(static_cast<uint16_t *>(u.contents()), elements, kPoison);
+  std::fill_n(static_cast<float *>(d.contents()), d.sizeBytes() / 4, std::numeric_limits<float>::quiet_NaN());
+  std::vector<float> scales;
+  std::string mil = "program(1.3)\n{\n";
+  ane::Constants constants;
+  constants.reserve(2 * kGroups * kHidden * latent + 3 * ane::kConstantOffset);
+  projector.appendPrepared(mil, constants, backend, w, scales);
+  ane::Program prepared(mil + "}\n", constants.bytes(), {120s, {}});
+  auto sidecar = buffer(scales.size() * sizeof(float));
+  std::ranges::copy(scales, static_cast<float *>(sidecar.contents()));
+  // Another layer can overwrite both the dynamic weight surface and its scales before the prepared jobs.
+  std::fill_n(static_cast<uint8_t *>(w.u.contents()), bytes, 0);
+  metal::CommandGraph overwrite;
+  projector.packUWeights(overwrite, w);
+  static_cast<void>(backend.submitCommandAsync(overwrite.command()).wait());
+  w.d = w.u = {};
+  run(prepared, projector.bindPrepared(prepared, false), projector.bindPrepared(prepared, true), sidecar);
 
   metal::CommandGraph invalid;
   auto &chunk = *static_cast<Edge0Chunk *>(chunks[0].contents());

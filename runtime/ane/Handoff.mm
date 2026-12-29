@@ -37,11 +37,11 @@ struct Handoff::State final : std::enable_shared_from_this<State> {
   void raise() const {
     for (uint32_t lane = 0; lane < kLanes; ++lane) events[lane].signal(values[lane]);
   }
-  // Again every kRaiseInterval while a command holds jobs: a signal under way undoes a raise for good, and the GPU would
-  // wait for a job that never runs. Under `mutex`.
+  // A GPU signal can undo a raise even before the first prepared program finishes loading.
+  // Keep the command's waits released until finish() or cancel(). Under `mutex`.
   void keepRaised() {
     raise();
-    if (raising || jobs.empty()) return;
+    if (raising || (!hasEvents && jobs.empty())) return;
     raising = true;
     const std::weak_ptr<State> state = weak_from_this();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, std::chrono::nanoseconds(kRaiseInterval).count()),
@@ -120,6 +120,7 @@ struct Handoff::State final : std::enable_shared_from_this<State> {
   const AwakeClock::duration bound;
   // The highest value of each event allocated.
   std::array<uint64_t, kLanes> values{};
+  bool hasEvents = false;
   AwakeClock::time_point lastReport{};
   // The jobs of the command queued last, until finish() or cancel().
   std::unordered_map<uint64_t, Job> jobs;
@@ -157,6 +158,7 @@ const metal::SharedEvent &Handoff::event(uint32_t lane) const { return state_->e
 uint64_t Handoff::next(uint32_t lane) {
   std::lock_guard lock(state_->mutex);
   const uint64_t value = ++state_->values.at(lane);
+  state_->hasEvents = true;
   if (state_->retired) state_->events[lane].signal(value);
   return value;
 }
@@ -227,6 +229,8 @@ std::optional<Handoff::Ran> Handoff::finish() {
     ran->longest = std::max(ran->longest, job.ran);
   }
   state.jobs.clear();
+  // A retired split still submits GPU-only commands without allocating events.
+  if (std::exchange(state.hasEvents, false) && state.retired) return std::nullopt;
   return ran;
 }
 
@@ -235,6 +239,7 @@ void Handoff::cancel(std::string reason) {
   std::unique_lock lock(state.mutex);
   state.retire(std::move(reason));
   state.jobs.clear();
+  state.hasEvents = false;
   // Jobs may wait for a raise that was undone, as the GPU may.
   for (const auto end = AwakeClock::now() + state.bound; !state.outstanding.empty() && AwakeClock::now() < end;
        state.raise())

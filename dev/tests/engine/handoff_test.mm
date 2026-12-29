@@ -485,6 +485,19 @@ void lostRaises(MetalBackend &backend) {
     handoff.cancel("the command was not committed");
     require(handoff.idle() && agent.reported() == 1, "cancel() left a job waiting for a raise that was lost");
   }
+  {
+    ane::Handoff handoff(backend, kBound);
+    const MetalBuffer word = zeroed(backend);
+    const ComputeDispatch add = addition(word, one, one);
+    const uint64_t ready = handoff.next(), done = handoff.next();
+    const std::vector<EventStep> steps{{1, handoff.event(), ready, EventStep::Kind::Signal},
+                                       {1, handoff.event(), done, EventStep::Kind::Wait}};
+    const LostSignals lost(handoff.event(), kLost);
+    auto ticket = backend.submitCommandAsync(Command{{&add, 1}, steps});
+    handoff.retire("failed to load the first layer");
+    static_cast<void>(ticket.wait());
+    require(!handoff.finish() && backend.healthy(), "a missing first layer stalled the GPU or committed its output");
+  }
   std::cout << "PASS a raise that is lost comes again\n";
 }
 

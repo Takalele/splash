@@ -69,6 +69,9 @@ $T/ane-edge0 $(LIB)
 $T/ane-ffn $(LIB) faults
 $T/ane-ffn $(LIB) program
 $T/ane-program-faults $(LIB)
+$T/ane-constants $(LIB)
+$T/ane-layer-cache $(LIB)
+$T/ane-dense-prepared $(LIB)
 $(METAL_TEST_ENV) $T/gguf-moe $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gguf-moe-e512 $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gguf-moe $T/production-and-test.metallib chained-stress 1
@@ -252,6 +255,10 @@ $T/lora-peft: dev/tests/engine/lora_peft_test.mm $(LIB)
 $T/ane-ffn: dev/tests/engine/ane_ffn_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
 $T/ane-edge0: dev/tests/engine/ane_edge0_test.mm $(LIB)
 $T/ane-program-faults: dev/tests/engine/ane_program_faults_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
+$T/ane-constants: dev/tests/engine/ane_constants_test.mm $(LIB)
+$T/ane-layer-cache: dev/tests/engine/ane_layer_cache_test.mm $(LIB)
+$T/ane-dense-prepared: dev/tests/engine/ane_dense_prepared_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
+$T/ane-layer-queue: dev/tests/engine/ane_layer_queue_test.cpp
 $T/gguf-moe $T/gguf-moe-e512 $T/gguf-moe-sigmoid $T/gguf-moe-biased $T/gguf-moe-ungated: \
 	dev/tests/engine/gguf_moe_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT) $T/production-and-test.metallib
 # Qwen3.8-Flash-Next's 512 experts, 10 per token, of width 640.

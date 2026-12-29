@@ -4,6 +4,7 @@
 #include "Checked.hpp"
 #include "StderrLine.hpp"
 #include "Supervision.hpp"
+#include "ane/Constants.hpp"
 #include "metal/abi/AneFfn.h"
 #include "metal/abi/QuantFormat.h"
 #include "metal/abi/Trellis.h"
@@ -175,10 +176,6 @@ std::vector<uint8_t> rotationBlob(uint32_t channels, const std::array<float, ANE
   return ane::constantBlob(values);
 }
 
-std::string functionName(uint32_t channels, uint32_t rows) {
-  return "ffn" + std::to_string(channels) + "_" + std::to_string(rows);
-}
-
 std::string dimensions(uint64_t rows, uint64_t width) {
   return "[1, 1, " + std::to_string(rows) + ", " + std::to_string(width) + "]";
 }
@@ -219,6 +216,12 @@ std::vector<float> bf16Values(const metal::MetalBuffer &buffer, uint64_t count) 
 }
 
 } // namespace
+
+std::vector<uint8_t> AneFfn::rotation(uint32_t channels) { return rotationBlob(channels, rotationSigns()); }
+
+std::string AneFfn::functionName(uint32_t channels, uint32_t rows) {
+  return "ffn" + std::to_string(channels) + "_" + std::to_string(rows);
+}
 
 AneFfn::Planes::Planes(const Projection &projection) {
   const QuantizedSegment &segment = projection.blocks().segments.front();
@@ -365,7 +368,7 @@ std::vector<AneFfn::Input> AneFfn::programInputs(const Shape &shape, const Memor
 // group scales (upsampled via upsample_nearest_neighbor) and evaluate as two half-width matmuls. The output's last row
 // holds each token's intermediate scale, which the join multiplies in fp32 (ane_ffn_join).
 std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, const ane::Surface &output,
-                             uint32_t rows, bool blocks, Precision precision) {
+                             uint32_t rows, bool blocks, Precision precision, ane::Constants *constants) {
   const auto segmentCount = static_cast<uint32_t>(shape.inputSegments.size());
   const uint32_t channels = shape.ane;
   const bool int4 = precision == Precision::Int4;
@@ -377,6 +380,10 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
     line(tensor("fp16", height, width) + " " + name + " = " + expression);
   };
   for (const Input &input : inputs) {
+    if (constants && input.width) {
+      body += constants->tensor(input.name + "_t", *input.surfaces[0], input.rows, input.width);
+      continue;
+    }
     const uint32_t width = input.width ? input.width : rows;
     parameters +=
         (parameters.empty() ? "" : ", ") + input.surfaces[0]->bufferType(input.rows, width) + " " + input.name;
@@ -582,6 +589,18 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
   return "    func " + functionName(shape.ane, rows) + "<ios18>(" + parameters + ") {\n" + body + "    } -> (y);\n";
 }
 
+ane::Program::Binding AneFfn::bind(const ane::Program &program, uint32_t procedure, std::span<const Input> inputs,
+                                    uint32_t step, uint32_t set) const {
+  std::vector<ane::Surface> surfaces;
+  surfaces.reserve(inputs.size());
+  for (const std::string &name : program.inputs(procedure)) {
+    const auto input = std::ranges::find(inputs, name, &Input::name);
+    if (input == inputs.end()) throw ane::Refused("ANE FFN program has an unknown input " + name);
+    surfaces.push_back(*input->surfaces[input->width ? set : step]);
+  }
+  return program.bind(procedure, surfaces, memory_.steps[step].partial);
+}
+
 AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
                Shares shares, Rows rows, std::function<bool()> interrupted, std::optional<bool> blocks, End end,
                Precision precision)
@@ -611,6 +630,7 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
                const std::array<std::vector<uint32_t>, 2> &functionRows, std::optional<bool> blocks, End end,
                Precision precision)
     : backend_(backend), linear_(linear), end_(end), precision_(precision), hasTrellis_(anyTrellis(layers)),
+      blocks_(blocks.value_or(precision == Precision::Int4 || gateUpInBlocks(backend.capabilities().appleGpuFamily))),
       shape_(shapeOf(layers, shares.most())),
       stepRows_(functionRows[1].empty() ? kMaximumRows : functionRows[1].back()),
       rows_{shares.oneStep ? kMinimumRows : 0, shares.twoSteps ? kTwoStepRows : 0},
@@ -655,10 +675,7 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
     // Shares of the same channels share the functions of the same rows.
     for (const uint32_t rows : functionRows[kind])
       if (text.find(" " + functionName(share.shape.ane, rows) + "<") == std::string::npos)
-        text += function(
-            share.shape, inputs[kind], memory_.steps.front().partial, rows,
-            blocks.value_or(precision_ == Precision::Int4 || gateUpInBlocks(backend.capabilities().appleGpuFamily)),
-            precision_);
+        text += function(share.shape, inputs[kind], memory_.steps.front().partial, rows, blocks_, precision_);
   }
   program_ = std::make_unique<ane::Program>(text + "}\n", rotationBlob(shape_.ane, signs),
                                             ane::Program::Limits{kProgramLimit, std::move(interrupted)});
@@ -669,15 +686,8 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
       evaluation.rows = rows;
       const uint32_t procedure = program_->procedure(functionName(shares_[kind]->shape.ane, rows));
       for (uint32_t set = 0; set < 2; ++set)
-        for (uint32_t step = 0; step <= kind; ++step) {
-          std::vector<ane::Surface> surfaces;
-          for (const std::string &name : program_->inputs(procedure)) {
-            const auto input = std::ranges::find(inputs[kind], name, &Input::name);
-            if (input == inputs[kind].end()) throw std::logic_error("ANE FFN program has an unknown input " + name);
-            surfaces.push_back(*input->surfaces[input->width ? set : step]);
-          }
-          evaluation.bindings[set].push_back(program_->bind(procedure, surfaces, memory_.steps[step].partial));
-        }
+        for (uint32_t step = 0; step <= kind; ++step)
+          evaluation.bindings[set].push_back(bind(*program_, procedure, inputs[kind], step, set));
     }
   }
 
@@ -809,9 +819,8 @@ metal::MetalBuffer AneFfn::rowScales(const Share &share, uint32_t layer, Matrix 
 }
 
 // The ANE's channel units go in descending order (ane_ffn_descending), so any share's are the leading ones.
-void AneFfn::addWeights(metal::CommandGraph &graph, uint32_t layer, uint32_t set) const {
+void AneFfn::addWeights(metal::CommandGraph &graph, const Share &current, uint32_t layer, uint32_t set) const {
   const std::array<Planes, 3> &source = planes_.at(layer);
-  const Share &current = share();
   const Shape &channels = current.shape;
   const Weights &target = memory_.sets[set];
   const bool int4 = precision_ == Precision::Int4;
@@ -1056,6 +1065,7 @@ bool AneFfn::begin(Steps steps) {
   steps_ = steps;
   // A command committed but never finished failed on the GPU, and its evaluations with it.
   if (std::exchange(unfinished_, false)) {
+    if (prepared()) drainPrepared(false);
     handoff_.cancel("a command it split did not finish");
     warnStopped();
   }
@@ -1102,18 +1112,19 @@ AneFfn::Join &AneFfn::encode(metal::CommandGraph &graph, uint32_t layer, const P
   if (ane && found == current.evaluations.end())
     throw std::invalid_argument("ANE FFN has no function of the step's rows");
   const auto index = static_cast<uint32_t>(found - current.evaluations.begin());
-  if (layersStaged_ <= layer) addWeights(graph, layer, set);
+  if (prepared() && layer >= preparedCount_) throw ane::Refused("unprepared ANE FFN layer " + std::to_string(layer));
+  if (!prepared() && layersStaged_ <= layer) addWeights(graph, current, layer, set);
   addPack(graph, ffn.normalized, rows, step);
   const uint64_t ready = ane ? handoff_.next(step) : 0;
   if (ane) graph.signal(handoff_.event(step), ready);
   const GpuPart &part = current.layers[layer];
   linear_.addSwiGlu(graph, {&part.gate, &part.up, &part.down}, ffn, residual, output, rows);
   // The next layer's weights go into the set of the layer before, whose steps have all joined by the last step's add.
-  const bool stages = (again || steps_ == Steps::One) && layer + 1 < planes_.size();
-  if (stages) addWeights(graph, layer + 1, set ^ 1);
+  const bool stages = !prepared() && (again || steps_ == Steps::One) && layer + 1 < planes_.size();
+  if (stages) addWeights(graph, current, layer + 1, set ^ 1);
   layersStaged_ = layer + 1 + stages;
   const uint64_t done = ane ? handoff_.next(step) : 0;
-  if (ane) jobs_.push_back({index, set, step, ready, done});
+  if (ane) jobs_.push_back({index, layer, step, ready, done});
   layersAdded_ = layer + 1;
   return pending_[step].emplace(Join{std::move(output), rows, done});
 }
@@ -1136,7 +1147,7 @@ metal::CommandTicket AneFfn::commit(const metal::CommandGraph &graph, metal::Com
   if (jobs_.size() > kMostInFlight)
     throw std::logic_error("ANE FFN command queues " + std::to_string(jobs_.size()) +
                            " evaluations, more than the Neural Engine holds in flight");
-  const std::vector<Job> jobs = std::exchange(jobs_, {});
+  std::vector<Job> jobs = std::exchange(jobs_, {});
   unfinished_ = !jobs.empty();
   committedLayers_ = jobs.empty() ? 0 : layersAdded_;
   committedEvaluations_ = static_cast<uint32_t>(jobs.size());
@@ -1159,7 +1170,14 @@ metal::CommandTicket AneFfn::commit(const metal::CommandGraph &graph, metal::Com
     throw;
   }
   // After the submission, so that the GPU's first work overlaps the Neural Engine's power-on after an idle.
-  for (const Job &job : jobs) queue(job);
+  try {
+    if (prepared() && !jobs.empty()) queuePrepared(std::move(jobs));
+    else for (const Job &job : jobs) queue(job);
+  } catch (const std::exception &error) {
+    // Metal is waiting already; retirement raises the waits and finish() discards the command.
+    handoff_.retire(std::string("its evaluations could not be queued: ") + error.what());
+    if (prepared()) drainPrepared(false);
+  }
   return ticket;
 }
 
@@ -1208,6 +1226,8 @@ bool AneFfn::finish(const metal::CommandTiming &timing) {
 std::optional<ane::Handoff::Ran> AneFfn::completed() {
   unfinished_ = false;
   std::optional<ane::Handoff::Ran> ran = handoff_.finish();
+  if (prepared()) drainPrepared(ran.has_value() && !handoff_.retired());
+  if (committedLayers_ && handoff_.retired()) ran.reset();
   if (std::exchange(*static_cast<uint32_t *>(memory_.status.contents()), 0u) && ran) {
     handoff_.retire("the Neural Engine's output or its scales were not finite");
     ran.reset();
@@ -1220,6 +1240,7 @@ bool AneFfn::release() {
     throw std::logic_error("ANE FFN split released while a command it encoded is unfinished");
   if (released_ || (handoff_.retired() && !handoff_.idle())) return false;
   try {
+    if (prepared()) restPrepared();
     program_->unload({kReloadLimit, {}});
   } catch (const std::exception &error) {
     handoff_.retire(std::string("its program did not unload: ") + error.what());
@@ -1256,7 +1277,7 @@ void AneFfn::warnStopped() {
 }
 
 void AneFfn::queue(const Job &job) {
-  const ane::Program::Binding &binding = share().evaluations.at(job.evaluation).bindings.at(job.set).at(job.step);
+  const ane::Program::Binding &binding = share().evaluations.at(job.evaluation).bindings.at(job.layer & 1).at(job.step);
   handoff_.queue(
       job.ready, job.done,
       [&](const metal::SharedEvent &event, uint64_t wait, uint64_t signal, ane::Handoff::Report report) {
@@ -1275,7 +1296,7 @@ void AneFfn::fillNormalized(const metal::MetalBuffer &normalized) {
 }
 
 AneFfn::Verified AneFfn::verify(std::span<const SwiGluProjections> layers, const PrefillFfnBuffers &ffn,
-                                const std::array<metal::MetalBuffer, 2> &hidden) {
+                                const std::array<metal::MetalBuffer, 2> &hidden, uint32_t timingRuns) {
   if (layers.size() != planes_.size() || layers.front().gate->outputSize != shape_.intermediate)
     throw std::invalid_argument("ANE FFN split verified on other layers than its own");
   if (handoff_.retired()) throw std::runtime_error("ANE FFN split stopped (" + handoff_.reason() + ")");
@@ -1312,7 +1333,8 @@ AneFfn::Verified AneFfn::verify(std::span<const SwiGluProjections> layers, const
     return bf16Values(hidden[count & 1], uint64_t{rows} * shape_.hidden);
   };
   // For every function, the split's difference from the GPU alone against what the ANE adds over the GPU's part.
-  const uint32_t count = std::min<uint32_t>(2, shape_.layers);
+  const uint32_t available = prepared() ? preparedCount_ : shape_.layers;
+  const uint32_t count = std::min<uint32_t>(2, available);
   const std::vector<float> gpu = forward(Way::Gpu, count, stepRows_, Steps::One);
   for (const Steps steps : {Steps::One, Steps::Two}) {
     if (!shares_[static_cast<size_t>(steps)]) continue;
@@ -1337,6 +1359,7 @@ AneFfn::Verified AneFfn::verify(std::span<const SwiGluProjections> layers, const
       verified.error = std::max(verified.error, error);
     }
   }
+  if (timingRuns) timeFullChunk(verified, layers.first(std::min(4u, available)), ffn, hidden, timingRuns);
   return verified;
 }
 

@@ -310,6 +310,8 @@ private:
   std::string mixerCalibrationKey_;
   std::optional<uint32_t> mixerOutputRows_;
   uint32_t mixerColumns_ = 0;
+  std::string programKey_;
+  std::string programMode_;
   ops::AneFfn::Precision aneFfnWeights_ = ops::AneFfn::Precision::Int8;
   kv::Format kvFormat_;
   std::string buildId_;

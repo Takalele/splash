@@ -457,6 +457,7 @@ struct MoeBuffers final {
   // When true, the GPU skips the shared expert tiles and routes (the Neural Engine computes and joins them).
   bool skipShared = false;
   AneMoe *aneEdge0 = nullptr;
+  uint32_t edge0Layer = 0;
   uint32_t futureMixers = 0;
 };
 

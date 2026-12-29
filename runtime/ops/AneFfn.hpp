@@ -15,7 +15,12 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
+
+namespace splash::ane {
+class Constants;
+}
 
 namespace splash::ops {
 
@@ -71,6 +76,7 @@ public:
   AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
          Shares shares, Rows rows, std::function<bool()> interrupted, std::optional<bool> blocks = std::nullopt,
          End end = End::Residual, Precision precision = Precision::Int8);
+  ~AneFfn();
   AneFfn(const AneFfn &) = delete;
   AneFfn &operator=(const AneFfn &) = delete;
 
@@ -86,6 +92,8 @@ public:
   [[nodiscard]] static uint32_t limitedUnits(uint32_t units) noexcept;
   [[nodiscard]] static uint64_t plannedBytes(std::span<const SwiGluProjections> layers, Shares shares,
                                              End end = End::Residual, Precision precision = Precision::Int8);
+  // Extra space over plannedBytes() for the resident window and compilation of INT8 layer programs.
+  [[nodiscard]] static uint64_t preparedBytes(std::span<const SwiGluProjections> layers, Shares shares);
   // The functions' rows, ascending, by kind of command; splits of the same shares run the same program.
   [[nodiscard]] static std::array<std::vector<uint32_t>, 2> programRows(Shares shares);
   // Tells calibrations apart by the layers' shapes and formats, by the Int8Activations of `linear`, and by `precision`.
@@ -98,6 +106,7 @@ public:
   [[nodiscard]] uint64_t allocatedBytes() const noexcept { return allocatedBytes_; }
   [[nodiscard]] uint32_t minimumRows() const noexcept;
   [[nodiscard]] const Rows &rows() const noexcept { return rows_; }
+  [[nodiscard]] const ane_ffn::Breaker &breaker() const noexcept { return breaker_; }
   // Throws std::invalid_argument for rows its shares and functions do not hold.
   void setRows(Rows rows);
   // Until this is called, losing to the GPU alone neither pauses nor stops the split.
@@ -105,6 +114,12 @@ public:
     breaker_ = std::move(breaker);
     pause_ = ane_ffn::Pause(pause);
   }
+
+  // Prepare a prefix for verification, then extend it before serving. Only prepared layers may be added until
+  // dropPrepared() switches back to the dynamic program. No command may be in flight during a change.
+  [[nodiscard]] bool prepared() const noexcept { return preparedCount_ != 0; }
+  void prepareLayers(std::string_view identity, uint32_t count, const std::function<bool()> &interrupted);
+  void dropPrepared();
 
   // Over the commands finish() found split; the milliseconds are the Neural Engine's.
   struct Served final {
@@ -116,11 +131,14 @@ public:
   // The functions' largest error, and the milliseconds they took the Neural Engine.
   struct Verified final {
     double error = 0.0, milliseconds = 0.0;
+    // Only with timingRuns: median wall milliseconds per FFN layer at kMaximumRows, including both pipelined steps.
+    double gpuMilliseconds = 0.0, splitMilliseconds = 0.0;
   };
-  // Checks every function against the GPU alone, overwriting `ffn` and `hidden`.
+  // Checks every function on the first two layers against the GPU alone, overwriting `ffn` and `hidden`.
+  // Optionally times a full chunk on the first four, without mixer or post norm. Both stop at the available prefix.
   // Throws ane::Refused, which stops the split, if an error passes its bound or the ANE's work fails.
   [[nodiscard]] Verified verify(std::span<const SwiGluProjections> layers, const PrefillFfnBuffers &ffn,
-                                const std::array<metal::MetalBuffer, 2> &hidden);
+                                const std::array<metal::MetalBuffer, 2> &hidden, uint32_t timingRuns = 0);
 
   // False while the split pauses and once it stopped.
   [[nodiscard]] bool splits(uint32_t rows) const;
@@ -203,7 +221,7 @@ private:
   };
   // Starts once the event reaches `ready`, and raises it to `done`.
   struct Job final {
-    uint32_t evaluation, set, step;
+    uint32_t evaluation, layer, step;
     uint64_t ready, done;
   };
   // `done` is none for the GPU's part alone; `residual` is the post norm's, where there is one.
@@ -234,18 +252,28 @@ private:
                                        Precision precision, MakeBuffer &&buffer, MakeSurface &&surface);
   [[nodiscard]] static uint64_t rowScaleBytes(const Shape &shape);
   [[nodiscard]] static std::vector<Input> programInputs(const Shape &shape, const Memory &memory, Precision precision);
+  [[nodiscard]] static std::vector<uint8_t> rotation(uint32_t channels);
+  [[nodiscard]] static std::string functionName(uint32_t channels, uint32_t rows);
   [[nodiscard]] static std::string function(const Shape &shape, std::span<const Input> inputs,
                                             const ane::Surface &output, uint32_t rows, bool blocks,
-                                            Precision precision);
+                                            Precision precision, ane::Constants *constants = nullptr);
+  [[nodiscard]] ane::Program::Binding bind(const ane::Program &program, uint32_t procedure,
+                                           std::span<const Input> inputs, uint32_t step, uint32_t set) const;
   [[nodiscard]] const Share &share() const;
   // The same values each time, of a normalized row's magnitude.
   static void fillNormalized(const metal::MetalBuffer &normalized);
   Join &encode(metal::CommandGraph &graph, uint32_t layer, const PrefillFfnBuffers &ffn, metal::MetalBuffer residual,
                metal::MetalBuffer output, uint32_t rows, Parts parts);
   void addPack(metal::CommandGraph &graph, const metal::MetalBuffer &normalized, uint32_t rows, uint32_t step) const;
-  void addWeights(metal::CommandGraph &graph, uint32_t layer, uint32_t set) const;
+  void addWeights(metal::CommandGraph &graph, const Share &current, uint32_t layer, uint32_t set) const;
   [[nodiscard]] metal::MetalBuffer rowScales(const Share &share, uint32_t layer, Matrix matrix) const;
   void queue(const Job &job);
+  struct Prepared;
+  void queuePrepared(std::vector<Job> jobs);
+  void drainPrepared(bool success);
+  void restPrepared();
+  void timeFullChunk(Verified &verified, std::span<const SwiGluProjections> layers, const PrefillFfnBuffers &ffn,
+                     const std::array<metal::MetalBuffer, 2> &hidden, uint32_t runs);
   // finish() without its log line and judgment; none if the command failed, which stops the split.
   [[nodiscard]] std::optional<ane::Handoff::Ran> completed();
   void warnStopped();
@@ -255,6 +283,7 @@ private:
   End end_;
   Precision precision_;
   bool hasTrellis_ = false;
+  bool blocks_;
   // Of the most units of the shares.
   Shape shape_;
   uint32_t stepRows_;
@@ -264,6 +293,8 @@ private:
   std::unique_ptr<ane::Program> program_;
   // None for a kind the split takes none of.
   std::array<std::optional<Share>, 2> shares_;
+  std::shared_ptr<Prepared> prepared_;
+  uint32_t preparedCount_ = 0;
   Steps steps_ = Steps::One;
   // Of the command being encoded; `pending_` holds each step's add until join() encodes it.
   std::vector<Job> jobs_;

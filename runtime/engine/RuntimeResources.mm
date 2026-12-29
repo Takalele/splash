@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <iomanip>
 #include <limits>
 #include <optional>
@@ -27,6 +28,28 @@
 
 namespace splash::engine {
 namespace {
+
+std::string programMode(const std::string &key, bool recalibrate, bool edge0 = false) {
+  const char *setting = edge0 ? std::getenv("SPLASH_EDGE0_ANE") : nullptr;
+  if (!setting) setting = std::getenv("SPLASH_ANE_PROGRAMS");
+  const std::string mode = setting ? setting : "auto";
+  if (mode == "prepared" || mode == "dynamic") return mode;
+  if (mode != "auto") throw std::invalid_argument("ANE program mode must be auto, prepared or dynamic");
+  if (!recalibrate) {
+    if (const auto saved = ane::recall(key)) {
+      if (*saved == "prepared") return "calibrated";
+      if (*saved == "dynamic" || *saved == "gpu") return *saved;
+    }
+  }
+  // Compiled ANE artifacts live in a separate system cache. Their size is not included in the weight blobs.
+  std::error_code error;
+  const auto free = std::filesystem::space(ane::cacheDirectory(), error);
+  if (error || free.available < (uint64_t{64} << 30)) {
+    logLine("Skipping automatic ANE layer preparation: the local cache needs 64 GiB of free space.");
+    return "dynamic";
+  }
+  return mode;
+}
 
 uint8_t hexNibble(char value) {
   if (value >= '0' && value <= '9') {
@@ -625,12 +648,67 @@ void RuntimeResources::finishAneFfn(double prefillMilliseconds, model::RuntimeMo
         ane::remember(mixerCalibrationKey_, std::to_string(rows) + " " + std::to_string(split->mixerWidth()));
       else logLine("Mixer output calibration: ", rows ? "overlap" : "GPU", ", gate ", split->mixerWidth(), "/",
                    width, " columns (cached).");
+      if (split->canPrepare() && preparesLayers(programMode_)) {
+        const bool compare = programMode_ == "auto";
+        const uint32_t sample = std::min<size_t>(5, moeLayers.size());
+        // Sample both the D/U-eligible shape and the common large prompt. Each run includes
+        // program loads, GPU packing, event handoffs and expert reads; compilation is setup only.
+        const auto timing = [&] {
+          double total = 0;
+          for (uint32_t count : {ops::AneMoe::kMinimumRows, ops::AneMoe::kMaximumRows}) {
+            if (count > memoryPlan_.maximumContextTokens()) continue;
+            const auto time = [&] { return runtime.timeMixerOutputs(count, false); };
+            static_cast<void>(time());
+            std::array<double, 3> samples{time(), time(), time()};
+            std::ranges::sort(samples);
+            total += samples[1];
+          }
+          return total;
+        };
+        double gpu = 0, dynamic = 0;
+        if (compare) {
+          runtime.setAneMoe(nullptr, 0);
+          gpu = timing();
+          runtime.setAneMoe(split.get(), rows);
+          dynamic = timing();
+        }
+        try {
+          const std::string identity = cacheIdentity_.modelLayoutSha256 + " " + buildId_;
+          split->prepareLayers(moeLayers, identity, compare ? sample : moeLayers.size(), cancelled_);
+          error = std::max(error, split->verify(moeLayers));
+          if (compare) {
+            const double prepared = timing();
+            const bool usePrepared = prepared < 0.99 * std::min(gpu, dynamic);
+            const bool useGpu = !usePrepared && gpu < 0.99 * dynamic;
+            const char *winner = usePrepared ? "prepared" : useGpu ? "gpu" : "dynamic";
+            logLine("MoE prefill calibration: GPU ", gpu, " ms, dynamic ", dynamic, " ms, prepared ",
+                    prepared, " ms; using ", winner, ".");
+            if (usePrepared) {
+              split->prepareLayers(moeLayers, identity, moeLayers.size(), cancelled_);
+              error = std::max(error, split->verify(moeLayers));
+            } else {
+              split->dropPrepared();
+            }
+            ane::remember(programKey_, winner);
+            if (useGpu) {
+              runtime.setAneMoe(nullptr, 0);
+              aneFfnOutcome_.kind = AneFfnOutcome::Kind::Unavailable;
+              aneFfnOutcome_.reason = "GPU prefill won the MoE calibration";
+              return;
+            }
+          }
+        } catch (const std::exception &error) {
+          if ((cancelled_ && cancelled_()) || !backend_->healthy() || split->retired()) throw;
+          split->dropPrepared();
+          logWarning("Prepared MoE programs unavailable: ", error.what(), "; using dynamic ANE.");
+        }
+      }
       aneMoe_ = std::move(split);
       aneFfnOutcome_.kind = AneFfnOutcome::Kind::Split;
       aneFfnOutcome_.reason.clear();
       logLine("Neural Engine MoE prefill split: mixer gate (", aneMoe_->mixerWidth(), " ch) + shared expert (",
               aneMoe_->sharedIntermediate(), " ch)", aneMoe_->edge0() ? " + Edge0 grouped D/U" : "",
-              " in ", ops::AneFfn::precisionName(aneFfnWeights_),
+              aneMoe_->prepared() ? " with prepared weights in " : " in ", ops::AneFfn::precisionName(aneFfnWeights_),
               " on chunks of ", aneMoe_->minimumRows(), "+ rows (", std::fixed, std::setprecision(1),
               double(aneMoe_->allocatedBytes()) / double(kMiB), " MiB, error ", std::setprecision(2),
               100.0 * error, "%, set up in ", millisecondsSince(started) / 1000.0, " s).");
@@ -648,9 +726,23 @@ void RuntimeResources::finishAneFfn(double prefillMilliseconds, model::RuntimeMo
   timing.cancelled = cancelled_;
   timing.buffers = [&runtime](const AneFfnTiming::Use &use) { runtime.withPrefillFfn(use); };
   timing.weights = aneFfnWeights_;
-  AneFfnFinished finished =
-      engine::finishAneFfn(aneFfnModel(*backend_, model_, operators_, kvFormat_, buildId_, std::move(timing)),
-                           *aneFfnPending_, prefillMilliseconds, cancelled_);
+  const auto dense = aneFfnModel(*backend_, model_, operators_, kvFormat_, buildId_, timing);
+  AneFfnFinished finished = engine::finishAneFfn(dense, *aneFfnPending_, prefillMilliseconds, cancelled_);
+  const auto prefill = [&](ops::AneFfn *split) {
+    const KvPool::RunwayHold hold(*kvPool_);
+    runtime.setAneFfn(split);
+    try {
+      const auto result = runtime.warmupPrefill(ops::AneFfn::kMaximumRows);
+      runtime.setAneFfn(nullptr);
+      if (split && split->retired()) throw ane::Refused(split->reason());
+      return ops::ane_ffn::usable(1000 * result.wallSeconds);
+    } catch (...) {
+      runtime.setAneFfn(nullptr);
+      throw;
+    }
+  };
+  selectDensePrograms(finished, dense, *aneFfnPending_, model_, timing, cacheIdentity_.modelLayoutSha256 + " " + buildId_,
+                      programMode_, programKey_, prefill);
   aneFfnPending_.reset();
   aneFfn_ = std::move(finished.split);
   aneFfnOutcome_ = std::move(finished.outcome);
@@ -1019,7 +1111,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     const model::ExpertStoreStats stats = store->stats();
     weights.hostHeldBackBytes = stats.chargedBytes - (stats.liveBytes - stats.loanBytes);
   }
-  const AneFfnModel splitModel =
+  AneFfnModel splitModel =
       aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId,
                   {config.cancelled, {}, config.aneFfn.weights});
   reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr);
@@ -1076,7 +1168,37 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         requestedContextTokens ? RequestedContext{.tokens = requestedContextTokens}
                                : RequestedContext{.tokens = config.relaunchContext,
                                                   .relaunch = config.relaunchContext != 0};
-    AneFfnStart aneFfn = startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
+    std::string programKey, mode;
+    const auto &target = loaded.descriptor.target;
+    if (splitModel.plannedBytes && config.aneFfn.enabled && !config.aneFfn.given &&
+        config.aneFfn.weights == ops::AneFfn::Precision::Int8 &&
+        (std::holds_alternative<model::Qwen3_8Layout>(target) || std::holds_alternative<model::MuseGlimmerLayout>(target))) {
+      std::ostringstream key;
+      key << "prepared-dense-3 " << cacheIdentity.modelLayoutSha256 << ' ' << config.buildId << ' '
+          << backend->capabilities().deviceName << ' ' << [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String
+          << ' ' << static_cast<int>(cacheIdentity.activations) << ' ' << config.lanes << ' ' << requestedContextTokens
+          << ' ' << config.maximumMemoryBytes;
+      programKey = key.str();
+      mode = programMode(programKey, config.aneFfn.recalibrate);
+      if (preparesLayers(mode)) {
+        const auto layers = model::aneFfnLayers(loaded);
+        const uint32_t most = ops::AneFfn::limitedUnits(splitModel.units);
+        const uint64_t extra = ops::AneFfn::preparedBytes(layers, {most, most});
+        const auto plan = planMemory(splitModel.plannedBytes(most) + extra);
+        const uint32_t required = asked ? asked : std::min(kResidentAllowanceTokens, memoryPlan.maximumContextTokens());
+        if (plan.plan && plan.plan->maximumContextTokens() >= required) {
+          splitModel.plannedBytes = [dynamic = splitModel.plannedBytes, extra](uint32_t units) {
+            return dynamic(units) + extra;
+          };
+        } else {
+          mode = "dynamic";
+          logLine("Dense ANE: keeping dynamic weights to preserve the context budget.");
+        }
+      }
+    }
+    auto setting = config.aneFfn;
+    if (mode == "gpu") setting.enabled = false;
+    AneFfnStart aneFfn = startAneFfn(splitModel, setting, splitContext, planMemory, config.cancelled);
     bool aneMoePlanned = false;
     std::string mixerKey;
     std::optional<uint32_t> outputRows;
@@ -1110,19 +1232,34 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
             }
           }
         }
+        if (config.aneFfn.weights == ops::AneFfn::Precision::Int8 &&
+            memoryPlan.maximumContextTokens() >= ops::AneMoe::kMinimumRows) {
+          const bool edge0 = moeLayers.front().edge0 != nullptr;
+          programKey = (edge0 ? "prepared-edge0-1 " : "prepared-moe-1 ") + mixerKey;
+          mode = programMode(programKey, config.aneFfn.recalibrate, edge0);
+        }
         const auto plan = [&] {
           planMixerOutputs = outputRows != 0;
           if (!planMixerOutputs)
             for (auto &layer : moeLayers) layer.mixerOutput = nullptr;
-          return planMemory(ops::AneMoe::plannedBytes(moeLayers, config.aneFfn.weights));
+          const uint64_t extra = preparesLayers(mode) ? ops::AneMoe::preparedBytes(moeLayers) : 0;
+          return planMemory(ops::AneMoe::plannedBytes(moeLayers, config.aneFfn.weights) + extra);
         };
         auto moePlan = plan();
         const uint32_t required = asked ? asked : std::min(kResidentAllowanceTokens, memoryPlan.maximumContextTokens());
+        if (preparesLayers(mode) && (!moePlan.plan || moePlan.plan->maximumContextTokens() < required)) {
+          logLine("MoE ANE: keeping dynamic weights to preserve the context budget.");
+          mode = "dynamic";
+          moePlan = plan();
+        }
         if (planMixerOutputs && (!moePlan.plan || moePlan.plan->maximumContextTokens() < required)) {
           outputRows = 0;
           moePlan = plan();
         }
-        if (moePlan.plan && moePlan.plan->maximumContextTokens() >= required) {
+        if (mode == "gpu") {
+          aneFfn.outcome.reason = "GPU prefill won the MoE calibration";
+          logLine("MoE prefill: GPU (cached).");
+        } else if (moePlan.plan && moePlan.plan->maximumContextTokens() >= required) {
           aneFfn.plan = std::move(*moePlan.plan);
           aneFfn.outcome.context = aneFfn.plan->maximumContextTokens();
           aneMoePlanned = true;
@@ -1162,6 +1299,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     result->mixerCalibrationKey_ = std::move(mixerKey);
     result->mixerOutputRows_ = outputRows;
     result->mixerColumns_ = gateColumns;
+    result->programKey_ = std::move(programKey);
+    result->programMode_ = std::move(mode);
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {

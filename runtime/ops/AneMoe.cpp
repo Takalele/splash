@@ -1,4 +1,5 @@
 #include "ops/AneMoe.hpp"
+#include "ane/Constants.hpp"
 
 #include "Bfloat16.hpp"
 #include "Checked.hpp"
@@ -156,15 +157,6 @@ std::string mixerFuncName(uint32_t rows) { return "mix_" + std::to_string(rows);
 std::string sharedFuncName(uint32_t rows) { return "shr_" + std::to_string(rows); }
 std::string outputFuncName(uint32_t rows) { return "out_" + std::to_string(rows); }
 
-std::vector<float> bf16Values(const metal::MetalBuffer &buffer, uint64_t count) {
-  const auto *bits = static_cast<const uint16_t *>(buffer.contents());
-  if (!bits || buffer.sizeBytes() < count * sizeof(uint16_t))
-    throw std::invalid_argument("ANE MoE check reads rows the CPU cannot");
-  std::vector<float> values(count);
-  for (uint64_t i = 0; i < count; ++i) values[i] = widenBfloat16(bits[i]);
-  return values;
-}
-
 void fillNormalized(const metal::MetalBuffer &normalized) {
   auto *bits = static_cast<uint16_t *>(normalized.contents());
   if (!bits) throw std::invalid_argument("ANE MoE check writes rows the CPU cannot");
@@ -222,6 +214,7 @@ AneMoe::Shape AneMoe::shapeOf(std::span<const AneMoeLayer> layers, uint32_t gate
     throw std::invalid_argument("invalid ANE mixer gate column count");
   shape.sharedIntermediate = layers.front().sharedGate->outputSize;
   shape.layers = static_cast<uint32_t>(layers.size());
+  shape.edge0Latent = layers.front().edge0Latent;
   shape.inputSegments = segments(shape.hidden);
   shape.downSegments = segments(shape.sharedIntermediate);
   if (anyTrellis(layers))
@@ -434,8 +427,10 @@ void emitSliceRows(std::string &body, const char *type, const std::string &name,
 
 } // namespace
 
+std::vector<uint8_t> AneMoe::rotation(uint32_t channels) { return rotationBlob128(channels, rotationSigns()); }
+
 std::string AneMoe::mixerFunction(const Shape &shape, std::span<const Input> inputs, const ane::Surface &output,
-                                  uint32_t rows, Precision precision) {
+                                  uint32_t rows, Precision precision, ane::Constants *constants) {
   const bool int4 = precision == Precision::Int4;
   const std::string unit = fp16(1.0 / ANE_FFN_INT8_UNIT);
   std::string parameters, body;
@@ -444,6 +439,10 @@ std::string AneMoe::mixerFunction(const Shape &shape, std::span<const Input> inp
     line(tensor("fp16", h, w) + " " + name + " = " + expr);
   };
   for (const Input &input : inputs) {
+    if (constants && input.width) {
+      body += constants->tensor(input.name + "_t", *input.surfaces[0], input.rows, input.width);
+      continue;
+    }
     const uint32_t width = input.width ? input.width : rows;
     parameters +=
         (parameters.empty() ? "" : ", ") + input.surfaces[0]->bufferType(input.rows, width) + " " + input.name;
@@ -480,7 +479,7 @@ std::string AneMoe::mixerFunction(const Shape &shape, std::span<const Input> inp
 }
 
 std::string AneMoe::sharedFunction(const Shape &shape, std::span<const Input> inputs, const ane::Surface &output,
-                                   uint32_t rows, Precision precision) {
+                                   uint32_t rows, Precision precision, ane::Constants *constants) {
   const bool int4 = precision == Precision::Int4;
   const uint32_t channels = shape.sharedIntermediate;
   const std::string unit = fp16(1.0 / ANE_FFN_INT8_UNIT);
@@ -490,6 +489,10 @@ std::string AneMoe::sharedFunction(const Shape &shape, std::span<const Input> in
     line(tensor("fp16", h, w) + " " + name + " = " + expr);
   };
   for (const Input &input : inputs) {
+    if (constants && input.width) {
+      body += constants->tensor(input.name + "_t", *input.surfaces[0], input.rows, input.width);
+      continue;
+    }
     const uint32_t width = input.width ? input.width : rows;
     parameters +=
         (parameters.empty() ? "" : ", ") + input.surfaces[0]->bufferType(input.rows, width) + " " + input.name;
@@ -575,6 +578,20 @@ std::string AneMoe::sharedFunction(const Shape &shape, std::span<const Input> in
        " y = tensor_to_tensor_buffer<ios17>(input = yt, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), "
        "strides = tensor<int64, [4]>(" + output.strides(shape.hidden + 1) + "))");
   return "    func " + sharedFuncName(rows) + "<ios18>(" + parameters + ") {\n" + body + "    } -> (y);\n";
+}
+
+ane::Program::Binding AneMoe::bind(const ane::Program &program, uint32_t proc, std::span<const Input> inputs,
+                                    const ane::Surface &output, uint32_t set) {
+  const auto &symbols = program.inputs(proc);
+  if (symbols.size() != inputs.size()) throw ane::Refused("unexpected ANE MoE input count");
+  std::vector<ane::Surface> surfaces;
+  surfaces.reserve(symbols.size());
+  for (const std::string &sym : symbols) {
+    const auto found = std::ranges::find(inputs, sym, &Input::name);
+    if (found == inputs.end()) throw ane::Refused("unknown ANE MoE input " + sym);
+    surfaces.push_back(*found->surfaces[set]);
+  }
+  return program.bind(proc, surfaces, output);
 }
 
 AneMoe::AneMoe(metal::MetalBackend &backend, const Linear &linear, std::span<const AneMoeLayer> layers,
@@ -669,16 +686,7 @@ AneMoe::AneMoe(metal::MetalBackend &backend, const Linear &linear, std::span<con
   const auto bindList = [&](const std::string &name, const std::vector<Input> &inDesc, const ane::Surface &outSurf,
                             uint32_t rows) {
     const uint32_t proc = program_->procedure(name);
-    const auto bindSet = [&](uint32_t set) {
-      std::vector<ane::Surface> surfaces;
-      for (const std::string &sym : program_->inputs(proc)) {
-        const auto found = std::ranges::find(inDesc, sym, &Input::name);
-        if (found == inDesc.end()) throw std::logic_error("ANE MoE program has unknown input " + sym);
-        surfaces.push_back(*found->surfaces[found->width ? set : 0]);
-      }
-      return program_->bind(proc, surfaces, outSurf);
-    };
-    return Evaluation{rows, {bindSet(0), bindSet(1)}};
+    return Evaluation{rows, {bind(*program_, proc, inDesc, outSurf, 0), bind(*program_, proc, inDesc, outSurf, 1)}};
   };
   for (const uint32_t rows : buckets) {
     mixerEvals_.push_back(bindList(mixerFuncName(rows), mixIn, memory_.mixerPartial, rows));
@@ -1005,6 +1013,7 @@ uint32_t AneMoe::bucketIndex(uint32_t rows) const {
 
 bool AneMoe::begin() {
   if (std::exchange(unfinished_, false)) {
+    if (prepared_) drainPrepared(false);
     handoff_.cancel("a command it split did not finish");
     warnStopped();
   }
@@ -1016,15 +1025,18 @@ bool AneMoe::begin() {
   outputStagedLayer_ = ~0u;
   outputJobs_ = pendingOutputs_ = 0;
   committedEvaluations_ = 0;
+  lastPreparedLayer_ = 0;
   return !handoff_.retired();
 }
 
 void AneMoe::addMixer(metal::CommandGraph &graph, uint32_t layer, const metal::MetalBuffer &normalized,
                       const metal::MetalBuffer &output, uint32_t rows, const LinearScratch &linearScratch,
                       PreparedInput prepared) {
+  if (pendingSharedDone_) throw std::logic_error("ANE MoE mixer launched before shared expert join");
+  if (prepared_) requirePrepared(layer);
   const LayerData &data = layers_.at(layer);
   const uint32_t set = layer & 1u, bucket = bucketIndex(rows);
-  if (mixerStagedLayer_[set] != layer) {
+  if (!prepared_ && mixerStagedLayer_[set] != layer) {
     stageMixer(graph, layer, set);
     mixerStagedLayer_[set] = layer;
   }
@@ -1038,12 +1050,12 @@ void AneMoe::addMixer(metal::CommandGraph &graph, uint32_t layer, const metal::M
                .scratch = linearScratch,
                .prepared = prepared.layout == gpuPlan.input() ? std::move(prepared) : PreparedInput{}},
               data.gpuMixer, gpuPlan);
-  if (layer + 1 < shape_.layers && mixerStagedLayer_[set ^ 1u] != layer + 1) {
+  if (!prepared_ && layer + 1 < shape_.layers && mixerStagedLayer_[set ^ 1u] != layer + 1) {
     stageMixer(graph, layer + 1, set ^ 1u);
     mixerStagedLayer_[set ^ 1u] = layer + 1;
   }
   const uint64_t done = handoff_.next(0);
-  jobs_.push_back({program_.get(), &mixerEvals_.at(bucket).bindings.at(set), ready, done});
+  jobs_.push_back({program_.get(), &mixerEvals_.at(bucket).bindings.at(set), ready, done, 0, layer, Operation::Mixer, rows});
   graph.wait(handoff_.event(0), done);
   const uint32_t tiles = (rows + ANE_FFN_TILE - 1) / ANE_FFN_TILE;
   graph.add("ane_moe_write_mixer",
@@ -1122,8 +1134,9 @@ void AneMoe::joinOutput(metal::CommandGraph &graph, const metal::MetalBuffer &pr
 void AneMoe::addShared(metal::CommandGraph &graph, uint32_t layer, const metal::MetalBuffer &normalized,
                        uint32_t rows) {
   if (pendingSharedDone_) throw std::logic_error("ANE MoE shared expert launched before previous join");
+  if (prepared_) requirePrepared(layer);
   const uint32_t set = layer & 1u, bucket = bucketIndex(rows);
-  if (sharedStagedLayer_[set] != layer) {
+  if (!prepared_ && sharedStagedLayer_[set] != layer) {
     stageShared(graph, layer, set);
     sharedStagedLayer_[set] = layer;
   }
@@ -1131,10 +1144,10 @@ void AneMoe::addShared(metal::CommandGraph &graph, uint32_t layer, const metal::
   const uint64_t ready = handoff_.next(0);
   graph.signal(handoff_.event(0), ready);
   const uint64_t done = handoff_.next(0);
-  jobs_.push_back({program_.get(), &sharedEvals_.at(bucket).bindings.at(set), ready, done});
+  jobs_.push_back({program_.get(), &sharedEvals_.at(bucket).bindings.at(set), ready, done, 0, layer, Operation::Shared, rows});
   pendingSharedDone_ = done;
   pendingSharedRows_ = rows;
-  if (layer + 1 < shape_.layers && sharedStagedLayer_[set ^ 1u] != layer + 1) {
+  if (!prepared_ && layer + 1 < shape_.layers && sharedStagedLayer_[set ^ 1u] != layer + 1) {
     stageShared(graph, layer + 1, set ^ 1u);
     sharedStagedLayer_[set ^ 1u] = layer + 1;
   }
@@ -1155,11 +1168,15 @@ void AneMoe::joinShared(metal::CommandGraph &graph, const metal::MetalBuffer &ou
             {tiles, shape_.hidden / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
 }
 
-void AneMoe::addEdge0Projection(metal::CommandGraph &graph, bool up) {
-  const uint64_t ready = handoff_.next(0), done = handoff_.next(0);
-  graph.signal(handoff_.event(0), ready);
-  jobs_.push_back({&edge0_->program(), &edge0_->binding(up), ready, done});
-  graph.wait(handoff_.event(0), done);
+void AneMoe::addEdge0Projection(metal::CommandGraph &graph, uint32_t layer, bool up) {
+  if (!edge0_) throw std::logic_error("ANE MoE split has no Edge0 projections");
+  if (prepared_) requirePrepared(layer);
+  // D/U may run before joinShared. A GPU ready signal must not also satisfy the shared expert's done wait.
+  const uint64_t ready = handoff_.next(kEdgeLane), done = handoff_.next(kEdgeLane);
+  graph.signal(handoff_.event(kEdgeLane), ready);
+  jobs_.push_back({&edge0_->program(), &edge0_->binding(up), ready, done, kEdgeLane, layer,
+                   up ? Operation::U : Operation::D});
+  graph.wait(handoff_.event(kEdgeLane), done);
 }
 
 void AneMoe::queue(const Job &job) {
@@ -1197,7 +1214,8 @@ metal::CommandTicket AneMoe::commit(const metal::CommandGraph &graph, metal::Com
     throw;
   }
   try {
-    for (const Job &job : jobs_) queue(job);
+    if (prepared_) queuePrepared();
+    else for (const Job &job : jobs_) queue(job);
   } catch (...) {
     // Metal is already waiting. Raise all outstanding events and make finish() reject the command.
     handoff_.retire("its evaluations could not be queued");
@@ -1210,6 +1228,7 @@ metal::CommandTicket AneMoe::commit(const metal::CommandGraph &graph, metal::Com
 std::optional<ane::Handoff::Ran> AneMoe::completed() {
   unfinished_ = false;
   std::optional<ane::Handoff::Ran> ran = handoff_.finish();
+  if (prepared_) drainPrepared(ran.has_value() && !handoff_.retired());
   if (handoff_.retired()) ran.reset();
   const bool projectionsFinite = !edge0_ || edge0_->finite();
   if ((std::exchange(*static_cast<uint32_t *>(memory_.status.contents()), 0u) || !projectionsFinite) && ran) {
@@ -1237,6 +1256,7 @@ bool AneMoe::release() {
     throw std::logic_error("ANE MoE split released while a command it encoded is unfinished");
   if (released_ || (handoff_.retired() && !handoff_.idle())) return false;
   try {
+    if (prepared_) restPrepared();
     program_->unload({kReloadLimit, {}});
     if (outputProgram_) outputProgram_->unload({kReloadLimit, {}});
     if (edge0_) edge0_->program().unload({kReloadLimit, {}});
@@ -1343,18 +1363,20 @@ double AneMoe::verifyOutputs(const metal::MetalBuffer &input, const metal::Metal
 double AneMoe::verify(std::span<const AneMoeLayer> layers) {
   if (layers.size() != shape_.layers) throw std::invalid_argument("ANE MoE split verified on other layers");
   if (handoff_.retired()) throw std::runtime_error("ANE MoE split stopped (" + handoff_.reason() + ")");
-  // Pick layer 0 plus the first layer with a distinct mixer layout (so both GDN and Full Attention are verified).
-  std::vector<uint32_t> checkLayers{0};
-  for (uint32_t l = 1; l < shape_.layers; ++l) {
-    if (layers_[l].mixerOutStride != layers_[0].mixerOutStride ||
-        layers_[l].mixerAneOffset != layers_[0].mixerAneOffset) {
-      checkLayers.push_back(l);
-      break;
-    }
-  }
+  // Dynamic procedures are shared by all layers. With constants, check each prepared program, including
+  // those of the same layout, and test the largest bucket once per layout (GDN and full attention).
+  const uint32_t count = prepared_ ? preparedCount() : shape_.layers;
+  std::vector<uint32_t> layouts, checkLayers;
   uint32_t maxMixerOut = 0;
   LinearScratchSize scratchSize;
-  for (const uint32_t l : checkLayers) {
+  for (uint32_t l = 0; l < count; ++l) {
+    const bool seen = std::ranges::any_of(layouts, [&](uint32_t prior) {
+      return layers_[prior].mixerOutStride == layers_[l].mixerOutStride &&
+             layers_[prior].mixerAneOffset == layers_[l].mixerAneOffset;
+    });
+    if (!seen) layouts.push_back(l);
+    else if (!prepared_) continue;
+    checkLayers.push_back(l);
     const AneMoeLayer &src = layers[l];
     maxMixerOut = std::max(maxMixerOut, layers_[l].mixerOutStride);
     scratchSize.include(linear_.scratchSize(src.mixerInput->shape(), kMaximumRows));
@@ -1399,7 +1421,7 @@ double AneMoe::verify(std::span<const AneMoeLayer> layers) {
 
   double worst = 0.0;
   for (const uint32_t rows : {kMinimumRows, kMaximumRows}) {
-    for (const uint32_t l : checkLayers) {
+    for (const uint32_t l : rows == kMinimumRows ? checkLayers : layouts) {
       const AneMoeLayer &src = layers[l];
       const LayerData &data = layers_[l];
       // 1. GPU reference for mixer and shared expert.
@@ -1431,35 +1453,33 @@ double AneMoe::verify(std::span<const AneMoeLayer> layers) {
         if (!completed())
           throw ane::Refused("ANE MoE verify at layer " + std::to_string(l) + " failed (" + reason() + ")");
       }
-      const auto checkError = [&](const char *what, const std::vector<float> &got, const std::vector<float> &ref,
+      const auto checkError = [&](const char *what, const metal::MetalBuffer &output, const metal::MetalBuffer &reference,
                                   uint32_t stride, uint32_t col0, uint32_t width) {
+        const auto *got = static_cast<const uint16_t *>(output.contents());
+        const auto *ref = static_cast<const uint16_t *>(reference.contents());
         double diff = 0.0, mag = 0.0;
         for (uint32_t r = 0; r < rows; ++r)
           for (uint32_t c = 0; c < width; ++c) {
             const uint64_t idx = uint64_t{r} * stride + col0 + c;
-            if (!std::isfinite(got[idx])) {
-              handoff_.retire(std::string(what) + " output is not finite");
-              throw ane::Refused(std::string("ANE MoE ") + what + " output is not finite");
-            }
-            const double d = double(got[idx]) - double(ref[idx]);
+            const double expected = widenBfloat16(ref[idx]);
+            const double d = widenBfloat16(got[idx]) - expected;
             diff += d * d;
-            mag += double(ref[idx]) * double(ref[idx]);
+            mag += expected * expected;
           }
-        const double err = mag > 0.0 ? std::sqrt(diff / mag) : 0.0;
+        const double err = diff == 0.0 ? 0.0 : std::sqrt(diff / mag);
         if (!(err <= maxError)) {
-          const std::string msg = std::string("ANE MoE ") + what + " differs from GPU by " +
-                                  std::to_string(100.0 * err) + "%";
+          const std::string msg = std::string("ANE MoE ") + what + " at layer " + std::to_string(l) +
+                                  " differs from GPU by " + std::to_string(100.0 * err) + "%";
           handoff_.retire(msg);
           throw ane::Refused(msg);
         }
         worst = std::max(worst, err);
       };
-      const uint64_t mixVals = uint64_t{rows} * data.mixerOutStride;
-      checkError("mixer", bf16Values(mixerOutput, mixVals), bf16Values(mixerRef, mixVals), data.mixerOutStride,
-                 src.mixerAneOffset, src.mixerAneWidth);
-      const uint64_t shVals = uint64_t{rows} * shape_.hidden;
-      checkError("shared expert", bf16Values(sharedOut, shVals), bf16Values(sharedRef, shVals), shape_.hidden, 0,
-                 shape_.hidden);
+      if (data.mixerAneOffset != src.mixerAneOffset)
+        checkError("GPU mixer prefix", mixerOutput, mixerRef, data.mixerOutStride, src.mixerAneOffset,
+                   data.mixerAneOffset - src.mixerAneOffset);
+      checkError("mixer", mixerOutput, mixerRef, data.mixerOutStride, data.mixerAneOffset, shape_.mixerWidth);
+      checkError("shared expert", sharedOut, sharedRef, shape_.hidden, 0, shape_.hidden);
     }
   }
   if (takesOutputs()) {

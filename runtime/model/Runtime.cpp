@@ -4681,6 +4681,7 @@ std::vector<ops::AneMoeLayer> aneMoeLayers(const LoadedModel &model) {
             out.sharedDown = &layer.ffn.down.shared;
             out.sharedLora = layer.ffn.sharedLora;
             out.edge0Latent = layout.edge0Latent;
+            out.edge0 = layer.ffn.edge0.get();
             return out;
           };
           std::vector<ops::AneMoeLayer> layers;

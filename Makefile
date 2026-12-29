@@ -240,9 +240,12 @@ ENGINE_INSTRUMENTED_ANE_OBJECT := $(ENGINE_BUILD)/ane/ProgramInstrumented.o
 ENGINE_INSTRUMENTED_RUNTIME_OBJECT := $(ENGINE_BUILD)/model/RuntimeInstrumented.o
 ENGINE_CPP_SOURCES := \
 	runtime/ops/AneFfn.cpp \
+	runtime/ops/AneFfnPrepared.cpp \
 	runtime/ops/AneFfnCalibration.cpp \
 	runtime/ops/AneFfnMeasurement.cpp \
 	runtime/ops/AneMoe.cpp \
+	runtime/ops/AneMoePrepared.cpp \
+	runtime/ane/LayerQueue.cpp \
 	runtime/ops/AneEdge0.cpp \
 	runtime/ops/AneNemoChonk.cpp \
 	runtime/ops/DenseAttention.cpp \
@@ -384,6 +387,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Runtime.cpp \
 	runtime/model/RuntimeArenas.cpp
 ENGINE_MM_SOURCES := \
+	runtime/ane/LayerCache.mm \
 	runtime/ane/Handoff.mm \
 	runtime/ane/Program.mm \
 	runtime/model/ResidentNemoChonk.mm \

@@ -644,6 +644,7 @@ protected:
           runs[run].ffn.skipShared = aneShared;
           if (ffn->edge0) {
             runs[run].ffn.aneEdge0 = runs[run].aneMoe;
+            runs[run].ffn.edge0Layer = index;
             runs[run].ffn.futureMixers = futureMixers;
           }
           if (aneShared) addAneMoeShared(runs[run], index);

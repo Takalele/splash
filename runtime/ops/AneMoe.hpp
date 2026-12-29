@@ -18,6 +18,10 @@
 #include <string>
 #include <vector>
 
+namespace splash::ane {
+class Constants;
+}
+
 namespace splash::ops {
 
 // One Sparse-MoE layer's mixer input projection and gated shared expert for Neural Engine prefill offloading.
@@ -34,6 +38,7 @@ struct AneMoeLayer final {
   uint32_t edge0Latent = 0;
   // Optional [hidden, mixerAneWidth]. Unsupported output projections stay on the GPU independently.
   const Projection *mixerOutput = nullptr;
+  const Edge0Weights *edge0 = nullptr;
 };
 
 // Offloads each Sparse-MoE layer's mixer gate slice (parallel to the GPU's remaining mixer projections) and gated
@@ -60,8 +65,9 @@ public:
   [[nodiscard]] static const char *unsupported(std::span<const AneMoeLayer> layers);
   [[nodiscard]] static uint64_t plannedBytes(std::span<const AneMoeLayer> layers,
                                              Precision precision = Precision::Int8);
+  [[nodiscard]] static uint64_t preparedBytes(std::span<const AneMoeLayer> layers);
 
-  [[nodiscard]] uint64_t allocatedBytes() const noexcept { return allocatedBytes_; }
+  [[nodiscard]] uint64_t allocatedBytes() const noexcept;
   [[nodiscard]] Precision precision() const noexcept { return precision_; }
   [[nodiscard]] uint32_t minimumRows() const noexcept { return kMinimumRows; }
   [[nodiscard]] uint32_t mixerWidth() const noexcept { return shape_.mixerWidth; }
@@ -72,7 +78,17 @@ public:
   [[nodiscard]] const Projection &gpuMixer(uint32_t layer) const { return layers_.at(layer).gpuMixer; }
   [[nodiscard]] bool hasPendingJobs() const noexcept { return !jobs_.empty(); }
   [[nodiscard]] AneEdge0 *edge0() const noexcept { return edge0_.get(); }
-  void addEdge0Projection(metal::CommandGraph &graph, bool up);
+  void addEdge0Projection(metal::CommandGraph &graph, uint32_t layer, bool up);
+  [[nodiscard]] const metal::MetalBuffer &edgeScales(uint32_t layer) const;
+  [[nodiscard]] bool canPrepare() const noexcept {
+    return precision_ == Precision::Int8 && (!shape_.edge0Latent || edge0_);
+  }
+  [[nodiscard]] bool prepared() const noexcept { return bool(prepared_); }
+  // Prepare a prefix for calibration, then extend it for use. Each command visits layers in model order;
+  // chunks of one layer and the independent output projection jobs may interleave.
+  void prepareLayers(std::span<const AneMoeLayer> layers, std::string_view identity, uint32_t count,
+                     const std::function<bool()> &interrupted);
+  void dropPrepared();
   // Gate, shared and Edge0 jobs retain their budget. Output jobs use a separate program's queue.
   [[nodiscard]] uint32_t remainingEvaluations() const noexcept {
     const auto queued = jobs_.size() - outputJobs_;
@@ -94,6 +110,7 @@ public:
   [[nodiscard]] double verify(std::span<const AneMoeLayer> layers);
 
   // Command encoding lifecycle (mirrors AneFfn).
+  ~AneMoe();
   bool begin();
   // Splits `layer`'s mixer input projection: launches ANE on the slice [mixerAneOffset, +mixerAneWidth), runs the
   // remaining segments on the GPU in parallel, waits for ANE, and writes the ANE slice into `output`.
@@ -121,7 +138,7 @@ private:
   struct Shape final {
     uint32_t hidden = 0, mixerWidth = 0, sharedIntermediate = 0, layers = 0;
     std::vector<uint32_t> inputSegments, downSegments;
-    uint32_t outputSegments = 0;
+    uint32_t outputSegments = 0, edge0Latent = 0;
     uint64_t oqhScratchBytes = 0;
   };
   struct SourceSlice final {
@@ -147,7 +164,8 @@ private:
     ane::Surface gateScale, upScale, downScale;
   };
   static constexpr uint32_t kOutputSlots = 2;
-  static_assert(ane::Handoff::kLanes > kOutputSlots);
+  static constexpr uint32_t kEdgeLane = kOutputSlots + 1;
+  static_assert(ane::Handoff::kLanes > kEdgeLane);
   struct OutputSlot final {
     std::vector<ane::Surface> inputs;
     ane::Surface partial;
@@ -173,11 +191,16 @@ private:
     uint32_t rows = 0;
     std::array<ane::Program::Binding, 2> bindings;
   };
+  struct Prepared;
+  enum class Operation : uint8_t { Dynamic, Mixer, Shared, D, U };
   struct Job final {
     ane::Program *program;
     const ane::Program::Binding *binding;
     uint64_t ready = 0, done = 0;
     uint32_t lane = 0;
+    uint32_t layer = 0;
+    Operation operation = Operation::Dynamic;
+    uint32_t rows = 0;
   };
   enum class SharedMatrix : uint8_t { Gate, Up, Down };
 
@@ -188,9 +211,19 @@ private:
   [[nodiscard]] static std::vector<Input> mixerInputs(const Shape &shape, const Memory &memory, Precision precision);
   [[nodiscard]] static std::vector<Input> sharedInputs(const Shape &shape, const Memory &memory, Precision precision);
   [[nodiscard]] static std::string mixerFunction(const Shape &shape, std::span<const Input> inputs,
-                                                 const ane::Surface &output, uint32_t rows, Precision precision);
+                                                 const ane::Surface &output, uint32_t rows, Precision precision,
+                                                 ane::Constants *constants = nullptr);
   [[nodiscard]] static std::string sharedFunction(const Shape &shape, std::span<const Input> inputs,
-                                                  const ane::Surface &output, uint32_t rows, Precision precision);
+                                                  const ane::Surface &output, uint32_t rows, Precision precision,
+                                                  ane::Constants *constants = nullptr);
+  [[nodiscard]] static std::vector<uint8_t> rotation(uint32_t channels);
+  [[nodiscard]] static ane::Program::Binding bind(const ane::Program &program, uint32_t proc,
+                                                 std::span<const Input> inputs, const ane::Surface &output, uint32_t set);
+  [[nodiscard]] uint32_t preparedCount() const noexcept;
+  void requirePrepared(uint32_t layer);
+  void queuePrepared();
+  void drainPrepared(bool success);
+  void restPrepared();
 
   [[nodiscard]] metal::MetalBuffer mixerScales(uint32_t layer) const;
   [[nodiscard]] metal::MetalBuffer sharedScales(uint32_t layer, SharedMatrix matrix) const;
@@ -233,6 +266,8 @@ private:
   bool released_ = false;
   bool warned_ = false;
   uint64_t allocatedBytes_ = 0;
+  std::shared_ptr<Prepared> prepared_;
+  uint32_t lastPreparedLayer_ = 0;
   // Destroyed first: waits for in-flight ANE evaluations.
   ane::Handoff handoff_;
 };

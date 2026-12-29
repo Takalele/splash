@@ -215,6 +215,33 @@ Completion suggests commands, installed and suggested models
 | `--verify-rows` | `auto` | How many proposed tokens each step checks: `auto` the number that pays off, which is fastest; `all` up to eight a request every time, so that greedy and seeded outputs [can be repeated](api.md#repeating-an-output). |
 | `--allow-idle-sleep` | Off | Let the Mac sleep by itself while requests run. |
 
+On supported Macs, INT8 prefill can use programs with weights prepared in
+advance. This works for eligible dense FFNs in Muse Glimmer 1.5 30B and the
+Qwen 27B family, and for mixer gates and shared experts in Flash-Next and
+Qwen4-35B. Edge0 can also prepare its grouped projections. Routed experts
+stay on the GPU. Availability depends on the checkpoint's weight layout,
+free space and the ANE compiler.
+
+`SPLASH_ANE_PROGRAMS=auto` (the default) times a sample against dynamic ANE
+and GPU execution. `dynamic` skips preparation and keeps Splash's normal
+GPU/ANE calibration. `prepared` requests prepared programs even if the speed
+comparison would reject them. In automatic mode prepared dense programs run
+only on the 2,048-row chunks used for calibration. A promising dense layer
+sample must also win a complete prompt pass. Forcing preparation also
+runs shorter eligible chunks and skips the dense speed cutoff, but not the
+numerical checks or the GPU fallback. To test the GPU alone use `--disable-ane`.
+First preparation can take several minutes and several GiB of SSD space.
+With less than 64 GiB free on the local cache volume, automatic mode skips
+new layer preparation and uses the existing dynamic calibration instead.
+Dense models share one prepared program per layer between short and long
+prompts, budgeting 2 GiB for the weight blobs. The system compiler also
+keeps separate files. Splash leaves at least 10 GiB of available disk space
+when deciding whether to prepare another layer.
+Splash keeps at most three layer programs loaded at a time and caches the
+artifacts locally. A setup failure leaves dynamic ANE or the GPU in use;
+a failed ANE command reruns on the GPU. `--recalibrate-ane` repeats the
+measurements without discarding valid weight files.
+
 For eligible MoE models, startup compares mixer output projections on the GPU
 and Neural Engine using the active weights. Only long prompt batches that
 benefit from overlapping chunks use this additional split. Single chunks

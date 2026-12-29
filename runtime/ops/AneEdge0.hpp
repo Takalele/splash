@@ -7,6 +7,11 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
+
+namespace splash::ane {
+class Constants;
+}
 
 namespace splash::ops {
 
@@ -23,15 +28,21 @@ public:
   // Consumes the non-finite flag once all work in the command has completed.
   [[nodiscard]] bool finite() noexcept;
 
+  // Setup uses the dynamic weight scratch. Scatters take one layer's unpadded row scales: D then U.
+  void appendPrepared(std::string &functions, ane::Constants &constants, metal::MetalBackend &backend,
+                      const Edge0Weights &weights, std::vector<float> &scales) const;
+  [[nodiscard]] ane::Program::Binding bindPrepared(const ane::Program &program, bool up) const;
+
   void packD(metal::CommandGraph &graph, const Edge0Weights &weights, const metal::MetalBuffer &input,
-             uint32_t first) const;
+             uint32_t first, bool prepared = false) const;
   void scatterD(metal::CommandGraph &graph, const Edge0Weights &weights, const metal::MetalBuffer &latentOut,
-                uint32_t chunk) const;
+                uint32_t chunk, const metal::MetalBuffer &scales = {}) const;
   // Must follow the last scatterD, which still reads D's weight scales.
   void packUWeights(metal::CommandGraph &graph, const Edge0Weights &weights) const;
   void packU(metal::CommandGraph &graph, const metal::MetalBuffer &chunkData, const metal::MetalBuffer &down,
              uint32_t chunk) const;
-  void scatterU(metal::CommandGraph &graph, const metal::MetalBuffer &output, uint32_t first) const;
+  void scatterU(metal::CommandGraph &graph, const metal::MetalBuffer &output, uint32_t first,
+                const metal::MetalBuffer &scales = {}) const;
 
 private:
   struct Memory final {
@@ -40,7 +51,7 @@ private:
   };
   template <class Buffer, class Surface>
   static Memory allocate(uint32_t latent, Buffer &&buffer, Surface &&surface);
-  [[nodiscard]] std::string function(bool up) const;
+  [[nodiscard]] std::string function(bool up, ane::Constants *constants = nullptr) const;
   [[nodiscard]] ane::Program::Binding bind(bool up) const;
   void packWeights(metal::CommandGraph &graph, const Edge0Weights &weights, bool up) const;
 
