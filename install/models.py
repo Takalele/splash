@@ -207,6 +207,16 @@ def json_bytes(value) -> bytes:
     ).encode()
 
 
+def validate_edge0_draft(edge0_draft, draft_model, draft_revision=None):
+    if edge0_draft not in serve_options.EDGE0_DRAFT.options["choices"]:
+        raise ModelError("edge0_draft must be 'dflash2' or 'mtp'")
+    if edge0_draft == "mtp" and (draft_model is not None or draft_revision is not None):
+        raise ModelError(
+            "--edge0-draft mtp uses the pack's own predictor and cannot be used "
+            "with --draft-model or --draft-revision"
+        )
+
+
 def selection_link(
     models: Path,
     model_id: str,
@@ -215,22 +225,27 @@ def selection_link(
     language_only=False,
     draft_model=None,
     draft_revision=None,
+    edge0_draft="dflash2",
 ) -> Path:
     """OWNER/REPO[:VARIANT] under models for the model alone, else .selections/<hash>; a
     draft revision joins the hash only where given, so that older links hold."""
     repo_id, variant = split_model_id(model_id)
-    if revision or language_only or draft_model or draft_revision:
+    validate_edge0_draft(edge0_draft, draft_model, draft_revision)
+    if revision or language_only or draft_model or draft_revision or edge0_draft == "mtp":
         options = [model_id, revision, language_only, draft_model]
-        return _hashed_link(
-            models, options + ([draft_revision] if draft_revision else [])
-        )
+        if draft_revision:
+            options.append(draft_revision)
+        if edge0_draft == "mtp":
+            # Never collide with a draft revision (a string, including "mtp").
+            options.append({"edge0_draft": edge0_draft})
+        return _hashed_link(models, options)
     if variant is None:
         return models / repo_id
     return models / f"{repo_id}{serve_options.VARIANT_SEPARATOR}{variant}"
 
 
 def local_selection_link(
-    models: Path, target, draft, mmproj, language_only, lora=None
+    models: Path, target, draft, mmproj, language_only, lora=None, *, edge0_draft="dflash2"
 ) -> Path:
     """The selection link of a model prepared from local files, apart from every Hub
     selection's, whose hashed form is a list."""
@@ -242,6 +257,9 @@ def local_selection_link(
     }
     if lora:
         selection["lora"] = str(lora)
+    validate_edge0_draft(edge0_draft, draft)
+    if edge0_draft == "mtp":
+        selection["edge0_draft"] = edge0_draft
     return _hashed_link(models, selection)
 
 
@@ -269,6 +287,7 @@ class Selection:
     # The draft repository's branch, tag or commit, as revision is the
     # target's; None follows its default branch.
     draft_revision: str | None
+    edge0_draft: str
     models_root: Path
     link: Path
 
@@ -282,6 +301,7 @@ class Selection:
         language_only=False,
         draft_model=None,
         draft_revision=None,
+        edge0_draft="dflash2",
     ):
         repo_id, variant = split_model_id(model)
         models_root = Path(models_root).resolve()
@@ -292,6 +312,7 @@ class Selection:
             language_only=language_only,
             draft_model=draft_model,
             draft_revision=draft_revision,
+            edge0_draft=edge0_draft,
         )
         return cls(
             model,
@@ -301,6 +322,7 @@ class Selection:
             language_only,
             draft_model,
             draft_revision,
+            edge0_draft,
             models_root,
             link,
         )
@@ -407,6 +429,7 @@ def parse_args(argv=None):
         "--loop-adapter alone takes none",
     )
     parser.add_argument("--revision", help="optional upstream branch, tag or commit")
+    parser.add_argument(serve_options.EDGE0_DRAFT.flag, **serve_options.EDGE0_DRAFT.options)
     parser.add_argument(
         "--draft-model",
         type=parse_draft_model,
@@ -462,6 +485,7 @@ def parse_args(argv=None):
                 ("--revision", args.revision),
                 ("--draft-model", args.draft_model),
                 ("--draft-revision", args.draft_revision),
+                ("--edge0-draft", args.edge0_draft == "mtp"),
                 ("--language-only", args.language_only),
             )
             if value
@@ -469,6 +493,10 @@ def parse_args(argv=None):
         if given:
             need = "needs" if len(given) == 1 else "need"
             parser.error(f"{' and '.join(given)} {need} --model")
+    try:
+        validate_edge0_draft(args.edge0_draft, args.draft_model, args.draft_revision)
+    except ModelError as error:
+        parser.error(str(error))
     if args.draft_revision is not None and local_draft(args.draft_model):
         parser.error(DRAFT_REVISION_OF_A_DIRECTORY)
     return args
@@ -498,6 +526,7 @@ def main(argv=None):
             language_only=args.language_only,
             draft_model=args.draft_model,
             draft_revision=args.draft_revision,
+            edge0_draft=args.edge0_draft,
         )
     if args.command == "link":
         print(selection.link)
@@ -546,7 +575,9 @@ def main(argv=None):
                 )
             if kind != ASSEMBLY:
                 raise ModelError(f"{args.model} is not installed in {args.models}")
-            assembly.verify(selection.link, full=args.full)
+            assembly.verify(
+                selection.link, full=args.full, edge0_draft=selection.edge0_draft
+            )
             print(
                 f"Splash model {args.model} preflight passed "
                 f"({'full' if args.full else 'quick'})."

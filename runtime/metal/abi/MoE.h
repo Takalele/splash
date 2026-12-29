@@ -281,10 +281,11 @@ struct MoeExpertLoadParams {
   uint32_t chunk_slots;
   uint32_t source_planes;
   uint32_t first_projection; // 1 where the experts have no gate; the grid starts there
+  uint32_t raw_bytes; // nonzero: one packed record at sources[3 * j], one address per chunk
 };
 
-static_assert(sizeof(MoeExpertLoadParams) == 184,
-              "MoE expert load parameters are 184 bytes on both sides");
+static_assert(sizeof(MoeExpertLoadParams) == 192,
+              "MoE expert load parameters are 192 bytes on both sides");
 
 // The threads of a threadgroup, and the 32-wide K groups of a row it repacks.
 #define MOE_EXPERT_LOAD_THREADS 256u

@@ -1,5 +1,7 @@
 #include "model/Edge0.hpp"
 
+#include "model/Edge0Cache.hpp"
+#include "model/ModelSizing.hpp"
 #include "model/GgufImage.hpp"
 #include "model/WeightSource.hpp"
 
@@ -24,6 +26,7 @@ constexpr char kMagic[] = "EDGE0001";
 struct Layout {
   uint32_t latent;
   bool nvfp4;
+  bool streamExperts;
   uint64_t projection = ops::edge0ProjectionBytes(latent);
   uint64_t blob = ops::edge0ExpertBytes(latent, nvfp4);
   uint64_t experts = kExperts * blob;
@@ -32,7 +35,7 @@ struct Layout {
   // D and U are consecutive both on disk and in the image.
   uint64_t d = kWeightFileAlignment;
   uint64_t packed = d + 2 * projection;
-  uint64_t labels = alignWeightOffset(packed + experts);
+  uint64_t labels = alignWeightOffset(packed + (streamExperts ? 0 : experts));
   uint64_t inverse = labels + alignWeightOffset(kLabels);
   uint64_t bytes = inverse + alignWeightOffset(scales);
 };
@@ -80,27 +83,39 @@ void checkHalfScales(std::span<const uint8_t> data, size_t stride, size_t highBy
     if ((data[i] & 0x7c) == 0x7c) throw WeightStoreError("non-finite Edge0 block scale");
 }
 
-void checkExpert(const Layout &layout, std::span<const uint8_t> expert) {
-  if (layout.nvfp4) {
+StreamedBlocks blocksFor(const Layout &layout, const WeightSource &file) {
+  StreamedBlocks result;
+  result.blocks.resize(kLayers);
+  for (uint32_t layer = 0; layer < kLayers; ++layer)
+    result.blocks[layer].edge0 = {&file, layer * layout.experts, static_cast<uint32_t>(layout.blob)};
+  return result;
+}
+
+} // namespace
+
+void checkEdge0Expert(uint32_t latent, bool nvfp4, std::span<const uint8_t> expert) {
+  if (expert.size() != ops::edge0ExpertBytes(latent, nvfp4)) throw WeightStoreError("invalid Edge0 expert length");
+  if (nvfp4) {
     // v6 carries its own gate, up and down scales in a padded float4, not the trunk's dense.bin.
     std::array<float, 3> scales;
     std::memcpy(scales.data(), expert.data() + expert.size() - 4 * sizeof(float), sizeof(scales));
     for (float scale : scales)
       if (!std::isfinite(scale)) throw WeightStoreError("non-finite Edge0 NVFP4 scale");
   } else {
-    const size_t gateUp = 2 * EDGE0_INTERMEDIATE * edge0_gate_row_bytes(layout.latent, false);
+    const size_t gateUp = 2 * EDGE0_INTERMEDIATE * edge0_gate_row_bytes(latent, false);
     checkHalfScales(expert.first(gateUp), 110, 109);
     checkHalfScales(expert.subspan(gateUp), 18, 1);
   }
 }
 
+namespace {
 struct Pack {
   Layout layout;
   WeightSource manifest, experts, projections, labels;
   std::array<std::optional<WeightSource>, kLayers> scales;
 
-  Pack(const std::filesystem::path &directory, uint32_t latent, bool nvfp4)
-      : layout{latent, nvfp4}, manifest(directory / "native_experts.txt"), experts(directory / "experts.bin"),
+  Pack(const std::filesystem::path &directory, uint32_t latent, bool nvfp4, bool streamExperts)
+      : layout{latent, nvfp4, streamExperts}, manifest(directory / "native_experts.txt"), experts(directory / "experts.bin"),
         projections(directory / "latent_dense_q8.bin"), labels(directory / "labels.bin") {
     if (latent != 1280 && latent != kMaxLatent) throw WeightStoreError("unsupported Edge0 latent width");
     checkManifest(manifest, layout);
@@ -142,13 +157,15 @@ struct Pack {
     std::memcpy(image.data(), header.data(), header.size());
     readTables(layer, image.subspan(layout.labels, kLabels), image.subspan(layout.inverse, layout.scales));
     auto du = image.subspan(layout.d, 2 * layout.projection);
-    auto packed = image.subspan(layout.packed, layout.experts);
     readPacked(projections, layer, du);
     checkHalfScales(du, 34, 1);
-    readPacked(experts, layer, packed);
-    parallelFor(kExperts, [&](size_t expert, unsigned) {
-      checkExpert(layout, packed.subspan(expert * layout.blob, layout.blob));
-    });
+    const auto packed = image.subspan(layout.packed, layout.streamExperts ? 0 : layout.experts);
+    if (!packed.empty()) {
+      readPacked(experts, layer, packed);
+      parallelFor(kExperts, [&](size_t expert, unsigned) {
+        checkEdge0Expert(layout.latent, layout.nvfp4, packed.subspan(expert * layout.blob, layout.blob));
+      });
+    }
     manifest.checkUnchanged();
     zeroUnwritten(image, {{0, header.size()}, {layout.d, du.size() + packed.size()}, {layout.labels, kLabels},
                           {layout.inverse, layout.scales}});
@@ -157,16 +174,36 @@ struct Pack {
 
 } // namespace
 
-uint64_t edge0WeightBytes(const std::filesystem::path &directory, uint32_t latent, bool nvfp4) {
-  const Pack pack(directory, latent, nvfp4);
+void sizeEdge0Weights(StreamableWeights &weights, const std::filesystem::path &directory, ops::MoeShape shape,
+                      bool nvfp4, bool streamExperts) {
+  const Pack pack(directory, shape.edge0Latent, nvfp4, streamExperts);
   pack.checkTables();
-  return kLayers * pack.layout.bytes;
+  weights.loadedBytes += kLayers * pack.layout.bytes;
+  if (!streamExperts) return;
+  const Layout resident{shape.edge0Latent, nvfp4, false};
+  // Resident packs use the router id directly, without a separate slot map.
+  weights.expertBytes = kLayers * (resident.bytes - pack.layout.bytes);
+  const auto blocks = blocksFor(pack.layout, pack.experts);
+  weights.expertMinimumBytes = ExpertStore::minimumBytes(blocks, shape);
+  weights.expertWholeStoreBytes = ExpertStore::wholeBytes(blocks, shape);
+}
+
+StreamedBlocks edge0ExpertBlocks(const std::filesystem::path &directory, uint32_t latent, bool nvfp4) {
+  const Layout layout{latent, nvfp4, true};
+  const WeightSource manifest(directory / "native_experts.txt");
+  checkManifest(manifest, layout);
+  auto file = std::make_shared<const WeightSource>(edge0ExpertPath(directory / "experts.bin"));
+  requireBytes(*file, kLayers * layout.experts);
+  auto blocks = blocksFor(layout, *file);
+  blocks.checks.emplace_back([file] { file->checkUnchanged(); });
+  blocks.sources = std::move(file);
+  return blocks;
 }
 
 std::vector<ops::Edge0Weights>
 loadEdge0Weights(WeightImages &images, const std::filesystem::path &directory,
-                 uint32_t latent, bool nvfp4, std::vector<WeightFileRecord> &records) {
-  auto pack = std::make_shared<const Pack>(directory, latent, nvfp4);
+                 uint32_t latent, bool nvfp4, bool streamExperts, std::vector<WeightFileRecord> &records) {
+  auto pack = std::make_shared<const Pack>(directory, latent, nvfp4, streamExperts);
   if (images.released()) pack->checkTables();
   const Layout &layout = pack->layout;
   std::vector<ops::Edge0Weights> weights;
@@ -190,7 +227,7 @@ loadEdge0Weights(WeightImages &images, const std::filesystem::path &directory,
     auto &weight = weights.emplace_back();
     weight.d = file.section(layout.projection, "edge0-d");
     weight.u = file.section(layout.projection, "edge0-u");
-    weight.experts = file.section(layout.experts, "edge0-experts");
+    if (!streamExperts) weight.experts = file.section(layout.experts, "edge0-experts");
     weight.labels = file.section(kLabels, "edge0-labels");
     if (!nvfp4) weight.inverse = file.section(layout.scales, "edge0-inverse");
     weight.latent = latent;

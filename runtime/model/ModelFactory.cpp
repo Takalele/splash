@@ -1,5 +1,6 @@
 #include "ModelFactory.hpp"
 #include "model/DraftCheckpoint.hpp"
+#include "model/Edge0MtpWeights.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/Fv51File.hpp"
 #include "model/GgufTarget.hpp"
@@ -141,13 +142,21 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
   // Every source's metadata is checked before the first image is written: the target's by its loader, a LoRA
   // adapter's by the sizing before the load (streamableWeights).
   const auto vision = planVisionLoader(root, result.descriptor);
-  DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
+  std::optional<DraftCheckpointLoader> draft;
+  if (!result.descriptor.draft.edge0Mtp) draft.emplace(backend, images, root / "draft", result.descriptor.draft);
   result.target =
       loadTarget(backend, images, root, result.descriptor, options, vision ? vision->imagePlan().bytes : 0);
   const ExpertStore *experts = result.expertStore();
   if (experts)
     std::visit([&](auto &weights) { weights.actualAllocatedBytes -= experts->stats().loanBytes; }, result.target);
-  result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
+  if (draft) {
+    result.draft = loadDFlashDraftWeights(backend, *draft, result.descriptor.draft);
+  } else {
+    const uint64_t before = backend.memoryStats().allocatedBytes;
+    result.draft.layout = result.descriptor.draft;
+    result.edge0Mtp = std::make_shared<Edge0MtpWeights>(loadEdge0MtpWeights(images, root / "draft", result.draft.files));
+    result.draft.actualAllocatedBytes = metal::allocationDelta(before, backend.memoryStats().allocatedBytes);
+  }
   result.vision = loadVisionWeights(backend, images, vision.get(), experts != nullptr);
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),

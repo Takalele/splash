@@ -1343,14 +1343,18 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   else if (visionFormat == "gguf") visionSource = VisionSource::Gguf;
   else throw std::invalid_argument("unsupported vision source format: " + std::string(visionFormat));
   DFlashDraftLayout dflashLayout;
+  const bool mtp = [draft[@"model_type"] isEqual:@"edge0_mtp"];
+  if (mtp && !stated(config, @"edge0")) throw std::invalid_argument("the Edge0 MTP head requires an Edge0 target");
   std::vector<gguf::IntegerScheme> schemes;
   std::visit([&](auto &layout) {
     validateTextConfig(text, layout, targetSource);
     if (targetSource == TargetSource::Safetensors) requireQuantization(config, schemes);
     if (targetSource == TargetSource::Gguf && layout.ffnKind == QwenFfnKind::SparseMoe)
       layout.experts = ggufRoutedExperts(text, layout);
-    if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
-    if (draft) dflashLayout = readDraftLayout(draft, layout);
+    if (draft && !mtp) {
+      if (layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
+      dflashLayout = readDraftLayout(draft, layout);
+    }
   }, *target);
   if (stated(config, @"edge0")) {
     auto *flash = std::get_if<Qwen4ExpLayout>(&*target);
@@ -1362,6 +1366,23 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
     else throw std::invalid_argument("unsupported Edge0 pack: " + pack);
     flash->edge0Nvfp4 = pack.ends_with("-fp4");
     flash->loraAdapters = false;
+    if (mtp) {
+      // Unlike DFlash2, MTP reads all four residual streams of the last layer, before the final mix.
+      flash->edge0Mtp = true;
+      dflashLayout = {.layers = 1,
+                      .hiddenSize = flash->hiddenSize,
+                      .vocabularySize = flash->vocabularySize,
+                      .qkvSize = flash->attentionWidth + 2 * SPLASH_EDGE0_MTP_KV,
+                      .attentionSize = flash->attentionWidth,
+                      .intermediateSize = flash->expertIntermediateSize,
+                      .attentionHeadDimension = flash->attentionHeadDimension,
+                      .rotaryTheta = flash->rotaryTheta,
+                      .kvHeads = flash->attentionKvHeads,
+                      .causalAttention = true,
+                      .targetLayers = {flash->layers - 1},
+                      .targetLayerCount = 1,
+                      .edge0Mtp = true};
+    }
   }
   if (draft && stated(draft, @"quantization_config")) {
     NSDictionary *quantization = requireObject(draft, @"quantization_config", "draft quantization_config");
@@ -1442,6 +1463,7 @@ bool ModelDescriptor::valid() const noexcept {
                capabilities.imagePatchPixels == vision.patchSize && capabilities.videoPool == vision.videoPool &&
                capabilities.imageRowBreaks == vision.rowBreaks &&
                layout.hiddenSize == draft.hiddenSize &&
+               layout.edge0Mtp == draft.edge0Mtp &&
                draft.targetLayerCount && draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
                draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers() &&
                (!layout.draftChoosesMaskToken() ||
@@ -1710,7 +1732,7 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     const std::string visionFormat = requireString(record, @"vision_format", "vision format");
     NSDictionary *config = readObject(root / "config.json", "upstream model config");
     if (!std::filesystem::exists(root / "draft"))
-      throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
+      throw std::invalid_argument("the model's root holds no draft/ for its draft model");
     NSDictionary *draft = readObject(root / "draft" / "config.json", "draft config");
     ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft);
     result.sourceIdentity = std::move(sourceIdentity);

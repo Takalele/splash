@@ -494,7 +494,21 @@ class ServeOption:
         return self.options.get("default")
 
 
+EDGE0_DRAFT = ServeOption(
+    "--edge0-draft",
+    "model",
+    dict(
+        choices=("dflash2", "mtp"),
+        default="dflash2",
+        help="Edge0 predictor: DFlash2 (default) or the pack's own MTP weights "
+        "without a separate draft download",
+    ),
+    engine=EngineArgument("--edge0-draft"),
+)
+
+
 SERVE_OPTIONS = (
+    EDGE0_DRAFT,
     ServeOption(
         "--host",
         "network",

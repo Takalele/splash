@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from dev.tests.install.test_edge0 import mtp_pack
 from dev.tests.installer_fixtures import (
     DENSE,
     DRAFT_COMMIT,
@@ -27,7 +28,7 @@ from dev.tests.server_fixtures import (
     keep_stop_signals,
     server_arguments,
 )
-from install import assembly, hub, launcher, local
+from install import assembly, hub, launcher, local, router
 from server import server as api
 
 
@@ -145,6 +146,56 @@ class LocalServeTests(unittest.TestCase):
         self.assertEqual(record["sources"]["target"]["repo"], str(target))
         self.assertEqual(record["sources"]["draft"]["repo"], str(draft))
         self.assertEqual(record["vision_format"], "none")
+
+    def test_switch_config_prepares_the_first_local_edge0_without_dflash(self):
+        target = mtp_pack(self.root / "edge0", native=True)
+        config = self.root / "switch.json"
+        config.write_text(json.dumps({"local/my-model": {"edge0-draft": "mtp"}}))
+        result, execute = self.serve(
+            target, "--offline", "--switch-models", "--switch-config", str(config)
+        )
+        self.assertIsNone(result)
+        prepared = Path(execute.call_args.args[2]["SPLASH_ROUTER_MODEL_DIR"])
+        record = assembly.verify(prepared, full=True, edge0_draft="mtp")
+        self.assertEqual(set(record["sources"]), {"target"})
+        self.assertEqual(
+            (prepared / "draft/experts.bin").readlink(), target / "mtp/experts.bin"
+        )
+
+    def test_switch_prepares_the_second_local_pack_with_its_own_draft_mode(self):
+        target = mtp_pack(self.root / "edge0", native=True)
+        args = launcher.parse_args(
+            [
+                "serve",
+                "--model",
+                "local/first",
+                "--switch-models",
+                "--model-option",
+                f"local/second:model-dir={target}",
+                "--model-option",
+                "local/second:edge0-draft=mtp",
+            ]
+        )
+        second = router.Installed("local/second", target, local_source=True)
+        run = subprocess.Popen
+        commands = []
+
+        def start(command, **options):
+            if "server.server" in command:
+                commands.append(command)
+                return
+            return run(command, **options)
+
+        with mock.patch.object(subprocess, "Popen", start):
+            router._spawner(args)(second, "/tmp/model.sock", self.root / "record")
+        (command,) = commands
+        served = api.parse_args(server_arguments(command))
+        self.assertEqual(served.edge0_draft, "mtp")
+        prepared = Path(served.model_root)
+        assembly.verify(prepared, full=True, edge0_draft="mtp")
+        self.assertEqual(
+            (prepared / "draft/dense.bin").readlink(), target / "mtp/dense.bin"
+        )
 
     def test_local_gguf_filename_symlink_and_projector_are_preserved(self):
         blob = self.gguf().rename(self.root / "blob-digest")
@@ -288,7 +339,13 @@ class LocalPreparationCommandTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "/prepared/model with spaces\n")
         self.assertEqual(progress.getvalue(), "Preparing the model...\n")
         prepare_model.assert_called_once_with(
-            Path("/target"), "/draft", "/projector", "/adapter", False, Path("/models")
+            Path("/target"),
+            "/draft",
+            "/projector",
+            "/adapter",
+            False,
+            Path("/models"),
+            "dflash2",
         )
 
     def test_helper_reports_refusals_and_interruptions_without_a_traceback(self):

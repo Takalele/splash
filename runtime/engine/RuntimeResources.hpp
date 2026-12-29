@@ -69,6 +69,7 @@ struct RuntimeCacheIdentity {
   // The split settings on targets where the Neural Engine can take part in prefill.
   bool aneOff = false;
   ops::AneFfn::Precision aneWeights = ops::AneFfn::Precision::Int8;
+  bool edge0Projections = false;
   // Zero for the trained route count.
   uint32_t moeTopK = 0;
 };
@@ -246,6 +247,7 @@ public:
   }
   [[nodiscard]] uint32_t aneFfnMinimumRows() const noexcept;
   [[nodiscard]] bool aneMoeActive() const noexcept { return aneMoe_ != nullptr; }
+  [[nodiscard]] bool aneEdge0Active() const noexcept;
   [[nodiscard]] ops::AneFfn::Precision aneFfnPrecision() const noexcept { return aneFfnWeights_; }
   [[nodiscard]] const AneFfnOutcome &aneFfnOutcome() const noexcept { return aneFfnOutcome_; }
   // True until a full chunk ran on the GPU alone, whose GPU time finishAneFfn takes; the split then serves.

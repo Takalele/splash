@@ -1,4 +1,5 @@
 #include "model/RuntimeArenas.hpp"
+#include "model/Edge0Predictor.hpp"
 
 #include "metal/abi/DraftAttention.h"
 #include "ops/PagedAttention.hpp"
@@ -205,7 +206,8 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
                   const ops::ExecutionPlans &operators) {
   std::array<uint64_t, decodeTensorCount> result{};
   const uint32_t block = operators.draftBlockRows(geometry.draft.longestBlock, 1);
-  const auto draftWorkspace = operators.draftAttentionWorkspacePerLane(geometry.draft.attentionShape(block));
+  const auto draftWorkspace = geometry.draft.edge0Mtp ? ops::DraftAttentionWorkspace{}
+      : operators.draftAttentionWorkspacePerLane(geometry.draft.attentionShape(block));
   const auto samplingWorkspace = ops::Sampling::workspace(kDecodeRows);
   const auto selectorWorkspace = ops::DraftSelector::workspace(block - 1);
   auto put = [&](DecodeTensor tensor, uint64_t bytes) { result[static_cast<uint32_t>(tensor)] = bytes; };
@@ -312,6 +314,7 @@ ops::ProjectionShape draftShape(uint32_t outputSize, uint32_t inputSize, bool fr
 uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators, uint32_t lanes) {
   const auto &d = geometry.draft;
   const auto &t = geometry.target;
+  if (d.edge0Mtp) return lanes;
   const uint32_t rows = lanes * operators.draftBlockRows(d.longestBlock, lanes);
   uint32_t storage = operators.draftLinear().storageRows(rows, draftShape(d.dynamicSize, d.hiddenSize));
   for (const auto &[output, input] : {std::pair{d.qkvSize, d.hiddenSize},
@@ -360,6 +363,11 @@ ops::LinearScratchSize DecodeArena::linearScratchSize(
   // The vocabulary head, shared with the draft, is among the target's projections.
   for (const auto &p : geometry.target.decodeProjections)
     result.include(operators.decodeLinear().scratchSize(p, geometry.target.stepRows()));
+  if (d.edge0Mtp) {
+    for (const auto &p : geometry.target.decodeProjections)
+      if (p.outputSize == d.vocabularySize) result.include(operators.decodeLinear().scratchSize(p, 1));
+    return result;
+  }
   for (const ops::ProjectionShape shape :
        {ops::ProjectionShape{d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
     result.include(operators.draftDecodeLinear().scratchSize(shape, geometry.target.stepRows()));
@@ -390,9 +398,9 @@ uint64_t decodePageTableBytes(const RuntimeGeometry &geometry, uint32_t pages) {
 
 uint64_t plannedDecodeBytes(const RuntimeGeometry &geometry,
                            const ops::ExecutionPlans &operators) {
-  return checkedAdd(decodeArenaBytes(geometry, operators),
-                    geometry.targetScratch.decode,
-                    "decode scratch");
+  const uint64_t bytes = checkedAdd(decodeArenaBytes(geometry, operators), geometry.targetScratch.decode,
+                                    "decode scratch");
+  return geometry.draft.edge0Mtp ? checkedAdd(bytes, Edge0Predictor::workspaceBytes(), "MTP scratch") : bytes;
 }
 
 ops::LinearScratch prefillLinearScratch(const PrefillArena &arena) {

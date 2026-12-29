@@ -4,6 +4,7 @@
 #include "ane/Program.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/ExecutionGeometry.h"
+#include "ops/AneEdge0.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
@@ -30,6 +31,7 @@ struct AneMoeLayer final {
   const QuantizedSegment *sharedUp = nullptr;
   const QuantizedSegment *sharedDown = nullptr;
   bool sharedLora = false;
+  uint32_t edge0Latent = 0;
 };
 
 // Offloads each Sparse-MoE layer's mixer gate slice (parallel to the GPU's remaining mixer projections) and gated
@@ -67,6 +69,8 @@ public:
   }
   [[nodiscard]] const Projection &gpuMixer(uint32_t layer) const { return layers_.at(layer).gpuMixer; }
   [[nodiscard]] bool hasPendingJobs() const noexcept { return !jobs_.empty(); }
+  [[nodiscard]] AneEdge0 *edge0() const noexcept { return edge0_.get(); }
+  void addEdge0Projection(metal::CommandGraph &graph, bool up);
   [[nodiscard]] uint32_t remainingEvaluations() const noexcept {
     return handoff_.retired() || jobs_.size() >= kMostInFlight
                ? 0u
@@ -146,8 +150,8 @@ private:
     std::array<ane::Program::Binding, 2> bindings;
   };
   struct Job final {
-    bool shared = false;
-    uint32_t evaluation = 0, set = 0;
+    ane::Program *program;
+    const ane::Program::Binding *binding;
     uint64_t ready = 0, done = 0;
   };
   enum class SharedMatrix : uint8_t { Gate, Up, Down };
@@ -184,6 +188,7 @@ private:
   std::vector<LayerData> layers_;
   Memory memory_;
   std::unique_ptr<ane::Program> program_;
+  std::unique_ptr<AneEdge0> edge0_;
   std::vector<Evaluation> mixerEvals_, sharedEvals_;
   std::vector<Job> jobs_;
   std::array<uint32_t, 2> mixerStagedLayer_{~0u, ~0u};

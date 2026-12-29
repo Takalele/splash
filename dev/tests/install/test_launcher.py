@@ -467,6 +467,7 @@ class LauncherTests(unittest.TestCase):
             "--revision",
             "--draft-model",
             "--draft-revision",
+            "--edge0-draft",
             "--mmproj",
             "--lora",
             "--chat-template-file",
@@ -909,6 +910,7 @@ class LauncherTests(unittest.TestCase):
         # Online, a local draft is part of the installer's selection.
         os.environ["HF_HUB_OFFLINE"] = "0"
         for given, options in (
+            (["--edge0-draft", "mtp"], {"edge0_draft": "mtp"}),
             (
                 ["--revision", "v2", "--draft-model", str(draft), "--language-only"],
                 {
@@ -1023,6 +1025,13 @@ class LauncherTests(unittest.TestCase):
         )
         self.assertEqual((installed, attached), ([chosen], chosen.link))
         self.assertEqual(args.lora, str(Path.cwd() / "my adapter"))
+
+    def test_mtp_and_dflash_options_are_exclusive_before_setup(self):
+        for flag, value in (("--draft-model", "owner/draft"), ("--draft-revision", "main")):
+            with self.subTest(flag=flag):
+                refusal = self.misused(*SERVE, "--edge0-draft", "mtp", flag, value)
+                self.assertIn("--edge0-draft mtp", refusal)
+                self.assertIn(flag, refusal)
 
     def test_a_draft_revision_of_a_local_draft_directory_is_refused(self):
         draft = ["--draft-model", str(self.runtime), "--draft-revision", "main"]

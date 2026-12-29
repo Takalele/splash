@@ -484,7 +484,8 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
           resources->cacheIdentity().cachedStates, " (--cached-states), activations ",
           modelRuntime->activationsDescription(config.nativeLoop.engine.maxContext), " (--activations)",
           resources->aneMoeActive()
-              ? std::string("; the Neural Engine MoE split runs mixer gate + shared expert in ") +
+              ? std::string("; the Neural Engine MoE split runs mixer gate + shared expert") +
+                    (resources->aneEdge0Active() ? " + eligible Edge0 projections in " : " in ") +
                     ops::AneFfn::precisionName(resources->aneFfnPrecision())
           : resources->aneFfnMinimumRows()
               ? std::string("; the Neural Engine FFN split multiplies its share in ") +

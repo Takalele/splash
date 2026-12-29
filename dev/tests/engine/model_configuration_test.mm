@@ -281,6 +281,14 @@ void testFamilies(const std::filesystem::path &fixtures) {
             "Edge0 pack has incorrect projection dimensions or draft");
   }
   refuses(edgePack("edge0-120b"), "unsupported Edge0 pack: edge0-120b", "unknown Edge0 format accepted");
+  SourceModel nativeDraft = edgePack("edge0-145b-q3k");
+  nativeDraft.draft = R"({"model_type":"edge0_mtp"})";
+  const auto mtp = inspect(nativeDraft);
+  require(mtp.draft.edge0Mtp && mtp.draft.targetLayerCount == 1 && mtp.draft.targetLayers.front() == 47 &&
+              mtp.draft.targetHiddenSize() == 10240 && mtp.stateLayout.draft.windowBytes() == 4214784,
+          "MTP must retain the final four residual streams and its BF16 KV window");
+  nativeDraft.config = edgeBase.config;
+  refuses(nativeDraft, "the Edge0 MTP head requires an Edge0 target", "Edge0 MTP accepted an ordinary Flash-Next");
   // Its KV pages also hold the QSA indexer's pooled keys and its states the
   // PLE convolution's history and the indexer's pending keys, which another
   // family's do not.

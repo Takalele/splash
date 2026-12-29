@@ -417,7 +417,9 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   canonical << '\n'
             << "draft " << draft.layers << ' ' << draft.kvHeads << ' ' << draft.headDimension << ' '
             << SPLASH_DRAFT_SLIDING_WINDOW << '\n'
-            << "context " << draft.contextWidth << " q4 " << SPLASH_DRAFT_CONTEXT_GROUP << '\n';
+            << "context " << draft.contextWidth;
+  if (draft.edge0Mtp) canonical << " edge0-mtp-bf16\n";
+  else canonical << " q4 " << SPLASH_DRAFT_CONTEXT_GROUP << '\n';
   // Left out without YaRN, so existing caches stay valid. All digits, so that no two factors share a namespace.
   if (const model::RopeScaling &rope = identity.ropeScaling; rope.yarn())
     canonical << "rope yarn " << std::setprecision(std::numeric_limits<double>::max_digits10) << rope.factor
@@ -427,6 +429,7 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   // Leave the default int8 split and the trained route count out to keep existing caches valid.
   if (identity.aneOff) canonical << "ane off\n";
   else if (identity.aneWeights == ops::AneFfn::Precision::Int4) canonical << "ane int4\n";
+  else if (identity.edge0Projections) canonical << "edge0 int8 projections\n";
   if (identity.moeTopK) canonical << "moe topk " << identity.moeTopK << '\n';
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
@@ -549,6 +552,8 @@ RuntimeResources::RuntimeResources(const RuntimeResourcesConfig &config, std::un
   if (aneFfn.outcome.kind == AneFfnOutcome::Kind::Pending) aneFfnPending_ = std::move(aneFfn);
 }
 
+bool RuntimeResources::aneEdge0Active() const noexcept { return aneMoe_ && aneMoe_->edge0(); }
+
 uint32_t RuntimeResources::aneFfnMinimumRows() const noexcept {
   return aneFfn_ ? aneFfn_->minimumRows() : (aneMoe_ ? aneMoe_->minimumRows() : 0);
 }
@@ -567,7 +572,8 @@ void RuntimeResources::finishAneFfn(double prefillMilliseconds, model::RuntimeMo
       aneFfnOutcome_.reason.clear();
       runtime.setAneMoe(aneMoe_.get());
       logLine("Neural Engine MoE prefill split: mixer gate (", aneMoe_->mixerWidth(), " ch) + shared expert (",
-              aneMoe_->sharedIntermediate(), " ch) in ", ops::AneFfn::precisionName(aneFfnWeights_),
+              aneMoe_->sharedIntermediate(), " ch)", aneMoe_->edge0() ? " + Edge0 grouped D/U" : "",
+              " in ", ops::AneFfn::precisionName(aneFfnWeights_),
               " on chunks of ", aneMoe_->minimumRows(), "+ rows (", std::fixed, std::setprecision(1),
               double(aneMoe_->allocatedBytes()) / double(kMiB), " MiB, error ", std::setprecision(2),
               100.0 * error, "%, set up in ", millisecondsSince(started) / 1000.0, " s).");
@@ -967,6 +973,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (splitModel.dense || !moeLayers.empty()) {
       cacheIdentity.aneOff = !config.aneFfn.enabled;
       cacheIdentity.aneWeights = config.aneFfn.weights;
+      cacheIdentity.edge0Projections = !moeLayers.empty() && moeLayers.front().edge0Latent != 0;
     }
     if (files.geometry.moeEq4Preserve) cacheIdentity.moeTopK = files.geometry.expertsPerToken;
   } catch (const std::exception &error) {

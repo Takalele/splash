@@ -204,6 +204,11 @@ def _hub_environment(models_root):
 
 def _ensure_installed(selection):
     _ensure_runtime()
+    _install_selection(selection)
+
+
+def _install_selection(selection):
+    """Prepare a Hub selection once the runtime is available, also on a switch."""
     command = [
         str(paths.PYTHON),
         str(ROOT / "install/models.py"),
@@ -220,6 +225,8 @@ def _ensure_installed(selection):
     ):
         if value is not None:
             command[-1:-1] = [flag, value]
+    if selection.edge0_draft == "mtp":
+        command[-1:-1] = ["--edge0-draft", "mtp"]
     if selection.language_only:
         command.insert(-1, "--language-only")
     # The installer prints its failure itself; the launcher only records it.
@@ -275,6 +282,8 @@ def _prepare_local_model(args, locks, *, installed=None, models_root=None):
     ):
         if value is not None:
             command = [*command, flag, value]
+    if args.edge0_draft == "mtp":
+        command += ["--edge0-draft", "mtp"]
     if args.language_only:
         command = [*command, "--language-only"]
     command += ["--", str(installed or args.model_dir)]
@@ -454,6 +463,7 @@ def _prepare_start(args, locks):
         language_only=args.language_only,
         draft_model=args.draft_model,
         draft_revision=args.draft_revision,
+        edge0_draft=args.edge0_draft,
     )
     local_draft = model_artifacts.local_draft(args.draft_model)
     offline = args.offline or os.environ.get("HF_HUB_OFFLINE", "").upper() in {
@@ -473,6 +483,7 @@ def _prepare_start(args, locks):
                 language_only=text_only,
                 draft_model=None if local_draft else args.draft_model,
                 draft_revision=args.draft_revision,
+                edge0_draft=args.edge0_draft,
             )
             if base is None:
                 continue
@@ -785,7 +796,7 @@ def parse_args(argv=None):
     server = commands.add_parser(
         "serve",
         help="run the local server; Ctrl+C stops it",
-        description="Load an upstream or local model with its DFlash2 draft, and serve in the foreground.",
+        description="Load an upstream or local model and its predictor, and serve in the foreground.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
@@ -965,6 +976,7 @@ def parse_args(argv=None):
             parser.error("--switch-models and --lazy-load listen on a TCP port, not a UNIX socket")
         checked = args
         args.initial_models_dir = None
+        args.global_edge0_draft = args.edge0_draft
         if args.switch_models:
             from . import router
 
@@ -983,6 +995,9 @@ def parse_args(argv=None):
             # A local path from the switch config has the same constraints as
             # --model-dir. A per-model root must not replace the global one.
             args.initial_models_dir = overrides.models_dir_for(args.model)
+            args.edge0_draft = overrides.for_model(args.model).get(
+                "edge0_draft", args.global_edge0_draft
+            )
             if args.model_dir is None:
                 args.model_dir = overrides.local_dir_for(args.model)
             if (
@@ -991,6 +1006,12 @@ def parse_args(argv=None):
                 and overrides.aliases.by_model
             ):
                 checked = argparse.Namespace(**(vars(args) | {"served_model_name": ["_"]}))
+        try:
+            model_artifacts.validate_edge0_draft(
+                args.edge0_draft, args.draft_model, args.draft_revision
+            )
+        except model_artifacts.ModelError as error:
+            parser.error(str(error))
         if args.model_dir is not None:
             for flag, value in (
                 ("--revision", args.revision),
@@ -1063,6 +1084,7 @@ def _list_router_models(args):
         roots,
         preferred_roots=overrides.per_model_models_dir,
         local_models=overrides.per_model_local_dir,
+        options=overrides.options,
     )
     entries = []
     for item in found:

@@ -15,6 +15,7 @@
 #include "model/ModelPools.hpp"
 #include "model/WeightLayout.hpp"
 #include "model/WeightSource.hpp"
+#include "ops/Edge0.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/MoE.hpp"
@@ -442,6 +443,126 @@ std::pair<uint32_t, uint32_t> chunkOf(const splash::ops::ExpertChunks &chunks, u
   if (slot < chunks.floorSlots()) return {0, slot};
   const uint32_t elastic = slot - chunks.floorSlots();
   return {1 + elastic / chunks.chunkSlots(), elastic % chunks.chunkSlots()};
+}
+
+// A small latent width and two layers of native records. Supply the grouping's tiles directly; the next layer's
+// prediction still runs its real router. The first record starts inside a page and the last ends at EOF.
+void streamedEdge0(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr MoeShape shape{.hiddenSize = 256, .experts = 32, .expertsPerToken = 4,
+                           .expertIntermediateSize = EDGE0_INTERMEDIATE, .edge0Latent = 256};
+  constexpr uint32_t bytes = splash::ops::edge0ExpertBytes(shape.edge0Latent, false);
+  constexpr uint64_t layer = uint64_t{shape.experts} * bytes, start = 16;
+  std::vector<uint8_t> records(start + 2 * layer);
+  for (uint32_t i = 0; i < 2 * shape.experts; ++i)
+    std::fill_n(records.data() + start + i * bytes, bytes, uint8_t(i + 1));
+  const auto path = directory / "edge0.bin";
+  splash::test::writeFile(path, records);
+  StreamedBlocks blocks;
+  for (uint32_t i = 0; i < 2; ++i) blocks.blocks.emplace_back().edge0 = {nullptr, start + i * layer, bytes};
+  const uint64_t minimum = ExpertStore::minimumBytes(blocks, shape);
+  ExpertStoreOptions options{.memoryBytes = minimum, .lentBytes = ExpertStore::wholeBytes(blocks, shape) - minimum,
+                             .readers = readers(), .fileCache = true};
+  auto file = std::make_shared<splash::model::WeightSource>(path);
+  for (auto &block : blocks.blocks) block.edge0.file = file.get();
+  blocks.sources = file;
+  blocks.checks = {[file] { file->checkUnchanged(); }};
+  ExpertStore store(backend, std::move(blocks), shape, options);
+  require(store.stats().slots == shape.experts && store.stats().arenaBytes == layer && !store.stats().resident,
+          "the Edge0 floor must hold one layer without loading it");
+  constexpr uint32_t predicted = 27;
+  std::vector<float> router(shape.experts * shape.hiddenSize);
+  router[predicted * shape.hiddenSize] = 10;
+  std::array<BlockMoeWeights, 2> weights;
+  weights[1].router = floatSegment(backend, router, shape.experts, shape.hiddenSize);
+  weights[1].sharedScalarGate = floatSegment(backend, std::vector<float>(shape.hiddenSize), 1, shape.hiddenSize);
+  for (uint32_t i = 0; i < 2; ++i) store.bind(i, weights[i]);
+  const auto verify = [&](uint32_t block, uint32_t expert) {
+    const auto &w = weights[block];
+    const uint32_t slot = static_cast<const uint32_t *>(w.slotTable.contents())[expert];
+    require(slot != MOE_SLOT_ABSENT, "Edge0 routed a missing slot");
+    const auto [chunk, local] = chunkOf(w.chunks, slot);
+    const auto *data = static_cast<const uint8_t *>(w.chunks.planes()->at(chunk).contents());
+    require(!std::memcmp(data + local * bytes, records.data() + start + block * layer + expert * bytes, bytes),
+            "Edge0 slot differs from its router id's packed record");
+    return slot;
+  };
+  const auto load = [&](uint32_t block, uint32_t first, uint32_t count) {
+    const bool decode = count == shape.expertsPerToken;
+    const StepPlan step = decode ? decodeStep(shape, 1, 1) : prefillStep(shape, count / shape.expertsPerToken);
+    Buffers b;
+    verifyLanes(backend, b, step);
+    b.moe.input = bfloatBuffer(backend, std::vector<float>(step.plan.rows() * shape.hiddenSize, 1), "edge0-input");
+    std::vector<MoeTileDescriptor> tiles;
+    for (uint32_t i = 0; i < count; ++i) tiles.push_back({first + i, 1, i});
+    const MoeTileCount grid{.tiles = count};
+    b.moe.scratch.tileDescriptors = upload(backend, tiles.data(), count * sizeof(MoeTileDescriptor), "edge0-tiles");
+    b.moe.scratch.tileCount = upload(backend, &grid, sizeof(grid), "edge0-count");
+    const MoeLoadPart part{&b.moe, &step.plan};
+    CommandGraph graph;
+    store.addLoad(graph, {&part, 1}, block);
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    const auto *loaded = static_cast<const uint32_t *>(weights[block].loadSlotTable.contents());
+    for (uint32_t i = first; i < first + count; ++i)
+      require(verify(block, i) == loaded[i], "Edge0 loaded the wrong slot");
+  };
+  // Hold the single predicted read until it is in flight, so even a fast command cannot skip over it.
+  gHoldAfter = start + layer + (predicted - 1) * bytes;
+  gHoldBefore = start + layer + (predicted + 1) * bytes;
+  gHeldReads = 0;
+  gHoldFile = uint64_t(file->identity()[1]);
+  load(0, 0, 4);
+  for (int wait = 0; !gHeldReads && wait < 1000; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  gHoldFile = 0;
+  load(1, predicted, 4);
+  const auto decode = store.stats().uses[1];
+  require(gHeldReads && decode.prefetched == 1 && decode.read == 8, "Edge0 did not reuse the predicted record");
+  load(1, predicted, 4);
+  require(store.stats().uses[1].readBytes == decode.readBytes, "Edge0 reread hot records");
+  load(1, 0, shape.experts);
+  require(static_cast<const uint32_t *>(weights[0].slotTable.contents())[0] == MOE_SLOT_ABSENT,
+          "Edge0 kept an evicted slot in its table");
+  growToCap(store);
+  load(0, 0, shape.experts);
+  require(store.whole() && releaseToFloor(store) == layer && !store.whole(), "Edge0 did not return its elastic chunk");
+  uint32_t moved = 0;
+  for (uint32_t i = 0; i < shape.experts; ++i)
+    if (static_cast<const uint32_t *>(weights[0].slotTable.contents())[i] != MOE_SLOT_ABSENT) {
+      verify(0, i);
+      ++moved;
+    }
+  require(moved, "Edge0 discarded the hot records instead of compacting their chunk");
+  growToCap(store);
+  while (store.fillFree()) {}
+  require(store.whole(), "Edge0 did not refill the regrown slots");
+  for (uint32_t b = 0; b < 2; ++b)
+    for (uint32_t i = 0; i < shape.experts; ++i) verify(b, i);
+}
+
+// A bad scale at the very end of a packed NVFP4 record must fail both kinds of fills before publishing its slot.
+void invalidEdge0Scale(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr MoeShape shape{.hiddenSize = 256, .experts = 2, .expertsPerToken = 1,
+                           .expertIntermediateSize = EDGE0_INTERMEDIATE, .edge0Latent = 1792};
+  constexpr uint32_t bytes = splash::ops::edge0ExpertBytes(shape.edge0Latent, true);
+  std::vector<uint8_t> records(shape.experts * bytes);
+  const uint32_t infinity = 0x7f800000;
+  std::memcpy(records.data() + records.size() - 2 * sizeof(float), &infinity, sizeof(infinity));
+  const auto path = directory / "edge0-bad-scale.bin";
+  splash::test::writeFile(path, records);
+  splash::model::WeightSource file(path);
+  StreamedBlocks blocks;
+  blocks.blocks.emplace_back().edge0 = {&file, 0, bytes};
+  ExpertStoreOptions options{.memoryBytes = ExpertStore::minimumBytes(blocks, shape), .readers = readers()};
+  bool rejected = false;
+  try {
+    ExpertStore whole(backend, blocks, shape, options);
+  } catch (const std::exception &error) {
+    rejected = std::string(error.what()).find("non-finite") != std::string::npos;
+  }
+  require(rejected, "Edge0 accepted a non-finite scale in a preloaded layer");
+  blocks.blocks.emplace_back().edge0 = {&file, 0, bytes};
+  options.memoryBytes = ExpertStore::minimumBytes(blocks, shape);
+  ExpertStore store(backend, std::move(blocks), shape, options);
+  require(!store.fillFree() && !store.stats().resident, "Edge0 idle fill published a malformed record");
 }
 
 // Every expert the last dispatch routed holds the reference's planes in its slot, a guest in the one its load gave it; a
@@ -2375,6 +2496,8 @@ int main(int argc, const char *argv[]) {
       MetalBackend backend(argv[1]);
       const splash::test::TemporaryDirectory directory("expert-store");
       int failures = 0;
+      streamedEdge0(backend, directory.path());
+      invalidEdge0Scale(backend, directory.path());
       splitFloorFileCache(backend, directory.path());
       checkStoreAllocation(backend, directory.path());
       for (const MoeShape &shape : kShapes) {

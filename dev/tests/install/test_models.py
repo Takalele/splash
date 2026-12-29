@@ -358,6 +358,7 @@ class InstallerTest(unittest.TestCase):
         draft.mkdir()
         for arguments, options in (
             (["--model", "owner/repo:UD-Q4_K_M"], {}),
+            (["--model", "owner/repo", "--edge0-draft", "mtp"], {"edge0_draft": "mtp"}),
             (
                 ["--model", "owner/repo", "--revision", "b" * 40, "--language-only"]
                 + ["--draft-model", os.path.relpath(draft)],

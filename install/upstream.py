@@ -1227,7 +1227,7 @@ def prepare(selection):
     installed = None
     if kind == models.ASSEMBLY:
         try:
-            installed = assembly.verify(selection.link)
+            installed = assembly.verify(selection.link, edge0_draft=selection.edge0_draft)
         except (models.ModelError, OSError) as error:
             print(f"Reinstalling {selection.model}: {error}", flush=True)
     installed_commit = installed and installed["sources"]["target"]["revision"]
@@ -1535,7 +1535,7 @@ def _retain_installed(selection):
     return why it does not verify, or None."""
     with models.installation_lock(selection.models_root):
         try:
-            installed = assembly.verify(selection.link)
+            installed = assembly.verify(selection.link, edge0_draft=selection.edge0_draft)
         except (models.ModelError, OSError) as error:
             return error
         hub.repair_pins(selection.link, assembly.pins(installed))
@@ -1557,7 +1557,14 @@ def _install(
     ):
         if language_only is None:
             language_only = selection.language_only
-        target = inspect_target(repo, selection.variant, language_only, Path(scratch))
+
+        def inspect(text_only):
+            target = inspect_target(repo, selection.variant, text_only, Path(scratch))
+            if selection.edge0_draft == "mtp":
+                return with_edge0_mtp(repo, target)
+            return target
+
+        target = inspect(language_only)
         # A tokenizer its release serves is checked before the draft is.
         tokenizer, borrowed = None, {}
         if target.tokenizer is not None:
@@ -1574,9 +1581,9 @@ def _install(
             links.update(draft.located(draft.files))
         links.update(borrowed.values())
         downloading.enter_context(assembly.keeping(selection.models_root, links))
-        following = sum(size for size, _ in repo.missing(names))
         files = {}
         if draft is not None:
+            following = sum(size for size, _ in repo.missing(names))
             draft, files = _draft(target, installed, draft, following)
         files |= borrowed
         vision = "disabled" if target.vision_format == "none" else "enabled"
@@ -1593,7 +1600,7 @@ def _install(
                 target,
                 downloaded,
                 Path(scratch),
-                lambda: inspect_target(repo, selection.variant, True, Path(scratch)),
+                lambda: inspect(True),
             )
         except models.VisionError as error:
             raise models.VisionError(
@@ -1773,13 +1780,34 @@ def bring_records_current(models_root, first=None):
 
 
 def publish(
-    models_root, link, record, files, *, keep_tower=False, base=None, handoff=None
+    models_root,
+    link,
+    record,
+    files,
+    *,
+    keep_tower=False,
+    base=None,
+    handoff=None,
+    target_cache=None,
 ):
     """Publish the assembly of record and files (assembly path -> source file) at link,
     or with keep_tower return the one there that has its commit's tower."""
     models_root.mkdir(parents=True, exist_ok=True)
     # One record per linked file, however many assembly paths link it.
-    records = _file_records(assembly.recorded(link), set(files.values()))
+    previous = assembly.recorded(link)
+    if previous is None and target_cache is not None:
+        cached = assembly.recorded(target_cache)
+        if cached and cached["sources"]["target"] == record["sources"]["target"]:
+            # Reuse only target file digests, under the usual path/size/mtime
+            # rules. An arbitrary local component must never vouch for a file.
+            previous = {
+                "files": {
+                    name: entry
+                    for name, entry in cached["files"].items()
+                    if name.startswith("target/")
+                }
+            }
+    records = _file_records(previous, set(files.values()))
     # Everything written under the models root is written under the lock.
     with models.installation_lock(models_root):
         # The record of the assembly the link names, which this one replaces.
@@ -1907,6 +1935,8 @@ def _changes(installed, family, draft):
 def _resolve_draft(family, selection, installed, target):
     """The draft's repository at its commit, by one request where the Hub answered for
     the target; else the installed one, or one the Hub cache holds."""
+    if selection.edge0_draft == "mtp":
+        return None
     if family.draft_repo is None and not (
         selection.draft_model or selection.draft_revision
     ):
@@ -2046,6 +2076,25 @@ def _draft(target, installed, draft, following=0):
 def _at(repo):
     """repo@commit, or a local directory's path."""
     return f"{repo.name}@{repo.revision[:12]}" if repo.revision else repo.name
+
+
+def with_edge0_mtp(repo, target):
+    """Select only the pack's own predictor, checked before downloading weights."""
+    if target.format != "gguf" or "target/" + edge0.MANIFEST not in target.files:
+        raise models.ModelError("--edge0-draft mtp requires an Edge0 pack")
+    if missing := set(edge0.MTP_FILES.values()) - repo.files:
+        raise models.ModelError(f"{repo.name} lacks " + ", ".join(sorted(missing)))
+    config = target.headers.parent / "draft/config.json"
+    config.parent.mkdir()
+    config.write_bytes(models.json_bytes(edge0.MTP_CONFIG))
+    check_model(
+        target.format,
+        target.vision_format,
+        target.config,
+        headers=target.headers,
+        draft=config,
+    )
+    return replace(target, files=target.files | edge0.MTP_FILES)
 
 
 def draft_files(repo, target, following=0):

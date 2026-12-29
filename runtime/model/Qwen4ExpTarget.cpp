@@ -387,7 +387,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
                    linear(step).plan(planProj, step.rows).input());
         // The mix just written is what the draft reads as the previous layer's output.
         if (geometry_.draftReads == DraftReads::NextMix && index) addDraftCapture(step, index - 1, b.normalized);
-        planOutputRows(step, index);
+        planOutputRows(step, index, geometry_.edge0Mtp);
         if constexpr (std::is_same_v<std::remove_cvref_t<decltype(mixer)>, QwenGdnWeights>)
           addPrefillMixer(step, mixer, input, {h.branch, {}});
         else
@@ -480,6 +480,19 @@ void Qwen4ExpTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t index) const
   if (!defersCombine(step, index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.ffnBranch, h.ffnWeights, hyperShape(geometry_),
                                      step.outputRows());
+  if (geometry_.edge0Mtp) {
+    if (index + 1 != applications_.size()) return;
+    const uint32_t width = geometry_.streamWidth();
+    const auto copy = [&](const metal::MetalBuffer &to, uint32_t first, uint32_t offset, uint32_t rows) {
+      ops::RowCopy::add(step.graph, h.streams, {first, width, 0, geometry_.hyperStreamElement}, to,
+                        {offset, width}, rows, width);
+    };
+    if (step.decode) copy(step.decode->capturedTargetHidden, 0, 0, step.rows);
+    else forEachPrefillCapture(step, index, [&](uint32_t, uint32_t source, uint32_t destination, uint32_t rows) {
+      copy(step.buffers.captured, source, destination, rows);
+    });
+    return;
+  }
   // Drafts that do not read the next mix read the mean of the layer's streams.
   if (geometry_.draftReads == DraftReads::NextMix) return;
   if (step.decode) {

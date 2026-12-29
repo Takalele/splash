@@ -56,9 +56,10 @@ def prepare_local_model(
     mmproj=None,
     lora=None,
     language_only=False,
+    edge0_draft="dflash2",
     models_dir=paths.MODELS,
 ):
-    """Prepare the target and its DFlash2 draft for the server, and return
+    """Prepare the target and its predictor for the server, and return
     the directory the server loads, an absolute pathlib.Path.
 
     target: a GGUF file, any part of a split GGUF naming all of them, which
@@ -87,6 +88,8 @@ def prepare_local_model(
     unchanged. For the modules it accepts and their ranks and scales, see
     docs/models.md, LoRA adapters.
     language_only: serve text only.
+    edge0_draft: "dflash2" (default), or "mtp" for the predictor in an
+    Edge0 pack's mtp/ directory, which needs no draft directory or Hub cache.
     models_dir: where prepared models are kept, Splash's own models
     directory by default. Preparations there run one at a time, beside the
     installations `splash serve` makes.
@@ -111,12 +114,14 @@ def prepare_local_model(
     """
     target = _path(target)
     try:
-        return _prepare_paths(target, draft, mmproj, lora, language_only, models_dir)
+        return _prepare_paths(
+            target, draft, mmproj, lora, language_only, models_dir, edge0_draft
+        )
     except ModelError as error:
         raise type(error)(f"cannot prepare {target}: {error}") from None
 
 
-def _prepare_paths(target, draft, mmproj, lora, language_only, models_dir):
+def _prepare_paths(target, draft, mmproj, lora, language_only, models_dir, edge0_draft):
     """prepare_local_model of an absolute target, whose ModelError gives the
     reason alone."""
     draft = None if draft is None else _path(draft)
@@ -139,10 +144,12 @@ def _prepare_paths(target, draft, mmproj, lora, language_only, models_dir):
         )
     adapter = _lora_files(lora) if lora else {}
     link = models.local_selection_link(
-        models_root, target, draft, mmproj, language_only, lora
+        models_root, target, draft, mmproj, language_only, lora, edge0_draft=edge0_draft
     )
     with tempfile.TemporaryDirectory(prefix="splash-target-") as scratch:
         source, inspected = _inspect(target, mmproj, language_only, Path(scratch))
+        if edge0_draft == "mtp":
+            inspected = upstream.with_edge0_mtp(source, inspected)
         inspected = _prepared_tower(target, mmproj, source, inspected, Path(scratch))
         tokenizer, files = None, {}
         if inspected.tokenizer is not None:
@@ -150,23 +157,33 @@ def _prepare_paths(target, draft, mmproj, lora, language_only, models_dir):
                 source, inspected.tokenizer, lambda: _release(inspected.tokenizer)
             )
         repo = None
-        if inspected.family.draft_repo is not None:
-            repo = _draft(inspected.family, draft)
-            files |= upstream.draft_files(repo, inspected)
-        else:
+        if inspected.family.draft_repo is None:
             if lora:
-                raise ModelError(
-                    "a model with its own predictor takes no LoRA adapter"
-                )
+                raise ModelError("a model with its own predictor takes no LoRA adapter")
             if draft:
                 repo = hub.Repository.local_directory(draft)
-                files |= upstream.draft_files(repo, inspected)
+        elif edge0_draft != "mtp":
+            repo = _draft(inspected.family, draft)
+        if repo is not None:
+            files |= upstream.draft_files(repo, inspected)
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
     files |= adapter
     record = upstream.assembly_record(
         str(target), inspected, source, repo, tokenizer=tokenizer
     )
-    return upstream.publish(models_root, link, record, files)
+    other = None
+    if "target/" + edge0.MANIFEST in files and not link.is_symlink():
+        # Switching predictors should not hash the same tens of GB again.
+        other = models.local_selection_link(
+            models_root,
+            target,
+            None,
+            mmproj,
+            language_only,
+            lora,
+            edge0_draft="dflash2" if edge0_draft == "mtp" else "mtp",
+        )
+    return upstream.publish(models_root, link, record, files, target_cache=other)
 
 
 def _prepared_tower(target, mmproj, source, inspected, scratch):
@@ -216,6 +233,9 @@ def _from_installation(args):
         or link.parent.parent.resolve() != root
     ):
         raise ModelError(f"{link} is not an installation of {args.installed}")
+    models.validate_edge0_draft(args.edge0_draft, args.draft_model)
+    if (args.edge0_draft == "mtp") != edge0.uses_mtp(record["files"]):
+        raise ModelError(f"installed draft does not match --edge0-draft {args.edge0_draft}")
     family = families.named(record["family"])
     if (
         record["target_format"] == "mistral"
@@ -337,7 +357,7 @@ def _inspect(target, mmproj, language_only, scratch):
         raise ModelError("it does not exist")
     files = {name: directory / name for name in names}
     if names == [edge0.SKELETON]:
-        companions = edge0.COMPANIONS | edge0.SCALES
+        companions = edge0.COMPANIONS | edge0.SCALES | set(edge0.MTP_FILES.values())
         if available is None:
             available = {n for n in companions if (directory / n).is_file()}
         files.update((n, directory / n) for n in companions & available)
@@ -484,7 +504,7 @@ def _main(argv=None):
     refusal as a serve record failure."""
     import argparse
 
-    from server import serve_record
+    from server import serve_options, serve_record
 
     parser = argparse.ArgumentParser(description="Prepare local Splash model files")
     parser.add_argument("target")
@@ -492,6 +512,7 @@ def _main(argv=None):
     parser.add_argument("--handoff", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--models", type=Path, default=paths.MODELS)
     parser.add_argument("--draft-model")
+    parser.add_argument(serve_options.EDGE0_DRAFT.flag, **serve_options.EDGE0_DRAFT.options)
     parser.add_argument("--mmproj")
     parser.add_argument("--lora")
     parser.add_argument("--language-only", action="store_true")
@@ -509,6 +530,7 @@ def _main(argv=None):
                     args.lora,
                     args.language_only,
                     args.models,
+                    args.edge0_draft,
                 )
         print(prepared)
     except ModelError as error:

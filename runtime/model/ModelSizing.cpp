@@ -3,6 +3,7 @@
 #include "model/DraftCheckpoint.hpp"
 #include "model/Edge0.hpp"
 #include "model/Edge0Ple.hpp"
+#include "model/Edge0MtpWeights.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/Fv51File.hpp"
 #include "model/GgufPreparation.hpp"
@@ -111,7 +112,7 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
               },
               streams, plan.layerImages);
           if (layout.edge0Latent)
-            weights.loadedBytes += edge0WeightBytes(directory, layout.edge0Latent, layout.edge0Nvfp4);
+            sizeEdge0Weights(weights, directory, layout.moeBlockShape(), layout.edge0Nvfp4, streams.streamExperts);
           return weights;
         }
         const SafetensorsCheckpoint checkpoint(directory, SourceContents::Files, &descriptor.oqh);
@@ -122,7 +123,8 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
             streams, plan.layerImages);
       },
       descriptor.target);
-  result.draftBytes = draftImageBytes(root / "draft", descriptor.draft);
+  result.draftBytes = descriptor.draft.edge0Mtp ? edge0MtpWeightBytes(root / "draft")
+                                              : draftImageBytes(root / "draft", descriptor.draft);
   result.loadedBytes += result.draftBytes;
   if (descriptor.loopAdapter)
     result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));

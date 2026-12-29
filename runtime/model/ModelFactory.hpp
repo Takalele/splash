@@ -24,6 +24,7 @@
 namespace splash::ops {
 class AneFfn;
 class AneMoe;
+struct Edge0MtpWeights;
 struct AneMoeLayer;
 } // namespace splash::ops
 
@@ -66,6 +67,7 @@ struct LoadedModel final {
   std::shared_ptr<WeightImages> images;
   TargetWeights target;
   DFlashDraftWeights draft;
+  std::shared_ptr<const ops::Edge0MtpWeights> edge0Mtp;
   VisionTowerWeights vision;
   std::string manifestFingerprintSha256;
 

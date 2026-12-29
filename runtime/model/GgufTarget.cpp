@@ -71,7 +71,7 @@ std::vector<ops::Edge0Weights> GgufTargetLoader::loadEdge0(const QwenTargetDimen
   const auto directory = file().source().path().parent_path();
   planned_->ple.emplace(std::vector{directory / "ple-fp8.gguf"});
   planned_->images.push_back(edge0PleImage(pleFile(), layout.pleLayer, layout.pleHeadDimension));
-  return loadEdge0Weights(weightImages(), directory, layout.edge0Latent, layout.edge0Nvfp4, records);
+  return loadEdge0Weights(weightImages(), directory, layout.edge0Latent, layout.edge0Nvfp4, streamsExperts(), records);
 }
 
 std::optional<TargetImages::StreamedTable> GgufTargetLoader::streamTable() const {

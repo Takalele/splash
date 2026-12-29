@@ -46,6 +46,31 @@ from pathlib import Path
 # wrote; (handed over) or (fenced) where a kernel fences for the device.
 OWN: tuple[tuple[str, str, str], ...] = (
     (
+        "edge0_pool",
+        "down",
+        "each token's groups partition its routes; each thread reduces one float4 into its first route",
+    ),
+    (
+        "edge0_mtp_prepare",
+        "query_gate",
+        "one SIMD group per query head; each lane owns both halves of its rotary pair",
+    ),
+    (
+        "edge0_mtp_write_f32 edge0_mtp_write_bf16",
+        "streams",
+        "one threadgroup per stream adds the branch to disjoint channels",
+    ),
+    (
+        "edge0_mtp_route edge0_mtp_gate_up",
+        "s",
+        "one group reads logits and writes routes; a later dispatch reads routes and writes distinct middle rows",
+    ),
+    (
+        "edge0_mtp_select",
+        "scores, sizes",
+        "lane zero of a single SIMD group appends the next token in successive dispatches",
+    ),
+    (
         "dense_linear_*_residual gguf_prefill_*_dense_*residual ane_ffn_join"
         " dense_linear_*_silu_gated gguf_prefill_*_dense_silu_gated",
         "output",

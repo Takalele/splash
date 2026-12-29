@@ -34,6 +34,8 @@ The paths an assembly links, and what reads each:
                          DraftCheckpoint.cpp), with the mask token's
                          embedding, draft/mask_embedding.safetensors, when
                          the release ships one
+  draft/config.json, draft/dense.txt, draft/dense.bin, draft/experts.bin,
+  draft/draft_vocab.bin  Edge0's MTP marker and the pack's own predictor
   vision/<shard>         the MLX shards holding a vision tower's tensors
                          (VisionLoader.cpp, through SafetensorsCheckpoint.mm)
   vision/mmproj.gguf     the GGUF vision projector (VisionLoader.cpp)
@@ -174,12 +176,18 @@ def _digest_of(path, digest):
     return models.hash_file(path, hashlib.sha1(f"blob {size}\0".encode()))
 
 
-def verify(assembly: Path, *, full=False):
+def verify(assembly: Path, *, full=False, edge0_draft=None):
     """The record of an assembly, or of what a selection link names, if its links hold
     the files recorded; with full, by their content."""
     record = _read(assembly)
     if record is None:
         raise models.ModelError("invalid resolved model record")
+    if edge0_draft is not None and (edge0_draft == "mtp") != edge0.uses_mtp(
+        record["files"]
+    ):
+        raise models.ModelError(
+            f"installed draft does not match --edge0-draft {edge0_draft}"
+        )
     verify_files(assembly, record["files"], full=full)
     return record
 
@@ -241,6 +249,18 @@ def _well_formed(record):
         and "metadata" in record
     )
     has_metadata = gguf_target or derived_tekken
+    if isinstance(files, dict) and edge0.uses_mtp(files):
+        # The predictor is part of the target snapshot, never a separate source.
+        if not (
+            gguf_target
+            and "target/" + edge0.MANIFEST in files
+            and "draft/config.json" in files
+            and edge0.MTP_FILES.keys() <= files.keys()
+            and isinstance(sources, dict)
+            and set(sources) == {"target"}
+        ):
+            return False
+        embedded_predictor = True
     return (
         set(record) - OPTIONAL_RECORD_KEYS
         == RECORD_KEYS | ({"metadata"} if has_metadata else set())
@@ -295,7 +315,8 @@ def _well_formed(record):
 def source_files(record):
     """The records of record's files but for local components, which never become
     Hub-owned just because they are in a subdirectory of a source's snapshot."""
-    local_draft = record["sources"].get("draft", {}).get("revision") is None
+    draft = record["sources"].get("draft")
+    local_draft = draft is not None and draft["revision"] is None
     for name, entry in record["files"].items():
         if name.startswith("lora/") or (local_draft and name.startswith("draft/")):
             continue
@@ -430,14 +451,16 @@ def vocabulary(path: Path) -> int:
     if (root / "target/params.json").is_file():
         config = "target/params.json"
         size = models.read_json(root / config).get("vocab_size")
-    elif (root / "draft/config.json").is_file():
-        config = "draft/config.json"
-        size = models.read_json(root / config).get("vocab_size")
     else:
-        config = "config.json"
-        data = models.read_json(root / config)
-        text = data.get("text_config")
-        size = (text if isinstance(text, dict) else data).get("vocab_size")
+        config = "draft/config.json"
+        draft = models.read_json(root / config) if (root / config).is_file() else None
+        if draft is not None and draft != edge0.MTP_CONFIG:
+            size = draft.get("vocab_size")
+        else:
+            config = "config.json"
+            data = models.read_json(root / config)
+            text = data.get("text_config")
+            size = (text if isinstance(text, dict) else data).get("vocab_size")
     if type(size) is not int or size <= 0:
         raise models.ModelError(f"{path}/{config} names no vocabulary size")
     return size
@@ -456,7 +479,7 @@ def _metadata_inputs(files):
     return targets + ([GGUF_VISION] if GGUF_VISION in files else [])
 
 
-def _metadata_key(sources):
+def _metadata_key(sources, *, mtp=False):
     """The .metadata entry of these source records: their content, gguf.ADAPTER and the
     tokenizers library that writes tokenizer.json."""
     from importlib.metadata import version
@@ -466,6 +489,8 @@ def _metadata_key(sources):
         "adapter": gguf.ADAPTER,
         "tokenizers": version("tokenizers"),
     }
+    if mtp:
+        identity["draft"] = edge0.MTP_CONFIG
     return hashlib.sha256(models.json_bytes(identity)).hexdigest()
 
 
@@ -473,7 +498,8 @@ def metadata_key(file_records):
     """The key of the metadata this release derives from an assembly's GGUF
     files, given each assembly path's file record."""
     return _metadata_key(
-        [file_records[name] for name in _metadata_inputs(file_records)]
+        [file_records[name] for name in _metadata_inputs(file_records)],
+        mtp=edge0.uses_mtp(file_records),
     )
 
 
@@ -483,7 +509,8 @@ def derived_metadata(models_root: Path, files, records):
     names = _metadata_inputs(files)
     inputs = [files[name] for name in names]
     sources = [records[path] for path in inputs]
-    key = _metadata_key(sources)
+    mtp = edge0.uses_mtp(files)
+    key = _metadata_key(sources, mtp=mtp)
 
     def write(stage):
         manifest = files.get("target/" + edge0.MANIFEST)
@@ -493,6 +520,8 @@ def derived_metadata(models_root: Path, files, records):
             parts=(files[name] for name in names[1:] if name != GGUF_VISION and name.endswith(".gguf")),
             edge0=edge0.model_name(manifest) if manifest else None,
         )
+        if mtp:
+            contents["draft/config.json"] = models.json_bytes(edge0.MTP_CONFIG)
         # A source written while it was read no longer has its record's times.
         current = [
             file_record(path, source)
@@ -508,7 +537,7 @@ def derived_metadata(models_root: Path, files, records):
         _write_durably(stage / "files.json", models.json_bytes(hashes))
 
     entry = models_root / ".metadata" / key
-    _reuse_or_write(entry, write, _check_metadata)
+    _reuse_or_write(entry, write, lambda path: _check_metadata(path, mtp=mtp))
     hashes = models.read_json(entry / "files.json")
     derived = {name: entry / name for name in hashes}
     if "tokenizer/tokenizer.json" in derived:
@@ -534,10 +563,15 @@ def derived_tekken(models_root: Path, tokenizer_path: Path, source_record):
     return key, {"tokenizer/tekken.json": entry / "tokenizer/tekken.json"}
 
 
-def _check_metadata(entry):
+def _check_metadata(entry, *, mtp=False):
     """Raise unless a metadata entry holds its files as its files.json lists them."""
     hashes = models.read_json(entry / "files.json")
-    if set(hashes) not in (
+    if mtp:
+        if set(hashes) != {*gguf.DERIVED_FILES, "draft/config.json"} or (
+            models.read_json(entry / "draft/config.json") != edge0.MTP_CONFIG
+        ):
+            raise models.ModelError("invalid prepared Edge0 MTP metadata")
+    elif set(hashes) not in (
         set(gguf.DERIVED_FILES),
         set(gguf.TEKKEN_DERIVED_FILES),
         {"tokenizer/tekken.json"},

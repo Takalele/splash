@@ -341,6 +341,7 @@ class InstalledComponentsTests(unittest.TestCase):
         return SimpleNamespace(
             installed=base.model,
             target=base.link,
+            edge0_draft="dflash2",
             models=base.models_root,
             lora=self.lora,
             draft_model=None,

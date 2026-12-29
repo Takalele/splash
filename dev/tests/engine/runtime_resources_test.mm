@@ -535,6 +535,10 @@ void testPersistentCacheNamespace() {
     require(persistentCacheNamespace(bf16, model.stateLayout) != persistentCacheNamespace(automatic, model.stateLayout) &&
                 persistentCacheNamespace(bf16, model.stateLayout) == persistentCacheNamespace(otherBuild, model.stateLayout),
             "bf16 activations shared auto's cache namespace, or the build changed theirs");
+    RuntimeCacheIdentity projected = automatic;
+    projected.edge0Projections = true;
+    require(persistentCacheNamespace(projected, model.stateLayout) != persistentCacheNamespace(automatic, model.stateLayout),
+            "the ANE's requantized Edge0 projections reused previous GPU-only D/U states");
     // As does a dense model whose prompts the GPU read alone, under either activations.
     for (const RuntimeCacheIdentity &split : {automatic, bf16}) {
       RuntimeCacheIdentity alone = split;

@@ -89,14 +89,17 @@ struct DFlashDraftLayout final {
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> targetLayers{};
   uint32_t targetLayerCount = 0;
   uint32_t longestBlock = SPLASH_DRAFT_QUERY_ROWS;
+  bool edge0Mtp = false;
 
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
-    return {layers, kvHeads, attentionHeadDimension, hiddenSize};
+    return {layers, kvHeads, attentionHeadDimension, hiddenSize, edge0Mtp};
   }
   [[nodiscard]] constexpr std::span<const uint32_t> targetLayerIds() const noexcept {
     return {targetLayers.data(), targetLayerCount};
   }
-  [[nodiscard]] constexpr uint32_t targetHiddenSize() const noexcept { return hiddenSize * targetLayerCount; }
+  [[nodiscard]] constexpr uint32_t targetHiddenSize() const noexcept {
+    return edge0Mtp ? SPLASH_EDGE0_MTP_RESIDUAL : hiddenSize * targetLayerCount;
+  }
   [[nodiscard]] constexpr ops::DraftAttentionShape
   attentionShape(uint32_t block = SPLASH_DRAFT_QUERY_ROWS) const noexcept {
     return {hiddenSize, dynamicSize, qkvSize, attentionSize,

@@ -57,6 +57,9 @@ ACCEPTED_CONTEXTS = {
 REFUSED_CONTEXTS = ("0", "-1", "1048577", "1025K", "2M", "1.5M", "M", "bad")
 # Every shared option: accepted arguments with their value, and refused ones.
 OPTIONS = {
+    "--edge0-draft": values(
+        "--edge0-draft", {"dflash2": "dflash2", "mtp": "mtp"}, ("", "dflash", "auto")
+    ),
     # An address, which the bind checks, or a UNIX socket's path.
     "--host": values(
         "--host",
@@ -681,6 +684,16 @@ class ServeOptionsTests(unittest.TestCase):
             for value in ("-1", "65536"):
                 with self.assertRaises(SystemExit):
                     api.parse_args([*required, "--port", value])
+
+    def test_only_mtp_needs_a_native_edge0_draft_option(self):
+        for mode in ("dflash2", "mtp"):
+            with self.subTest(mode=mode):
+                args = api.parse_args([*SERVER_ARGS, "--edge0-draft", mode])
+                command = api._native_command(args, args.model_root)
+                if mode == "mtp":
+                    self.assertEqual(command[command.index("--edge0-draft") + 1], mode)
+                else:
+                    self.assertNotIn("--edge0-draft", command)
 
     def test_native_command_passes_each_serve_option(self):
         model = "community/custom-splash"

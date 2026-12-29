@@ -142,7 +142,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // The window served with the RoPE scaling, which everything sized by the context follows.
   [[nodiscard]] uint32_t contextTokens() const noexcept { return servedContextTokens(ropeScaling); }
   [[nodiscard]] constexpr uint32_t capturedHiddenSize() const noexcept {
-    return hiddenSize * captureLayerCount;
+    return edge0Mtp ? streamWidth() : hiddenSize * captureLayerCount;
   }
   // For the a-th attention layer, not the a-th layer.
   [[nodiscard]] constexpr ops::AttentionVariant attentionVariant(uint32_t attention) const noexcept {
@@ -623,6 +623,10 @@ protected:
           const bool aneShared = !ffn->sharedLora && runs[run].aneMoe && runs[run].readRows.empty() &&
                                  aneMoeCanQueueShared(runs[run].aneMoe, runs[run].outputRows(), futureMixers);
           runs[run].ffn.skipShared = aneShared;
+          if (ffn->edge0) {
+            runs[run].ffn.aneEdge0 = runs[run].aneMoe;
+            runs[run].ffn.futureMixers = futureMixers;
+          }
           if (aneShared) addAneMoeShared(runs[run], index);
           ops::MoE::addRouting(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
           parts.push_back({&runs[run].ffn, &*runs[run].moe});

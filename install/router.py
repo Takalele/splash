@@ -23,6 +23,7 @@ Standard library and the launcher's modules alone, as the launcher.
 """
 
 import argparse
+import contextlib
 import copy
 import json
 import os
@@ -39,7 +40,7 @@ from pathlib import Path
 
 from server import diagnostics, serve_options, serve_record
 
-from . import families, launcher, paths
+from . import edge0, families, launcher, paths
 from . import models as model_artifacts
 
 # How often a start's record is read while the server it started loads.
@@ -71,10 +72,11 @@ class Installed:
     link: Path
     language_only: bool = False
     local_source: bool = False
+    edge0_draft: str | None = None
 
 
 def _present(link):
-    """The model ID the assembly at `link` records, while every file it names
+    """The installation at `link`, while every file it names
     is on this Mac (as `present` in install/cached.py has it) and the
     assembly is one a server can start; else None. A server holds only an
     assembly Splash prepared, under its models root's .resolved
@@ -93,40 +95,49 @@ def _present(link):
         for item in files
     ):
         return None
-    return model
+    mode = None
+    if "target/" + edge0.MANIFEST in record["files"]:
+        mode = "mtp" if edge0.uses_mtp(record["files"]) else "dflash2"
+    if link.parent.name != ".selections":
+        return Installed(model, link, edge0_draft=mode)
+    if model.startswith("/"):
+        return None
+    # Only the public Hub selections, not pinned revisions or local components.
+    for text_only in (False, True) if mode == "mtp" else (True,):
+        try:
+            expected = model_artifacts.selection_link(
+                link.parent.parent,
+                model,
+                language_only=text_only,
+                edge0_draft=mode or "dflash2",
+            )
+        except model_artifacts.ModelError:
+            return None
+        if expected == link:
+            return Installed(model, link, text_only, edge0_draft=mode)
+    return None
 
 
-def installed_models(models_root):
-    """Every model installed under `models_root` as the app lists them
-    (Runtime.installedModels): each OWNER/REPO[:VARIANT] link, and a model
-    installed with --language-only alone under the link of that option,
-    where it has no link of its own. Sorted by ID."""
-    models_root = Path(models_root)
+def installed_models(models_root, *, options=None, edge0_draft="dflash2"):
+    """Public Hub selections sorted by ID, preferring the requested predictor
+    and then the full model over a language-only installation."""
     found = {}
-    for link in model_artifacts.selection_links(models_root):
-        if link.parent.name.startswith("."):
+    for link in model_artifacts.selection_links(Path(models_root)):
+        if link.parent.name.startswith(".") and link.parent.name != ".selections":
             continue
-        model = _present(link)
-        if model is not None:
-            found[model] = Installed(model, link)
-    selections = models_root / ".selections"
-    if selections.is_dir():
-        for link in selections.iterdir():
-            model = _present(link)
-            if model is None or model in found or model.startswith("/"):
-                continue
-            try:
-                expected = model_artifacts.selection_link(
-                    models_root, model, language_only=True
-                )
-            except (ValueError, argparse.ArgumentTypeError):
-                continue
-            if expected.name == link.name:
-                found[model] = Installed(model, link, language_only=True)
-    return [found[model] for model in sorted(found)]
+        item = _present(link)
+        if item is None:
+            continue
+        wanted = (options or {}).get(item.model, {}).get("edge0_draft", edge0_draft)
+        rank = (item.edge0_draft != wanted, item.language_only)
+        if item.model not in found or rank < found[item.model][0]:
+            found[item.model] = (rank, item)
+    return [found[model][1] for model in sorted(found)]
 
 
-def installed_models_in(roots, *, preferred_roots=None, local_models=None):
+def installed_models_in(
+    roots, *, preferred_roots=None, local_models=None, options=None, edge0_draft="dflash2"
+):
     """Every installed model across `roots` (plus any explicit local `model-dir`
     entries in `local_models`). Missing directories are skipped quietly. Where
     `preferred_roots` names a model's configured `models-dir`, an installation
@@ -146,18 +157,22 @@ def installed_models_in(roots, *, preferred_roots=None, local_models=None):
     for root in scanned_roots:
         if not root.is_dir():
             continue
-        entries = {item.model: item for item in installed_models(root)}
-        by_root[root] = entries
+        entries = installed_models(root, options=options, edge0_draft=edge0_draft)
+        by_root[root] = {item.model: item for item in entries}
     for model_id, root in preferred.items():
         path = Path(root).expanduser()
         if model_id in by_root.get(path, ()):
             found[model_id] = by_root[path][model_id]
     for root in scanned_roots:
         for model_id, item in by_root.get(root, {}).items():
-            found.setdefault(model_id, item)
+            current = found.get(model_id)
+            if current is None:
+                found[model_id] = item
+            elif model_id not in preferred and item.edge0_draft:
+                wanted = (options or {}).get(model_id, {}).get("edge0_draft", edge0_draft)
+                if current.edge0_draft != wanted and item.edge0_draft == wanted:
+                    found[model_id] = item
     for model_id, local_path in (local_models or {}).items():
-        if model_id in found:
-            continue
         path = Path(local_path).expanduser()
         if path.exists():
             found[model_id] = Installed(model_id, path, local_source=True)
@@ -1400,18 +1415,31 @@ def _spawner(
         served.language_only = installed.language_only
         served.host = f"unix:{socket_path}"
         link = installed.link
-        if installed.local_source:
-            import contextlib
-
-            # The first model's local components do not belong to another GGUF
-            # or MLX checkpoint selected through the router.
-            if installed.model != args.model:
-                served.draft_model = served.mmproj = served.lora = None
-            per_model = active_overrides.for_model(installed.model)
+        per_model = active_overrides.for_model(installed.model)
+        served.edge0_draft = per_model.get("edge0_draft", args.global_edge0_draft)
+        first = installed.model == args.model
+        if not first:
+            # Neither a local component nor a pack-specific option applies to
+            # an unrelated model just because it was given for the first one.
+            served.draft_model = served.draft_revision = None
+            served.mmproj = served.lora = None
+            if (
+                served.edge0_draft == "mtp"
+                and "edge0_draft" not in per_model
+                and installed.edge0_draft is None
+                and not (
+                    installed.local_source
+                    and (link.name == edge0.SKELETON or (link / edge0.SKELETON).is_file())
+                )
+            ):
+                served.edge0_draft = "dflash2"
+        change_draft = installed.edge0_draft and served.edge0_draft != installed.edge0_draft
+        if installed.local_source or (first and args.model_dir and change_draft):
             for prep_dest in ("draft_model", "mmproj", "lora", "language_only"):
                 if prep_dest in per_model:
                     setattr(served, prep_dest, copy.copy(per_model[prep_dest]))
-            served.model_dir = installed.link
+            if installed.local_source:
+                served.model_dir = installed.link
             target_root = active_overrides.models_dir_for(installed.model) or getattr(
                 args, "models_dir", None
             ) or paths.MODELS
@@ -1419,6 +1447,25 @@ def _spawner(
                 link = launcher._prepare_local_model(
                     served, locks, models_root=target_root
                 )
+        elif change_draft:
+            # The requested mode has no installation here yet. Reuse the Hub
+            # cache and its offline rules rather than relabelling an assembly.
+            selection = model_artifacts.Selection.of(
+                link.parent.parent,
+                installed.model,
+                revision=args.revision if first else None,
+                language_only=installed.language_only,
+                draft_model=served.draft_model,
+                draft_revision=served.draft_revision,
+                edge0_draft=served.edge0_draft,
+            )
+            launcher._install_selection(selection)
+            link = selection.link
+            if served.lora:
+                with contextlib.ExitStack() as locks:
+                    link = launcher._prepare_local_model(
+                        served, locks, installed=link, models_root=selection.models_root
+                    )
         family = _model_family(link)
         _adapt_served_args(
             served,
@@ -1555,17 +1602,37 @@ def route(args, first_link, record, *, spawn=None, catalog=None):
                 scan_roots,
                 preferred_roots=active.per_model_models_dir,
                 local_models=active.per_model_local_dir,
+                options=active.options,
+                edge0_draft=args.global_edge0_draft,
             )
             if catalog is None
             else catalog()
         )
         # The first model, as `splash serve` was given it, stays one a
         # request may name: model files on this Mac have no link of their own.
-        if not any(item.model == first.model for item in found):
-            found = [first, *found]
-        return found
+        if not first.edge0_draft:
+            if not any(item.model == first.model for item in found):
+                found = [first, *found]
+            return found
+        desired = active.for_model(first.model).get("edge0_draft", args.global_edge0_draft)
+        keep_source = args.model_dir or args.revision or args.draft_model or args.lora
+        for index, item in enumerate(found):
+            if item.model != first.model:
+                continue
+            if (
+                active.local_dir_for(first.model) == overrides.local_dir_for(first.model)
+                and active.models_dir_for(first.model) == overrides.models_dir_for(first.model)
+                and (first.edge0_draft == desired or keep_source)
+            ):
+                found[index] = first
+            return found
+        return [first, *found]
 
-    first = Installed(args.model, Path(first_link), bool(args.language_only))
+    first_link = Path(first_link)
+    mode = None
+    if (first_link / "target" / edge0.MANIFEST).is_file():
+        mode = "mtp" if (first_link / "draft/dense.txt").is_file() else "dflash2"
+    first = Installed(args.model, first_link, bool(args.language_only), edge0_draft=mode)
     runtime = paths.RUNTIME
     family_report = {} if spawn is not None else _family_report()
     models = None

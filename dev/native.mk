@@ -13,7 +13,8 @@ CONTROL_PLANE_TESTS := kv-slot-format moe-formats ane-ffn-breaker engine-memory-
 # The CPU tests, in the order they run: engine-sim, the slowest, last.
 CPU_TESTS := vision-preparation attention-sweep backend-benchmark decode-profile teacher-logits \
 	expert-chunk-layout expert-routing verify-budget lookup-proposals thinking legacy-weight-cache \
-	video-frames safetensors-checkpoint model-configuration family-values weight-source gguf-file gguf-reference \
+	video-frames safetensors-checkpoint model-configuration family-values weight-source edge0-mtp-weights edge0-cache \
+	edge0-stream gguf-file gguf-reference \
 	gguf-planner linear-plan operator-workspace ane-ffn-startup execution-plans kernel-selection \
 	model-execution-plans draft-vocabulary command-limits kv-page-cache draft-context-plan weight-residency \
 	runtime-bootstrap native-arguments runtime-metrics memory-governor q8-paged-kv $(CONTROL_PLANE_TESTS) \
@@ -63,6 +64,7 @@ $T/lora-peft $(LIB) muse
 $T/lora-peft $(LIB) formats
 $(METAL_TEST_ENV) $T/ane-ffn $(LIB) kernels
 $T/ane-ffn $(LIB) split
+$T/ane-edge0 $(LIB)
 $T/ane-ffn $(LIB) faults
 $T/ane-ffn $(LIB) program
 $T/ane-program-faults $(LIB)
@@ -86,6 +88,8 @@ $(METAL_TEST_ENV) $T/nemochonk-target $(LIB) dev/tests/fixtures/nemochonk-target
 $T/nemochonk-target $(LIB) dev/tests/fixtures/nemochonk-target bitwise
 $(METAL_TEST_ENV) $T/stream-mix $(LIB)
 $(METAL_TEST_ENV) $T/edge0-metal $(LIB)
+$(METAL_TEST_ENV) $T/edge0-mtp-moe $(LIB)
+$(METAL_TEST_ENV) $T/edge0-mtp-state $(LIB)
 $(METAL_TEST_ENV) $T/convolution-mix-kernels $T/production-and-test.metallib
 $T/convolution-mix-kernels $T/production-and-test.metallib bitwise
 $(METAL_TEST_ENV) $T/paged-attention-plan $T/production-and-test.metallib
@@ -195,6 +199,9 @@ $T/cache-property: dev/tests/engine/cache_property_test.cpp
 $T/engine-sim: dev/tests/engine/ProtocolPeer.cpp dev/tests/engine/TimingProfile.cpp \
 	dev/tests/engine/engine_sim_test.cpp
 $T/weight-source: dev/tests/engine/weight_source_test.cpp
+$T/edge0-mtp-weights: dev/tests/engine/edge0_mtp_weights_test.cpp
+$T/edge0-cache: dev/tests/engine/edge0_cache_test.cpp
+$T/edge0-stream: dev/tests/engine/edge0_stream_test.cpp
 $T/verify-budget: dev/tests/engine/verify_budget_test.cpp
 $T/lookup-proposals: dev/tests/engine/lookup_proposals_test.cpp
 $T/thinking: dev/tests/engine/thinking_test.cpp
@@ -241,6 +248,7 @@ $T/fv51: dev/tests/engine/fv51_test.cpp $(LIB)
 $T/lora-projection: dev/tests/engine/lora_projection_test.mm $(LIB)
 $T/lora-peft: dev/tests/engine/lora_peft_test.mm $(LIB)
 $T/ane-ffn: dev/tests/engine/ane_ffn_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
+$T/ane-edge0: dev/tests/engine/ane_edge0_test.mm $(LIB)
 $T/ane-program-faults: dev/tests/engine/ane_program_faults_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
 $T/gguf-moe $T/gguf-moe-e512 $T/gguf-moe-sigmoid $T/gguf-moe-biased $T/gguf-moe-ungated: \
 	dev/tests/engine/gguf_moe_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT) $T/production-and-test.metallib
@@ -271,6 +279,8 @@ $T/muse-glimmer-target: dev/tests/engine/muse_glimmer_target_test.mm $(ENGINE_IN
 $T/nemochonk-target: dev/tests/engine/nemochonk_target_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
 $T/stream-mix: dev/tests/engine/stream_mix_metal_test.mm $(LIB)
 $T/edge0-metal: dev/tests/engine/edge0_metal_test.mm $(LIB)
+$T/edge0-mtp-moe: dev/tests/engine/edge0_mtp_moe_test.mm $(LIB)
+$T/edge0-mtp-state: dev/tests/engine/edge0_mtp_state_test.mm $(LIB)
 $T/muse-glimmer-image-rows: dev/tests/engine/muse_glimmer_image_rows_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) \
 	$(LIB)
 $T/convolution-mix-kernels: dev/tests/engine/convolution_mix_kernels_test.mm $T/production-and-test.metallib

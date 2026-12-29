@@ -2,6 +2,7 @@
 
 #include "Checked.hpp"
 #include "metal/abi/DraftAttention.h"
+#include "metal/abi/Edge0MtpState.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/GDN.h"
 #include "ops/GDN.hpp"
@@ -99,6 +100,7 @@ struct DraftStateLayout final {
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
   uint32_t contextWidth = 0;
+  bool edge0Mtp = false;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     return layers && kvHeads && headDimension && contextWidth &&
@@ -111,6 +113,7 @@ struct DraftStateLayout final {
     return uint64_t{layers} * 2 * tensorBytes();
   }
   [[nodiscard]] constexpr uint64_t windowBytes() const noexcept {
+    if (edge0Mtp) return 2 * tensorBytes() + SPLASH_EDGE0_MTP_RESIDUAL * sizeof(uint16_t);
     return draft_context_window_bytes(contextWidth);
   }
 

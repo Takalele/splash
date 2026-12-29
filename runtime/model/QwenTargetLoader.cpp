@@ -1,4 +1,5 @@
 #include "model/QwenTargetLoader.hpp"
+#include "model/Edge0.hpp"
 #include "Checked.hpp"
 
 #include <utility>
@@ -71,6 +72,13 @@ QwenDenseFfnWeights readDenseFfn(WeightFile &file, const BlockTargetFormat &form
 
 MoeExperts openMoeExperts(metal::MetalBackend &backend, const QwenTargetFiles &files,
                           const QwenTargetDimensions &target) {
+  if (target.edge0Latent) {
+    const auto &loader = std::get<std::reference_wrapper<GgufTargetLoader>>(files).get();
+    if (!loader.streamsExperts()) return {};
+    auto blocks = edge0ExpertBlocks(loader.file().source().path().parent_path(), target.edge0Latent, target.edge0Nvfp4);
+    return {.store = std::make_shared<ExpertStore>(backend, std::move(blocks), target.moeBlockShape(),
+                                                   loader.expertStoreOptions())};
+  }
   return std::visit(
       [&](const auto &source) {
         const auto &loader = source.get();

@@ -154,6 +154,12 @@ struct StreamedExperts {
   std::array<Repack, 3> projections; // gate, of no rows where the experts have none, up, down
   // oQh has no GGUF repack. Gate and up are slices of one source.
   std::array<OqhSection, 3> trellis{};
+  // Edge0: one packed record per router id, starting at an absolute file offset. Planning needs only bytes.
+  struct {
+    const WeightSource *file = nullptr;
+    uint64_t offset = 0;
+    uint32_t bytes = 0;
+  } edge0{};
 };
 // Where a table's rows are in its GGUF, for reading them from the file instead of loading the image.
 struct StreamedRows final {

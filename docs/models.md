@@ -132,26 +132,44 @@ Mistral's.
 ### Edge0
 
 Splash runs [Edge0 120B and 145B](https://huggingface.co/Edge0) in Metal, without
-Strata. Both `q3k` and `NVFP4` packs use the Q8 group projections and the
-Flash-Next DFlash2 draft. Splash does not run the commands in `model.json` or
-use the bundled MTP draft.
+Strata. Both `q3k` and `NVFP4` packs use Q8 group projections. Splash never runs
+commands from `model.json`. The default draft is Flash-Next DFlash2. Select
+`--edge0-draft mtp` to use the model's own `mtp/` files instead, without a
+separate draft download. The MTP layer reads all four final residual streams
+and predicts a chain of up to three tokens, which the target verifies.
 
 ```bash
 splash serve --model Edge0/Edge0-120B-q3k
+splash serve --model Edge0/Edge0-145B-q3k --edge0-draft mtp
 splash serve --model-dir /models/Edge0-145B-NVFP4 --language-only
 ```
 
 Pass the complete model folder, not the skeleton alone. For local images, add
 `--mmproj /models/Edge0-145B-NVFP4/mmproj-BF16.gguf` instead of `--language-only`.
-As with other [local models](#local-model-files), keep the draft in the Hub cache
+For DFlash2, as with other [local models](#local-model-files), keep the draft in the Hub cache
 or pass its folder with `--draft-model`.
 
 On supported Macs, the Neural Engine can share long prompt batches with the GPU.
 It takes the mixer gate and shared expert; the latent experts stay on the GPU.
+With INT8 weights, a prompt chunk of 512–1,023 rows can also send the first
+512 rows of grouped D/U projections to the Neural Engine. When experts stream,
+D runs on the GPU alongside SSD reads. Larger chunks keep D/U on the GPU to
+leave enough queue slots for the other layers.
 Use `--disable-ane` to compare GPU-only prefill. The native context is 256K;
 [YaRN](server.md#memory-and-context) changes answers even on shorter prompts.
 
-The routed experts stay in memory; `--expert-memory` does not stream Edge0 packs.
+`--expert-memory` controls the [routed experts](server.md#streamed-experts) in both
+pack formats. For example, `--expert-memory 28G` leaves room for context beside
+145B Q3_K. This budget includes staging and slot tables, not D/U projections,
+the shared expert, the draft or KV. `off` loads all experts. `auto` may load them
+all or choose an elastic store based on available space.
+
+When streaming from a network volume, Splash first copies `experts.bin` to
+`~/Library/Caches/Splash/Edge0` (override with an absolute `SPLASH_EDGE0_CACHE`
+directory on local storage). Allow space for the whole file, not just the RAM
+budget: about 37.3 GiB for 145B Q3_K. The first start includes the copy.
+The original pack must remain accessible. The copy is not needed for resident
+experts or local packs.
 The FP8 n-gram table stays on disk. Leave `--ple-memory` at `auto` or set a cache
 size, not `off`. A local SSD avoids a network round trip for uncached rows.
 

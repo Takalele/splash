@@ -113,6 +113,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   RuntimeResourcesConfig &resources = result.resources;
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
+  std::optional<bool> edge0Mtp;
   std::optional<std::filesystem::path> loopAdapter;
   uint32_t moeTopK = 0;
   int next = 5;
@@ -136,6 +137,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       const std::optional<kv::Format> format = kv::parseFormat(value);
       if (!format) throw UsageError("--kv-format requires " + kv::formatChoices());
       resources.kvFormat = *format;
+    } else if (option == "--edge0-draft") {
+      edge0Mtp = isFirst("mtp", "dflash2");
     } else if (option == "--state-format") {
       resources.stateFormat = isFirst("fp32", "bf16") ? ops::GdnStateFormat::Float32 : ops::GdnStateFormat::BFloat16;
     } else if (option == "--cached-states") {
@@ -241,6 +244,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   requireModelRoot(argv[2], result);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);
   if (result.residentTarget) {
+    if (edge0Mtp) throw UsageError("--edge0-draft requires an Edge0 model");
     if (loopAdapter || !resources.persistentCacheKey.empty())
       throw UsageError("this target runs without a loop adapter or persistent cache");
     if (resources.lanes > model::NemoChonk::maximumLanes)
@@ -251,6 +255,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     if (!result.maxContext) result.maxContext = model::NemoChonk::maximumContext;
   } else {
     model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
+    if (edge0Mtp) {
+      const auto *edge = std::get_if<model::Qwen4ExpLayout>(&inspected.target);
+      if (!edge || !edge->edge0Latent || inspected.draft.edge0Mtp != *edge0Mtp)
+        throw UsageError("--edge0-draft does not match the installed Edge0 draft");
+    }
     try {
       resources.model = model::withMoeTopK(model::servedFor(std::move(inspected), result.maxContext), moeTopK);
     } catch (const std::invalid_argument &error) {

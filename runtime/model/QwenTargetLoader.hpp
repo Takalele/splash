@@ -174,8 +174,7 @@ loadQwenTarget(metal::MetalBackend &backend, const Layout &layout, const QwenTar
   requireQwenLayout(layout);
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   const MoeExperts experts =
-      layout.ffnKind == QwenFfnKind::SparseMoe && !layout.edge0Latent ? openMoeExperts(backend, files, layout)
-                                                                    : MoeExperts{};
+      layout.ffnKind == QwenFfnKind::SparseMoe ? openMoeExperts(backend, files, layout) : MoeExperts{};
   Weights weights = [&] {
     if (const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files))
       return read(gguf->get(), BlockTargetFormat{.rmsEpsilon = layout.rmsEpsilon}, experts);

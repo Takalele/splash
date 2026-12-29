@@ -5,6 +5,11 @@ from . import models
 SKELETON = "model-skeleton.gguf"
 MANIFEST = "model.json"
 PLE = "ple-fp8.gguf"
+MTP_CONFIG = {"model_type": "edge0_mtp"}
+MTP_FILES = {
+    "draft/" + name: "mtp/" + name
+    for name in ("dense.bin", "dense.txt", "experts.bin", "draft_vocab.bin")
+}
 COMPANIONS = {
     MANIFEST,
     PLE,
@@ -20,6 +25,11 @@ BUILDS = {
     "edge0-145b-q3k": (1792, "Q3_K"),
     "edge0-145b-fp4": (1792, "NVFP4"),
 }
+
+
+def uses_mtp(files):
+    """Whether the assembly links the pack's MTP files instead of DFlash2."""
+    return "draft/dense.txt" in files
 
 
 def model_name(path):

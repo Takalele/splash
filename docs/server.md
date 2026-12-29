@@ -157,6 +157,7 @@ Completion suggests commands, installed and suggested models
 | `--lora` | None | A folder with a PEFT LoRA adapter to apply to the model. See [LoRA adapters](models.md#lora-adapters). |
 | `--revision` | Default branch | The model's branch, tag or commit; a full commit stays fixed. See [revisions](#revisions). |
 | `--draft-model` | The family's own DFlash2 draft or resident NemoChonk's MTP | Another draft, a repository or a local folder. See [drafts](models.md#drafts). |
+| `--edge0-draft` | `dflash2` | Choose `mtp` to run the bundled [Edge0 predictor](models.md#edge0) instead of a separate DFlash2 checkpoint. |
 | `--draft-revision` | The draft's default branch | The draft's branch, tag or commit; a full commit stays fixed. |
 | `--language-only` | Off | Serve text only, without loading the vision tower; images and PDFs are refused. Leaves more memory for context. |
 | `--lazy-load` | Off | Start the HTTP server without loading weights until the first inference request. Works with or without `--switch-models`; requires TCP. |

@@ -243,6 +243,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/AneFfnCalibration.cpp \
 	runtime/ops/AneFfnMeasurement.cpp \
 	runtime/ops/AneMoe.cpp \
+	runtime/ops/AneEdge0.cpp \
 	runtime/ops/AneNemoChonk.cpp \
 	runtime/ops/DenseAttention.cpp \
 	runtime/ops/DeltaProduct.cpp \
@@ -263,6 +264,9 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/KernelSelection.cpp \
 	runtime/ops/MoE.cpp \
 	runtime/ops/Edge0.cpp \
+	runtime/ops/Edge0Mtp.cpp \
+	runtime/ops/Edge0MtpMoE.cpp \
+	runtime/ops/Edge0MtpState.cpp \
 	runtime/ops/Normalization.cpp \
 	runtime/ops/HybridText.cpp \
 	runtime/ops/Pixtral.cpp \
@@ -318,7 +322,10 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/GgufImage.cpp \
 	runtime/model/GgufTarget.cpp \
 	runtime/model/Edge0.cpp \
+	runtime/model/Edge0Cache.cpp \
 	runtime/model/Edge0Ple.cpp \
+	runtime/model/Edge0MtpWeights.cpp \
+	runtime/model/Edge0Predictor.cpp \
 	runtime/model/SafetensorsImage.cpp \
 	runtime/model/SafetensorsTarget.cpp \
 	runtime/model/DraftCheckpoint.cpp \

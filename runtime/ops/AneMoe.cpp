@@ -265,6 +265,8 @@ uint64_t AneMoe::plannedBytes(std::span<const AneMoeLayer> layers, Precision pre
         bytes += ane::Surface::bytes(rows, width, element);
         return ane::Surface{};
       }));
+  if (layers.front().edge0Latent && precision == Precision::Int8)
+    bytes += AneEdge0::plannedBytes(layers.front().edge0Latent);
   return bytes;
 }
 
@@ -590,6 +592,15 @@ AneMoe::AneMoe(metal::MetalBackend &backend, const Linear &linear, std::span<con
                        makeSlice(*layer.sharedDown, 0, shape_.hidden)});
   }
 
+  if (layers.front().edge0Latent && precision_ == Precision::Int8) {
+    try {
+      edge0_ = std::make_unique<AneEdge0>(backend_, layers.front().edge0Latent,
+                                          ane::Program::Limits{kProgramLimit, interrupted});
+      allocatedBytes_ += edge0_->allocatedBytes();
+    } catch (const ane::Refused &error) {
+      logWarning("Edge0 D/U projections stay on the GPU: ", error.what());
+    }
+  }
   const std::vector<Input> mixIn = mixerInputs(shape_, memory_, precision_);
   const std::vector<Input> shrIn = sharedInputs(shape_, memory_, precision_);
   const std::vector<uint32_t> buckets = rowBuckets();
@@ -860,7 +871,7 @@ void AneMoe::addMixer(metal::CommandGraph &graph, uint32_t layer, const metal::M
     mixerStagedLayer_[set ^ 1u] = layer + 1;
   }
   const uint64_t done = handoff_.next(0);
-  jobs_.push_back({false, bucket, set, ready, done});
+  jobs_.push_back({program_.get(), &mixerEvals_.at(bucket).bindings.at(set), ready, done});
   graph.wait(handoff_.event(0), done);
   const uint32_t tiles = (rows + ANE_FFN_TILE - 1) / ANE_FFN_TILE;
   graph.add("ane_moe_write_mixer",
@@ -882,7 +893,7 @@ void AneMoe::addShared(metal::CommandGraph &graph, uint32_t layer, const metal::
   const uint64_t ready = handoff_.next(0);
   graph.signal(handoff_.event(0), ready);
   const uint64_t done = handoff_.next(0);
-  jobs_.push_back({true, bucket, set, ready, done});
+  jobs_.push_back({program_.get(), &sharedEvals_.at(bucket).bindings.at(set), ready, done});
   pendingSharedDone_ = done;
   pendingSharedRows_ = rows;
   if (layer + 1 < shape_.layers && sharedStagedLayer_[set ^ 1u] != layer + 1) {
@@ -906,13 +917,18 @@ void AneMoe::joinShared(metal::CommandGraph &graph, const metal::MetalBuffer &ou
             {tiles, shape_.hidden / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
 }
 
+void AneMoe::addEdge0Projection(metal::CommandGraph &graph, bool up) {
+  const uint64_t ready = handoff_.next(0), done = handoff_.next(0);
+  graph.signal(handoff_.event(0), ready);
+  jobs_.push_back({&edge0_->program(), &edge0_->binding(up), ready, done});
+  graph.wait(handoff_.event(0), done);
+}
+
 void AneMoe::queue(const Job &job) {
-  const auto &evals = job.shared ? sharedEvals_ : mixerEvals_;
-  const ane::Program::Binding &binding = evals.at(job.evaluation).bindings.at(job.set);
   handoff_.queue(
       job.ready, job.done,
       [&](const metal::SharedEvent &event, uint64_t wait, uint64_t signal, ane::Handoff::Report report) {
-        program_->enqueue(binding, event, wait, signal, std::move(report));
+        job.program->enqueue(*job.binding, event, wait, signal, std::move(report));
       },
       0);
 }
@@ -947,7 +963,8 @@ metal::CommandTicket AneMoe::commit(const metal::CommandGraph &graph, metal::Com
 std::optional<ane::Handoff::Ran> AneMoe::completed() {
   unfinished_ = false;
   std::optional<ane::Handoff::Ran> ran = handoff_.finish();
-  if (std::exchange(*static_cast<uint32_t *>(memory_.status.contents()), 0u) && ran) {
+  const bool projectionsFinite = !edge0_ || edge0_->finite();
+  if ((std::exchange(*static_cast<uint32_t *>(memory_.status.contents()), 0u) || !projectionsFinite) && ran) {
     handoff_.retire("the Neural Engine's MoE output or scales were not finite");
     ran.reset();
   }
@@ -973,6 +990,7 @@ bool AneMoe::release() {
   if (released_ || (handoff_.retired() && !handoff_.idle())) return false;
   try {
     program_->unload({kReloadLimit, {}});
+    if (edge0_) edge0_->program().unload({kReloadLimit, {}});
   } catch (const std::exception &error) {
     handoff_.retire(std::string("its program did not unload: ") + error.what());
     warnStopped();
@@ -990,6 +1008,7 @@ void AneMoe::restore() noexcept {
   std::string failure = "an unknown exception";
   try {
     program_->load({kReloadLimit, {}});
+    if (edge0_) edge0_->program().load({kReloadLimit, {}});
     logLine("Neural Engine MoE program reloaded in ", std::fixed, std::setprecision(2),
             millisecondsSince(start) / 1000.0, " s");
     return;

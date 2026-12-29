@@ -1,8 +1,10 @@
 #include "GgufFormatReference.hpp"
+#include "MoeStep.hpp"
 #include "TestBuffers.hpp"
 #include "ops/Edge0.hpp"
 #include "ops/MoE.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -85,6 +87,110 @@ struct Expert {
   }
 };
 
+// Use the original packed buffer as staging. The host reads the GPU's tiles and gives each distinct
+// expert a permuted slot, while the first D projection runs on the GPU.
+struct PackedStream final : ops::MoeExpertStream {
+  const ops::BlockMoeWeights &block;
+  metal::MetalBuffer staging, jobs, sources, grid;
+  MoeExpertLoadParams load{};
+
+  PackedStream(metal::MetalBackend &backend, const ops::BlockMoeWeights &block, const metal::MetalBuffer &staging,
+               uint32_t bytes)
+      : block(block), staging(staging), jobs(test::sharedBuffer(backend, block.slots * sizeof(uint32_t))),
+        sources(test::sharedBuffer(backend, block.slots * 3 * sizeof(uint64_t))),
+        grid(test::sharedBuffer(backend, 3 * sizeof(uint32_t))) {
+    load.source_planes = 1;
+    load.raw_bytes = bytes;
+  }
+
+  bool whole() const override { return block.slots >= EDGE0_EXPERTS; }
+
+  void addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t,
+               std::span<const std::function<void()>> beside) const override {
+    const auto &s = parts.front().buffers->scratch;
+    graph.host([this, &s] {
+      auto *table = static_cast<uint32_t *>(block.loadSlotTable.contents());
+      std::fill_n(table, EDGE0_EXPERTS, MOE_SLOT_ABSENT);
+      auto *slots = static_cast<uint32_t *>(jobs.contents());
+      auto *offsets = static_cast<uint64_t *>(sources.contents());
+      const auto *tiles = static_cast<const MoeTileDescriptor *>(s.tileDescriptors.contents());
+      uint32_t count = static_cast<const MoeTileCount *>(s.tileCount.contents())->tiles, n = 0;
+      require(count <= s.tileDescriptors.sizeBytes() / sizeof(*tiles), "invalid Edge0 tile count");
+      for (uint32_t t = 0; t < count; ++t) {
+        uint32_t id = tiles[t].expert;
+        if (id >= EDGE0_EXPERTS || table[id] != MOE_SLOT_ABSENT) continue;
+        require(n < block.slots, "Edge0 loaded a padded route");
+        slots[n] = table[id] = (3 * n + 1) % block.slots;
+        offsets[3 * n++] = uint64_t{id} * load.raw_bytes;
+      }
+      require(n == block.slots, "Edge0 did not load every selected expert");
+      const uint32_t groups[] = {ops::MoE::expertLoadGroups(load), n, 1};
+      std::memcpy(grid.contents(), groups, sizeof(groups));
+    }, {}, metal::HostStepGpu::Idle, {}, beside.front(), {block.loadSlotTable, jobs, sources, grid});
+    ops::MoE::addExpertLoad(graph, staging, block.chunks, jobs, sources, load, block.slots, {grid, 0});
+  }
+};
+
+void checkStream(metal::MetalBackend &backend, ops::MoeBuffers &b, ops::BlockMoeWeights &block,
+                 const ops::MoePlan &plan, uint32_t bytes, std::span<const uint32_t> ids) {
+  const uint32_t rows = plan.rows();
+  const auto buffer = [&](size_t n) { return test::sharedBuffer(backend, n); };
+  // Positive first coordinates select the populated experts; a padded row selects only absent ones.
+  uint32_t live = rows;
+  if (rows < 8) {
+    b.lanes = rows > 2 ? 2 : 1;
+    b.laneRows = buffer(b.lanes * sizeof(SplashLaneRows));
+    auto *lanes = static_cast<SplashLaneRows *>(b.laneRows.contents());
+    lanes[0] = {0, b.lanes == 1 ? rows : 1};
+    if (b.lanes == 2) {
+      --live;
+      lanes[1] = {1, live - 1};
+    }
+  }
+  for (uint32_t t = 0; t < rows; ++t)
+    static_cast<uint16_t *>(b.input.contents())[t * EDGE0_HIDDEN] = test::floatToBf16(t < live ? 1.f : -1.f);
+  auto router = buffer(EDGE0_EXPERTS * EDGE0_HIDDEN * sizeof(float));
+  std::memset(router.contents(), 0, router.sizeBytes());
+  for (uint32_t id : ids) static_cast<float *>(router.contents())[id * EDGE0_HIDDEN] = 1.f;
+  block.router = ops::QuantizedSegment::floats(EDGE0_EXPERTS, EDGE0_HIDDEN, router);
+  auto scalar = buffer(EDGE0_HIDDEN * sizeof(float));
+  std::memset(scalar.contents(), 0, scalar.sizeBytes());
+  block.sharedScalarGate = ops::QuantizedSegment::floats(1, EDGE0_HIDDEN, scalar);
+  const auto run = [&] {
+    b.output = buffer(rows * EDGE0_HIDDEN * sizeof(uint16_t));
+    metal::CommandGraph graph;
+    test::addMoeStep(graph, b, block, plan);
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    return b.output;
+  };
+  const auto expected = run();
+  const auto staging = block.edge0->experts;
+  auto packed = std::make_shared<ops::Edge0Weights>(*block.edge0);
+  packed->experts = {};
+  block.edge0 = std::move(packed);
+  block.slots = EDGE0_TOP_K;
+  block.chunks = ops::ExpertChunks::raw({buffer(3 * bytes), buffer(4 * bytes), buffer(3 * bytes)}, 3, 4,
+                                        block.slots, bytes);
+  block.slotTable = buffer(EDGE0_EXPERTS * sizeof(uint32_t));
+  block.loadSlotTable = buffer(EDGE0_EXPERTS * sizeof(uint32_t));
+  std::fill_n(static_cast<uint32_t *>(block.slotTable.contents()), EDGE0_EXPERTS, MOE_SLOT_ABSENT);
+  const PackedStream stream(backend, block, staging, bytes);
+  block.stream = &stream;
+  std::memset(b.scratch.expertOutput.contents(), 0xff, b.scratch.expertOutput.sizeBytes());
+  auto actual = run();
+  require(std::memcmp(expected.contents(), actual.contents(), expected.sizeBytes()) == 0,
+          "permuted streamed Edge0 output differs from direct records");
+  const auto *order = static_cast<const uint32_t *>(b.scratch.routeRows.contents());
+  for (uint32_t r = live * EDGE0_ROUTES; r < rows * EDGE0_ROUTES; ++r)
+    require(order[r] == ~0u, "Edge0 included a verified step's padded route");
+  // A store retaining all of this step's experts needs no load; its slots are still not expert ids.
+  block.stream = nullptr;
+  std::swap(block.slotTable, block.loadSlotTable);
+  actual = run();
+  require(std::memcmp(expected.contents(), actual.contents(), expected.sizeBytes()) == 0,
+          "retained Edge0 slots differ from direct records");
+}
+
 void check(metal::MetalBackend &backend, uint32_t latent, bool nv, uint32_t rows, bool skipShared = false) {
   constexpr uint32_t hidden = 2560, ff = 640, experts = 512, groups = 8, top = 10, routes = 11;
   constexpr uint32_t ids[top] = {511, 305, 8, 92, 0, 17, 44, 153, 222, 403};
@@ -118,16 +224,20 @@ void check(metal::MetalBackend &backend, uint32_t latent, bool nv, uint32_t rows
     }
   }
 
+  const auto plan = ops::MoE::plan({.hiddenSize = hidden, .experts = experts, .expertsPerToken = top,
+                                    .expertIntermediateSize = ff, .router = ops::MoeRouter::Softmax,
+                                    .sharedSlices = 1, .sharedGate = true, .edge0Latent = latent}, rows, {});
   ops::MoeBuffers b{};
   b.skipShared = skipShared;
+  b.lanes = rows >= 8 ? 1 : 0; // the original per-route path for verification, or a short prompt
+  if (b.lanes) {
+    b.laneRows = buffer(sizeof(SplashLaneRows));
+    *static_cast<SplashLaneRows *>(b.laneRows.contents()) = {0, rows};
+  }
   auto &s = b.scratch;
   b.input = buffer(rows * hidden * 2);
-  s.selectedExperts = buffer(rows * routes * 4);
-  s.routingWeights = buffer(rows * routes * 4);
-  s.routeRows = buffer(rows * routes * 4);
-  s.groupedInput = buffer(ops::edge0GroupedBytes(rows, latent));
-  s.expertIntermediate = buffer(ops::edge0IntermediateBytes(rows));
-  s.expertOutput = buffer(rows * routes * hidden * 2);
+  for (const auto &field : ops::kMoeScratchFields)
+    if (uint64_t bytes = plan.workspace().*field.bytes) s.*field.buffer = buffer(bytes);
   auto *input = static_cast<uint16_t *>(b.input.contents());
   auto *selected = static_cast<uint32_t *>(s.selectedExperts.contents());
   auto *weights = static_cast<float *>(s.routingWeights.contents());
@@ -165,9 +275,6 @@ void check(metal::MetalBackend &backend, uint32_t latent, bool nv, uint32_t rows
   };
   const Matrix gate = plane(block.gate.shared, ff, hidden), up = plane(block.up.shared, ff, hidden),
                down = plane(block.down.shared, hidden, ff);
-  const auto plan = ops::MoE::plan({.hiddenSize = hidden, .experts = experts, .expertsPerToken = top,
-                                    .expertIntermediateSize = ff, .router = ops::MoeRouter::Softmax,
-                                    .sharedSlices = 1, .sharedGate = true, .edge0Latent = latent}, rows, {});
   metal::CommandGraph graph;
   ops::MoE::addExpertOutputs(graph, b, block, plan);
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
@@ -210,6 +317,75 @@ void check(metal::MetalBackend &backend, uint32_t latent, bool nv, uint32_t rows
       }
     }
   }
+  if (rows < 8) return checkStream(backend, b, block, plan, blob, ids);
+
+  // Compare identical random routes through the original GPU chain and the pooled prefill, including the
+  // actual combine. Exercise an empty token, repeated expert IDs, a single busy group and sparse tails.
+  std::vector<float> originalWeights(rows * routes);
+  const bool dense = rows == ops::kEdge0ChunkRows;
+  for (uint32_t t = 0; t < rows; ++t) {
+    for (uint32_t k = 0; k < top; ++k) {
+      uint32_t r = t * routes + k;
+      if (!dense) selected[r] = ids[t == 1 ? 0 : (t == 2 ? k % 2 : rng() % top)];
+      bool zero = !dense && (!t || (t > 2 && rng() % 5 == 0));
+      originalWeights[r] = zero ? 0.0f : float(1 + rng() % 255) / 1280;
+    }
+    originalWeights[t * routes + top] = float(1 + rng() % 127) / 128;
+  }
+  std::copy(originalWeights.begin(), originalWeights.end(), weights);
+  const auto run = [&] {
+    std::fill_n(output, rows * routes * hidden, untouched);
+    std::fill_n(order, rows * routes, 0xdeadbeefu);
+    metal::CommandGraph g;
+    ops::MoE::addExpertOutputs(g, b, block, plan);
+    ops::MoE::addCombine(g, b, block, plan);
+    static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+  };
+  b.output = buffer(rows * hidden * 2);
+  if (!skipShared) b.residual = b.input;
+  run();
+  const auto baseline = b.output;
+  const auto *old = static_cast<const uint16_t *>(baseline.contents());
+  // Allow the two final bf16 roundings and one rounding per U product on each path. The shared and
+  // residual terms are unchanged. The small absolute margin covers fp32 reduction reassociation.
+  std::vector<double> error(rows * hidden);
+  for (uint32_t i = 0; i < rows * hidden; ++i) {
+    error[i] = 6e-5 + 0.51 * test::ulpBf16(test::bf16ToFloat(old[i]));
+    for (uint32_t k = 0; k < top; ++k) {
+      const uint32_t r = i / hidden * routes + k;
+      error[i] += 0.51 * weights[r] * test::ulpBf16(test::bf16ToFloat(output[r * hidden + i % hidden]));
+    }
+  }
+  b.lanes = 0;
+  b.output = buffer(rows * hidden * 2);
+  run();
+  const auto *pooled = static_cast<const uint16_t *>(b.output.contents());
+  require(std::equal(originalWeights.begin(), originalWeights.end(), weights), "Edge0 overwrote the router weights");
+  for (uint32_t t = 0; t < rows; ++t) {
+    uint32_t first = t * routes;
+    uint32_t active = skipShared ? 0u : (1u << top);
+    for (uint32_t k = 0; k < top; ++k)
+      if (weights[first + k]) active |= 1u << labels[selected[first + k]];
+    for (uint32_t k = 0; k < routes; ++k) {
+      uint32_t r = first + k;
+      require(order[r] == ((active >> k) & 1 ? r : ~0u), "Edge0 included the wrong U groups or shared route");
+      if (order[r] == ~0u)
+        require(std::all_of(output + r * hidden, output + (r + 1) * hidden, [](uint16_t v) { return v == untouched; }),
+                "Edge0 wrote a skipped group or ANE-owned shared expert");
+    }
+    for (uint32_t j = 0; j < hidden; ++j) {
+      uint32_t i = t * hidden + j;
+      double expected = test::bf16ToFloat(old[i]), got = test::bf16ToFloat(pooled[i]);
+      double limit = error[i] + 0.51 * test::ulpBf16(got);
+      for (uint32_t g = 0; g < groups; ++g)
+        if (active & (1u << g)) limit += 0.51 * test::ulpBf16(test::bf16ToFloat(output[(first + g) * hidden + j]));
+      if (!(std::abs(got - expected) <= limit))
+        throw std::runtime_error(std::string(nv ? "NVFP4" : "Q3_K") + " pooled latent " + std::to_string(latent) +
+                                 " token " + std::to_string(t) + " column " + std::to_string(j) + ": got " +
+                                 std::to_string(got) + ", original " + std::to_string(expected));
+    }
+  }
+  checkStream(backend, b, block, plan, blob, ids);
 }
 
 } // namespace
@@ -219,6 +395,11 @@ int main(int argc, char **argv) {
     require(argc == 2, "usage: edge0-metal METALLIB");
     metal::MetalBackend backend(argv[1]);
     check(backend, 1280, false, ops::kEdge0ChunkRows + 1, true);
+    check(backend, 1280, true, ops::kEdge0ChunkRows - 1);
+    check(backend, 1792, false, ops::kEdge0ChunkRows);
+    check(backend, 1792, true, ops::kEdge0ChunkRows + 3, true);
+    check(backend, 1280, false, 8);
+    check(backend, 1280, false, 4);
     check(backend, 1280, true, 1);
     check(backend, 1792, false, 5);
     check(backend, 1792, true, 3, true);

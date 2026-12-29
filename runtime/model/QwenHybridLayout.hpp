@@ -116,6 +116,7 @@ struct QwenTargetDimensions {
   // Edge0 routes at full width, with a separate D/U projection per expert group.
   uint32_t edge0Latent = 0;
   bool edge0Nvfp4 = false;
+  bool edge0Mtp = false;
   ops::ExpertActivation expertActivation = ops::ExpertActivation::SwiGlu;
   ops::MoeRouter moeRouter = ops::MoeRouter::Softmax;
   uint32_t sharedExpertSlices = 1;

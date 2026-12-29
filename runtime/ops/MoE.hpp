@@ -145,6 +145,12 @@ public:
   [[nodiscard]] static ExpertChunks of(std::vector<metal::MetalBuffer> planes, uint32_t floorSlots,
                                        uint32_t chunkSlots, uint32_t slots, const QuantizedSegment &gate,
                                        const QuantizedSegment &up, const QuantizedSegment &down, uint32_t guests = 0);
+  // One plane per chunk of native records, `bytes` per slot, no guests.
+  [[nodiscard]] static ExpertChunks raw(std::vector<metal::MetalBuffer> planes, uint32_t floorSlots,
+                                        uint32_t chunkSlots, uint32_t slots, uint32_t bytes);
+  [[nodiscard]] bool checkedRaw(uint32_t slots, uint32_t bytes) const noexcept {
+    return rawBytes_ && slots == slots_ && bytes == rawBytes_;
+  }
   static constexpr uint32_t kMostGuestChunks = 8;
 
   // The live chunks' alone; null for a default value.
@@ -190,10 +196,13 @@ private:
     std::vector<std::shared_ptr<const std::vector<metal::MetalBuffer>>> planes, loadPlanes;
     std::atomic<uint32_t> count = 0;
   };
+  static ExpertChunks collect(std::vector<metal::MetalBuffer> planes, uint32_t viewsPerChunk, uint32_t count,
+                              uint32_t floorSlots, uint32_t chunkSlots, uint32_t slots);
   std::shared_ptr<Live> live_;
   uint32_t floorSlots_ = 0;
   uint32_t chunkSlots_ = 0;
   uint32_t slots_ = 0;
+  uint32_t rawBytes_ = 0;
   std::array<Routed, 3> routed_{}; // gate, up, down
 };
 
@@ -202,6 +211,7 @@ struct MoeBuffers;
 struct Edge0Weights;
 class MoePlan;
 class MoeExpertStream;
+class AneMoe;
 
 // One sparse block's weights, which the loaded model owns.
 struct BlockMoeWeights final {
@@ -229,7 +239,7 @@ struct BlockMoeWeights final {
   bool fusedTrellisGateUp = false;
   // External expert backend (e.g. Fermion FV51) supplies routing and expert outputs directly.
   bool externalExperts = false;
-  // Replaces the routed segments and their slot tables; shared projections remain in the block.
+  // Replaces routed segments. Packed experts may be resident or use the store's chunks and slot tables.
   std::shared_ptr<const Edge0Weights> edge0{};
   [[nodiscard]] bool loads() const;
 };
@@ -315,11 +325,14 @@ struct MoeScratch final {
   metal::MetalBuffer routingWeights;
   // Grouped rows are one per route, tile after tile; inputs and intermediates hold tileRows - 1 more,
   // which a last tile's matmul may read. groupedInput holds the router's scores until the gather.
+  // A pooled Edge0 prompt reuses groupedRoutes for fp32 combine weights after routing; routingWeights
+  // remain available to the Neural Engine join.
   metal::MetalBuffer tileDescriptors;
   metal::MetalBuffer tileCount;
   metal::MetalBuffer groupedRoutes;
   metal::MetalBuffer routeRows;
   // uint32 per expert: the grouping's copy of a streamed block's slot table, for the passes beside its load.
+  // Edge0 reuses this for an Edge0Chunk while the host reads tileDescriptors and tileCount.
   metal::MetalBuffer expertSlots;
   metal::MetalBuffer groupedInput;
   metal::MetalBuffer expertIntermediate;
@@ -432,6 +445,8 @@ struct MoeBuffers final {
   metal::MetalBuffer routerInput{}; // none: input
   // When true, the GPU skips the shared expert tiles and routes (the Neural Engine computes and joins them).
   bool skipShared = false;
+  AneMoe *aneEdge0 = nullptr;
+  uint32_t futureMixers = 0;
 };
 
 // What moe_combine reads (kernels/shared/moe.metal).
