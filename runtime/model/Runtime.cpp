@@ -454,6 +454,7 @@ struct Runtime::Impl {
   LookupAcceptance lookupAcceptance;
   ops::AneFfn *aneFfn;
   ops::AneMoe *aneMoe;
+  uint32_t outputThreshold = 0;
   // The readers of spilled K/V; null when the target's K/V does not spill.
   KvBlockCache *blockCache;
   KvHistoryStream *historyStream;
@@ -602,7 +603,7 @@ struct Runtime::Impl {
         geometry(RuntimeGeometry::from(value.model, value.kvPages.layout().format, value.stateStorage.layout().target,
                                        StreamedParts::loaded(value.model, value.blockCache != nullptr), value.lanes,
                                        value.shardedSelection, value.operators.hyperStreamElement(),
-                                       value.joinsExperts)),
+                                       value.joinsExperts, value.overlapsChunks)),
         operators(value.operators),
         kvPages(value.kvPages),
         states(value.stateStorage),
@@ -1184,14 +1185,17 @@ struct Runtime::Impl {
   }
 
   [[nodiscard]] CommandLimits limitsWith(const ops::AneFfn *split) const noexcept {
-    CommandLimits result = splash::model::commandLimits(geometry, split ? split->minimumRows() : 0);
+    CommandLimits result = splash::model::commandLimits(geometry, split ? split->minimumRows() : outputThreshold);
     if (const ExpertStore *store = model.expertStore()) result.expertLoads = store->commandLoads();
     return result;
   }
   // The layers this pass of a prefill command runs: an even share of what is left.
   [[nodiscard]] QwenPrefillLayers passLayers(const BatchPlan &plan) const noexcept {
     const LayerRange layers = splash::model::passLayers(plan.layer, plan.passes - plan.pass, limits.layers);
-    return {layers.first, layers.end, plan.lead};
+    uint32_t rows = 0;
+    if (outputThreshold)
+      for (const auto &item : plan.items) rows += item.tokenCount;
+    return {layers.first, layers.end, plan.lead, outputThreshold && rows >= outputThreshold && !plan.lead};
   }
 
   void addRopeTables(CommandGraph &graph, MetalBuffer targetPositions,
@@ -2013,7 +2017,7 @@ struct Runtime::Impl {
   }
 
   // Encodes a prefill command, or the pass of it that runs `layers`. No part writes the lane's current cell, or the
-  // convolution or auxiliary state it reads; with one scratch cell, at most one lane's rows may run past a chunk.
+  // convolution or auxiliary state it reads. Each boundary has a separate intermediate cell.
   std::vector<PrefillOutput> encodePrefillGraph(CommandGraph &graph, std::span<const ModelBatchItem> items,
                                                 std::span<Request *> entries, SpilledKvReads &reads,
                                                 QwenPrefillLayers layers) {
@@ -2024,8 +2028,7 @@ struct Runtime::Impl {
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> parts(lanes);
     for (uint32_t c = 0; c < chunks.size(); ++c)
       for (uint32_t s = 0; s < chunks[c].sequences.size(); ++s) parts[chunks[c].sequences[s].lane].push_back({c, s});
-    // The cell where each part leaves its convolution and auxiliary states: a state captured at its end, else by turns,
-    // from the lane's last part back, the lane's next cell and the group's.
+    // Each boundary gets its own state so that more than one lane can continue in the next chunk.
     std::vector<std::vector<const GdnParityBuffers *>> written(chunks.size());
     for (uint32_t c = 0; c < chunks.size(); ++c) written[c].resize(chunks[c].sequences.size());
     for (uint32_t lane = 0; lane < lanes; ++lane)
@@ -2033,7 +2036,7 @@ struct Runtime::Impl {
         const auto [c, s] = parts[lane][index];
         const PrefillSequence &sequence = chunks[c].sequences[s];
         const GdnParityBuffers *cell =
-            (parts[lane].size() - index) % 2 ? &states.next(entries[lane]->stateLane) : prefillArena->groupCell();
+            index + 1 == parts[lane].size() ? &states.next(entries[lane]->stateLane) : prefillArena->groupCell(c);
         if (!cell) throw std::logic_error("a prefill group has no scratch cell");
         for (const PrefillStateCapture &capture : sequence.stateCaptures)
           if (!capture.atEnd && capture.row == sequence.part.tokenCount)
@@ -2636,6 +2639,7 @@ struct Runtime::Impl {
     const uint32_t lanes = step.lanes;
     const TargetArena &target = decodeArena->target();
     QwenTargetPrefillBuffers buffers = targetBuffers(target, 0);
+    buffers.transient = decodeArena->beforeHead();
     buffers.linearScratch = decodeArena->linearScratch();
     buffers.denseGateScratch = decodeArena->gateScratch();
     buffers.ropeInverseFrequencies = prefillArena->get(PrefillTensor::TargetInverseFrequencies);
@@ -4544,7 +4548,69 @@ void Runtime::setAneFfn(ops::AneFfn *split) {
   impl_->limits = impl_->limitsWith(split);
 }
 
-void Runtime::setAneMoe(ops::AneMoe *split) { impl_->aneMoe = split; }
+double Runtime::timeMixerOutputs(uint32_t rows, bool project) {
+  std::vector<uint32_t> prompt(rows);
+  std::iota(prompt.begin(), prompt.end(), 0u);
+  ModelRequest request;
+  request.id = kWarmupId;
+  request.prompt = prompt;
+  request.maxNewTokens = 1;
+  beginColdRequest(request, 0);
+  try {
+    WarmupPages pages;
+    for (uint32_t block = 0; block < kv::pagesOf(rows); ++block)
+      pages.add(block % ExecutionLimits::warmupKvPages, impl_->kvPages.layout().blockPages());
+    requireRunwayPages(impl_->kvPages, pages, impl_->geometry.target.lanes);
+    ModelBatchItem item = warmupItem(kWarmupId, 0, rows, pages);
+    item.inputTokens = prompt;
+    auto &split = *impl_->aneMoe;
+    if (!split.begin()) throw std::runtime_error(split.reason());
+    Impl::Request *entry = nullptr;
+    CommandGraph graph;
+    SpilledKvReads reads;
+    const uint32_t layers = std::min(5u, impl_->geometry.target.layers);
+    static_cast<void>(impl_->encodePrefillGraph(graph, std::span(&item, 1), std::span(&entry, 1), reads,
+                                               {0, layers, {}, project}));
+    const auto timing = split.hasPendingJobs() ? split.commit(graph, {}).wait()
+                                                : impl_->backend.submitCommandAsync(graph.command()).wait();
+    if (!split.finish()) throw std::runtime_error(split.reason());
+    end(kWarmupId);
+    return timing.gpuSeconds * 1000;
+  } catch (...) {
+    end(kWarmupId);
+    throw;
+  }
+}
+
+uint32_t Runtime::setAneMoe(ops::AneMoe *split, std::optional<uint32_t> recalled) {
+  impl_->aneMoe = split;
+  const bool available = split && split->takesOutputs() && impl_->geometry.target.overlapsChunks;
+  impl_->outputThreshold = available ? recalled.value_or(0) : 0;
+  if (available && !recalled) {
+    // Use the same layers and resident experts in both orders. The first pair warms pipelines and SSD slots.
+    try {
+      for (uint32_t rows : {4 * kPrefillRows, 2 * kPrefillRows}) {
+        if (rows > impl_->geometry.target.contextTokens()) continue;
+        timeMixerOutputs(rows, false);
+        timeMixerOutputs(rows, true);
+        const double gpu = timeMixerOutputs(rows, false);
+        const double ane = timeMixerOutputs(rows, true) + timeMixerOutputs(rows, true);
+        const double baseline = gpu + timeMixerOutputs(rows, false);
+        const bool faster = ane < 0.99 * baseline;
+        logLine("Mixer output calibration at ", rows, " rows: GPU ", baseline / 2, " ms, ANE ", ane / 2,
+                " ms; ", faster ? "overlap" : "GPU");
+        if (!faster) break;
+        impl_->outputThreshold = rows / 2 + 1;
+      }
+    } catch (...) {
+      impl_->aneMoe = nullptr;
+      impl_->outputThreshold = 0;
+      throw;
+    }
+  }
+  impl_->limits = impl_->limitsWith(impl_->aneFfn);
+  return impl_->outputThreshold;
+}
 
 void Runtime::withPrefillFfn(const PrefillFfnUse &use) {
   const QwenTargetPrefillBuffers buffers = prefillBuffers(*impl_->prefillArena, 0);
@@ -4602,6 +4668,7 @@ std::vector<ops::AneMoeLayer> aneMoeLayers(const LoadedModel &model) {
             std::visit(
                 [&](const auto &mixer) {
                   out.mixerInput = &mixer.inputProjection;
+                  out.mixerOutput = &mixer.outputProjection;
                   out.mixerAneWidth = layout.attentionWidth;
                   if constexpr (std::is_same_v<std::decay_t<decltype(mixer)>, QwenGdnWeights>)
                     out.mixerAneOffset = layout.convolutionDimension;
@@ -4665,7 +4732,11 @@ ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFor
           joins ? plannedPrefillBytes(geometryOf(sharded, true), operators) -
                       plannedPrefillBytes(geometry, operators)
                 : 0,
-          geometry.targetScratch.transient > 0 ? 8u : 32u};
+          geometry.targetScratch.transient > 0 ? 8u : 32u,
+          false,
+          geometry.target.ffnKind == QwenFfnKind::SparseMoe
+              ? plannedPrefillBytes(geometryOf(sharded, false, true), operators) - plannedPrefillBytes(geometry, operators)
+              : 0};
 }
 
 } // namespace
@@ -4675,9 +4746,9 @@ ModelMemoryPlan plannedRuntimeMemory(const LoadedModel &model,
                                      kv::Format kvFormat,
                                      ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
                                      bool shardedSelection) {
-  const auto geometry = [&](bool sharded, bool joinsExperts) {
+  const auto geometry = [&](bool sharded, bool joinsExperts, bool overlap = false) {
     return RuntimeGeometry::from(model, kvFormat, stateFormat, parts, lanes, sharded, operators.hyperStreamElement(),
-                                 joinsExperts);
+                                 joinsExperts, overlap);
   };
   return memoryPlanOf(model.descriptor, stateFormat, shardedSelection, operators, geometry);
 }
@@ -4686,9 +4757,9 @@ ModelMemoryPlan plannedRuntimeMemory(const ModelDescriptor &descriptor, const Qw
                                      const ops::ExecutionPlans &operators, kv::Format kvFormat,
                                      ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
                                      bool shardedSelection) {
-  const auto geometry = [&](bool sharded, bool joinsExperts) {
+  const auto geometry = [&](bool sharded, bool joinsExperts, bool overlap = false) {
     return RuntimeGeometry::from(descriptor, descriptor.draft, target, kvFormat, stateFormat, parts, lanes, sharded,
-                                 operators.hyperStreamElement(), joinsExperts);
+                                 operators.hyperStreamElement(), joinsExperts, overlap);
   };
   return memoryPlanOf(descriptor, stateFormat, shardedSelection, operators, geometry);
 }

@@ -211,16 +211,16 @@ struct ServeSettingsTests {
         #expect(settings.differs(from: other, model: "a/b", family: .unknown))
         // The card leaves them out, and the bands of parts left empty.
         #expect(LaunchOptions.options(.memory, for: Self.flint).map(\.flag)
-            == ["--weights", "--kv-format", "--expert-memory", "--expert-file-cache"])
+            == ["--weights", "--kv-format", "--expert-memory", "--expert-file-cache", "--expert-cache-bias"])
         // Weights is kept only for a model some of whose weights Auto would load otherwise.
         for quantizable in [false, nil] as [Bool?] {
             #expect(LaunchOptions.options(.memory, for: Self.flint.weights(quantizable: quantizable)).map(\.flag)
-                == ["--kv-format", "--expert-memory", "--expert-file-cache"])
+                == ["--kv-format", "--expert-memory", "--expert-file-cache", "--expert-cache-bias"])
             #expect(ServeSettings(values: ["--weights": "auto"], apiKey: "k")
                 .usable(by: Self.flint.weights(quantizable: quantizable)).values.isEmpty)
         }
         #expect(Self.flint.weights(quantizable: true) == Self.flint)
-        #expect(LaunchOptions.options(.memory, for: .unknown).count == 7)
+        #expect(LaunchOptions.options(.memory, for: .unknown).count == 8)
         // Recalibrating the Neural Engine goes with the Neural Engine.
         #expect(LaunchOptions.options(.inference, for: Self.moe).map(\.flag).filter { $0.hasSuffix("-ane") } == [])
         #expect(LaunchOptions.options(.inference, for: .unknown).map(\.flag).filter { $0.hasSuffix("-ane") }
@@ -289,6 +289,18 @@ struct ServeSettingsTests {
         #expect(option.choices(for: .unknown).first?.title == "\(DecodeGap.standard) ms")
         #expect(["1", "250", "30000"].allSatisfy(option.accepts))
         #expect(["0", "-250", "30001", "37.5", "1e300", "1e-300", "5e-324", "250ms", ""].allSatisfy { !option.accepts($0) })
+    }
+
+    @Test func expertCacheBiasAppliesOnlyWithStreaming() throws {
+        let flag = "--expert-cache-bias"
+        let option = try #require(LaunchOption.all.first { $0.flag == flag })
+        #expect(["0.0", "0.3", "2.0"].allSatisfy(option.accepts))
+        #expect(["-0.1", "2.1", "nan", "inf", ""].allSatisfy { !option.accepts($0) })
+        var settings = ServeSettings(values: [flag: "0.3"])
+        #expect(settings.usable(by: Self.moe).serveArguments(model: "a/b").suffix(2) == [flag, "0.3"])
+        #expect(!settings.usable(by: ModelFamily(unusable: [flag])).serveArguments(model: "a/b").contains(flag))
+        settings["--expert-memory"] = "off"
+        #expect(!settings.serveArguments(model: "a/b").contains(flag))
     }
 
     @Test func energyModeUsesTheSameSharesAndLoopIsAdvanced() throws {

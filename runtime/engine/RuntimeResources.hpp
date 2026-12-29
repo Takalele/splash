@@ -70,6 +70,7 @@ struct RuntimeCacheIdentity {
   bool aneOff = false;
   ops::AneFfn::Precision aneWeights = ops::AneFfn::Precision::Int8;
   bool edge0Projections = false;
+  double expertCacheBias = 0;
   // Zero for the trained route count.
   uint32_t moeTopK = 0;
 };
@@ -134,6 +135,8 @@ struct RuntimeResourcesConfig {
   StreamedSetting expertMemory;
   // Allows cached reads of streamed experts during decode.
   bool expertFileCache = false;
+  // The bias of decode steps' routing toward streamed experts in memory; 0 routes by the model's scores alone.
+  double expertCacheBias = 0;
   // The target size of the hot block cache for spilled KV; none keeps its floor.
   std::optional<uint64_t> sparseKvMemory;
   // For validation: every request spills if the target can.
@@ -304,6 +307,8 @@ private:
   AneFfnOutcome aneFfnOutcome_;
   std::optional<AneFfnStart> aneFfnPending_;
   bool aneMoePlanned_ = false;
+  std::string mixerCalibrationKey_;
+  std::optional<uint32_t> mixerOutputRows_;
   ops::AneFfn::Precision aneFfnWeights_ = ops::AneFfn::Precision::Int8;
   kv::Format kvFormat_;
   std::string buildId_;

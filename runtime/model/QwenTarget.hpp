@@ -100,6 +100,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   [[nodiscard]] bool joinsExperts() const noexcept { return expertRows > ExecutionLimits::prefillTokenBudget; }
   // Whether a history may reach sharded block selection, for which a decode step's scratch holds the passes.
   bool shardedSelection = true;
+  bool overlapsChunks = false;
   ops::FloatOutput hyperStreamElement = ops::FloatOutput::Float32;
   [[nodiscard]] constexpr uint64_t streamRowBytes() const noexcept {
     return streamWidth() * ops::elementBytes(hyperStreamElement);
@@ -319,6 +320,7 @@ struct QwenPrefillLayers final {
   uint32_t first = 0;
   uint32_t end = 0;
   PrefillLead lead{};
+  bool projectOutputs = false;
 };
 
 // A decode step's verify rows as the draft's selector lays them out on the device.
@@ -361,6 +363,7 @@ struct QwenTargetScratchBytes final {
   uint64_t decode = 0;
   // Of a prefill, what holds nothing while a layer's mixer or FFN runs: it lies over their workspace in the arena.
   uint64_t transient = 0;
+  uint64_t beforeHead = 0;
 };
 
 struct QwenDenseFfnWeights final {
@@ -522,6 +525,7 @@ protected:
     ops::MoeBuffers ffn{};
     ops::AneFfn *aneFfn = nullptr;
     ops::AneMoe *aneMoe = nullptr;
+    bool handsOutput = false;
     uint32_t layerIndex = 0;
     uint32_t gdnLayer = 0;
     uint32_t attentionLayer = 0;
@@ -601,11 +605,26 @@ protected:
     };
     for (uint32_t index = range.first; index < range.end; ++index) {
       const uint32_t attentionLayer = steps.front().attentionLayer;
+      // A projected chunk keeps its output in one of two ANE buffers. Consume it only after the next
+      // chunk has run its mixer. All parts still share a single expert load for the layer.
+      Step *pending = nullptr;
       for (size_t at = 0; at < steps.size(); ++at) {
-        steps[at].layerIndex = index;
+        Step &step = steps[at];
+        step.layerIndex = index;
         if (split && index > range.first) endLayer(at, index - 1);
-        layers.addPrefillLayer(steps[at], index);
+        if constexpr (requires { layers.addPrefillMixerRows(step, index); layers.addPrefillFfnInput(step, index); }) {
+          step.handsOutput = range.projectOutputs && steps.size() > 1 && index + 1 < range.end &&
+                             canProjectOutput(step, index);
+          layers.addPrefillMixerRows(step, index);
+          if (pending) layers.addPrefillFfnInput(*pending, index);
+          pending = step.handsOutput ? &step : nullptr;
+          if (!pending) layers.addPrefillFfnInput(step, index);
+        } else {
+          layers.addPrefillLayer(step, index);
+        }
       }
+      if constexpr (requires { layers.addPrefillFfnInput(steps.front(), index); })
+        if (pending) layers.addPrefillFfnInput(*pending, index);
       const ops::BlockMoeWeights *ffn = layers.moe(index);
       const bool joins = !joined.empty() && joined.size() < steps.size() && ffn && !ffn->sharedLora &&
                          !ffn->externalExperts &&
@@ -705,6 +724,9 @@ protected:
   void requireLayers(size_t layers, size_t attentionLayers) const;
   void requireLayerPartition(uint32_t gdnLayers, uint32_t attentionLayers) const;
 
+  static bool canProjectOutput(const PrefillStep &step, uint32_t index);
+  static void takeMixerOutput(PrefillStep &step, const metal::MetalBuffer &output,
+                              const metal::MetalBuffer &residual = {});
   // `normalized` must have the input projection's layout; `blocks` holds one list per sequence.
   void addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer, ops::PreparedInput normalized,
                        BlockOutput output) const;

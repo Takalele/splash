@@ -102,7 +102,8 @@ StreamedStart startStreamed(const RuntimeResourcesConfig &config, uint32_t reque
     const model::ModelMemoryPlan &plan = resources->memoryPlan().model().footprint.runtime;
     // Stores are sized before optional expert joins and Neural Engine splits.
     started.minimumRequired = budget.minimumRequiredBytes - budget.aneFfnBytes -
-                              (plan.joinsExperts ? plan.joinedExpertBytes : 0);
+                              (plan.joinsExperts ? plan.joinedExpertBytes : 0) -
+                              (plan.overlapsChunks ? plan.overlapBytes : 0);
     started.arenaBytes = budget.sharedPrefillBytes + budget.sharedDecodeBytes;
     started.dynamicBudget = budget.dynamicBudgetBytes;
     started.table = budget.streamedTableBytes;
@@ -535,6 +536,10 @@ void testPersistentCacheNamespace() {
     require(persistentCacheNamespace(bf16, model.stateLayout) != persistentCacheNamespace(automatic, model.stateLayout) &&
                 persistentCacheNamespace(bf16, model.stateLayout) == persistentCacheNamespace(otherBuild, model.stateLayout),
             "bf16 activations shared auto's cache namespace, or the build changed theirs");
+    RuntimeCacheIdentity biased = automatic;
+    biased.expertCacheBias = 0.3;
+    require(persistentCacheNamespace(biased, model.stateLayout) != persistentCacheNamespace(automatic, model.stateLayout),
+            "biased expert choices reused the model's unmodified decode cache");
     RuntimeCacheIdentity projected = automatic;
     projected.edge0Projections = true;
     require(persistentCacheNamespace(projected, model.stateLayout) != persistentCacheNamespace(automatic, model.stateLayout),
@@ -1329,7 +1334,8 @@ void testALongRequestAfterTheWarmupsCreatesNothing(const char *metallibPath, Lon
   // not matter here.
   constexpr uint32_t history = 4 * model::ExecutionLimits::prefillTokenBudget;
   const uint32_t rows = runtime->commandLimits().commandRows;
-  require(rows == (streams ? history : model::ExecutionLimits::prefillTokenBudget),
+  const bool overlaps = resources->memoryPlan().model().footprint.runtime.overlapsChunks;
+  require(rows == (streams || overlaps ? history : model::ExecutionLimits::prefillTokenBudget),
           "the long request's commands hold " + std::to_string(rows) + " rows");
   const std::vector<uint32_t> prompt(history, 7);
   std::vector<uint32_t> pages((history + model::ExecutionLimits::targetVerifyRows + kv::kPageTokens - 1) /
@@ -2336,6 +2342,29 @@ void testDecodeArenaHoldsAStepsPackedRows(const char *metallibPath) {
     require(step.sizeBytes() == kStepRows * row && arena.rows(tensor, {0, kStepRows}).sizeBytes() == step.sizeBytes() &&
                 at(rows) == at(step) + lane.first * row && rows.sizeBytes() == lane.rows * row,
             "a lane's rows of a decode row tensor are not its packed rows");
+  }
+  // A verify can need less or more than the logits. Its last score must leave the head's ranks intact.
+  const auto logits = model::DecodeTensor::Logits;
+  const uint64_t bytes = arena.all(logits).sizeBytes();
+  require(!arena.beforeHead(), "a target without verify scratch got an extra view");
+  for (const uint64_t scores : {bytes / 2, bytes + sizeof(float)}) {
+    auto sparse = geometry;
+    sparse.targetScratch.beforeHead = scores;
+    const model::DecodeArena shared(backend, sparse, operators);
+    const uint64_t extra = alignUp(std::max(scores, bytes)) - alignUp(bytes);
+    require(model::plannedDecodeBytes(sparse, operators) == model::plannedDecodeBytes(geometry, operators) + extra &&
+                shared.beforeHead().sizeBytes() == scores && shared.all(logits).sizeBytes() == bytes &&
+                at(shared.beforeHead()) == at(shared.all(logits)) &&
+                shared.rows(logits, lane).sizeBytes() == lane.rows * bytes / kStepRows &&
+                at(shared.rows(logits, lane)) == at(shared.all(logits)) + lane.first * bytes / kStepRows,
+            "the verify score reservation changed the logits rows or charged their memory twice");
+    // Both DFlash and MTP consume their logits during selection. Their selected tree must survive the target pass.
+    auto *tree = static_cast<uint32_t *>(shared.all(model::DecodeTensor::DraftTreeTokens).contents());
+    auto *ranks = static_cast<uint32_t *>(shared.all(model::DecodeTensor::HeadRanks).contents());
+    tree[0] = 17;
+    ranks[0] = 42;
+    std::memset(shared.beforeHead().contents(), 0, scores);
+    require(tree[0] == 17 && ranks[0] == 42, "the verify scores overwrote draft selections or the head's ranks");
   }
   const metal::MetalBuffer hidden = arena.target().get(model::TargetTensor::Hidden0);
   const metal::MetalBuffer hiddenRows = arena.rows(model::TargetTensor::Hidden0, lane);

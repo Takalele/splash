@@ -37,6 +37,23 @@ struct MoeBiasedRouteParams {
 static_assert(sizeof(MoeBiasedRouteParams) == 24,
               "biased MoE routing parameters are 24 bytes on both sides");
 
+// A streamed decode keeps the model's best `keep` experts and prefers those in memory by `bias` for the
+// remaining ranks. The weights still use the chosen experts' own scores.
+struct MoeResidentRouteParams {
+  MoeBiasedRouteParams route;
+  float bias;
+  uint32_t keep;
+  uint32_t lanes; // whose rows count, zero for prediction
+};
+
+static_assert(sizeof(MoeResidentRouteParams) == 36,
+              "resident MoE routing parameters are 36 bytes on both sides");
+
+// Counts while a block lacks an expert: the lanes' routes and those outside the model's top_k.
+#define MOE_RESIDENT_ROUTES 0u
+#define MOE_RESIDENT_SWAPPED 1u
+#define MOE_RESIDENT_COUNTS 2u
+
 // At most tile_rows routes of one expert: grouped rows [first_row, first_row + rows). Ids from
 // `experts` on are slices of the shared expert.
 struct MoeTileDescriptor {

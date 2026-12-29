@@ -208,6 +208,15 @@ bool QwenTarget::aneMoeCanQueueShared(const ops::AneMoe *aneMoe, uint32_t rows, 
   return aneMoe && aneMoe->splits(rows) && aneMoe->remainingEvaluations() > futureMixers;
 }
 
+bool QwenTarget::canProjectOutput(const PrefillStep &step, uint32_t index) {
+  return step.aneMoe && step.aneMoe->canQueueOutput(index, step.rows);
+}
+
+void QwenTarget::takeMixerOutput(PrefillStep &step, const metal::MetalBuffer &output,
+                                 const metal::MetalBuffer &residual) {
+  if (step.handsOutput) step.aneMoe->joinOutput(step.graph, output, residual);
+}
+
 void QwenTarget::addAneMoeShared(PrefillStep &step, uint32_t index) {
   step.aneMoe->addShared(step.graph, index, step.ffn.input, step.outputRows());
 }
@@ -383,7 +392,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
         geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input(),
         operators_.gdnDecodeSimdgroups(geometry_.gdnShape(), d->step.lanes));
   } else {
-    hidden = {b.gdnHidden, outputPlan.int8Input()};
+    hidden = {b.gdnHidden, step.handsOutput ? ops::LinearInput::Plain : outputPlan.int8Input()};
     for (const QwenTargetPrefillSequence &sequence : step.sequences) {
       const auto u16 = [&](const metal::MetalBuffer &buffer, uint32_t width) {
         return rowsOf<uint16_t>(buffer, sequence.rowBegin, sequence.rows, width);
@@ -404,6 +413,10 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
           operators_.gdnPrefill(geometry_.gdnShape()),
           {b.linearScratch, hidden.layout, outputPlan.storageRows(), sequence.rowBegin});
     }
+  }
+  if (step.handsOutput) {
+    step.aneMoe->addOutput(step.graph, step.layerIndex, b.gdnHidden, step.rows);
+    return;
   }
   linear.add(step.graph,
              {.input = b.gdnHidden, .output = std::move(output.rows), .residual = std::move(output.residual),
@@ -471,8 +484,12 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan, b.fullQueries, b.attentionPartials,
       b.attentionStatistics, sequences, historyTables, histories, rows,
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
-       b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
+       b.linearScratch, lastRows || step.handsOutput ? ops::LinearInput::Plain : outputPlan.input()},
       mixer.sinks);
+  if (step.handsOutput) {
+    step.aneMoe->addOutput(step.graph, step.layerIndex, b.attentionHidden, step.rows);
+    return;
+  }
   // The residual is gathered into the normalized rows, which the input projection has read by now.
   metal::MetalBuffer residual =
       output.residual ? addReadResidual(step, std::move(output.residual)) : metal::MetalBuffer{};
@@ -624,12 +641,12 @@ private:
 
   void addPrefillBegin(PrefillStep &) const {}
   // A layer that outputs only its read rows puts them over its input's first rows, which its mixer has read.
-  void addPrefillLayer(PrefillStep &step, uint32_t index) const {
+  void addPrefillMixerRows(PrefillStep &step, uint32_t index) const {
     const Layer &layer = weights_.layers[index];
     const QwenTargetPrefillBuffers &b = step.buffers;
     const metal::MetalBuffer input = b.hidden[index & 1];
     planOutputRows(step, index);
-    const metal::MetalBuffer residual = std::visit(
+    std::visit(
         [&](const auto &mixer) {
           const ops::Projection &planProj = mixerInputProjection(step, index, mixer.inputProjection);
           const ops::PreparedInput normalized = ops::Normalization::addRms(
@@ -637,9 +654,15 @@ private:
               linear(step).plan(planProj, step.rows).input());
           const BlockOutput block{mixerOutput(b, mixer), input};
           addPrefillMixer(step, mixer, normalized, block);
-          return block.rows;
         },
         layer.mixer);
+  }
+  void addPrefillFfnInput(PrefillStep &step, uint32_t index) const {
+    const Layer &layer = weights_.layers[index];
+    const auto &b = step.buffers;
+    const auto &input = b.hidden[index & 1];
+    const auto residual = std::visit([&](const auto &mixer) { return mixerOutput(b, mixer); }, layer.mixer);
+    takeMixerOutput(step, residual, input);
     addPrefillFfn(step, index, layer, residual, step.readRows.empty() ? b.hidden[(index & 1) ^ 1] : input);
   }
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t index) const { return qwenMoeBlock(weights_.layers[index]); }

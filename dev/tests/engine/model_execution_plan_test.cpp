@@ -807,6 +807,21 @@ void checkSpilledKvGeometry() {
   require(!decodeBytes(resident, model::DecodeTensor::Locations) &&
               decodeBytes(spilled, model::DecodeTensor::Locations) == uint64_t{4} * (4 * 512 + 5) * sizeof(uint32_t),
           "a runtime's decode arena does not hold its spilled blocks' locations exactly when its K/V spills");
+  // Joined experts and interleaving both keep a chunk's mixer outputs until its next turn.
+  const model::StreamedParts parts{.experts = true, .kv = true};
+  const auto plans = plansOf();
+  auto plan = model::plannedRuntimeMemory(flash, plans, kv::Format::Int8, ops::GdnStateFormat::Float32, parts);
+  const auto bytes = [&](bool joined) {
+    const auto geometry = model::RuntimeGeometry::from(flash, kv::Format::Int8, ops::GdnStateFormat::Float32, parts,
+                                                       plan.lanes, true, plans.hyperStreamElement(), joined, true);
+    return model::plannedPrefillBytes(geometry, plans);
+  };
+  plan.overlapChunks();
+  require(plan.sharedPrefillPlannedAllocatedBytes == bytes(false),
+          "the streamed mixer split did not reserve the scratch that survives other chunks' turns");
+  if (plans.calibration().matmulLanes == ops::MatmulLanes::Quads)
+    require(plan.joinExperts(std::numeric_limits<uint64_t>::max()) && plan.sharedPrefillPlannedAllocatedBytes == bytes(true),
+            "joining the split's experts reserved their shared scratch twice");
   for (const model::LoadedModel &loaded :
        {loadedModel<model::Qwen3_8Weights>(), loadedModel<model::Qwen3_6MoeWeights>()})
     rejects([&] {
@@ -1122,6 +1137,20 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
         model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, streamed);
     checkContext(grouped);
     checkShape(grouped, model::prefillTargetRows(grouped, plans), "prefill-group");
+    const auto overlap = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32,
+                                                      loadedParts, 4, true, ops::FloatOutput::Float32, false, true);
+    const auto limits = model::commandLimits(overlap, 512);
+    require(overlap.prefillChunks == model::kPrefillGroupChunks && !overlap.target.joinsExperts() &&
+                limits.commandRows == overlap.prefillChunks * model::kPrefillRows &&
+                limits.overlapRows == limits.commandRows &&
+                model::commandLimits(overlap, 0).overlapRows == model::kPrefillRows,
+            std::string(name) + ": a resident mixer split does not admit its chunks only while active");
+    const auto groupBytes = model::prefillTensorBytes(overlap, plans);
+    require(groupBytes[static_cast<uint32_t>(model::PrefillTensor::GroupCell)] ==
+                (overlap.prefillChunks - 1) * overlap.target.stateLayout.groupCellBytes(),
+            std::string(name) + ": prefill chunks do not have a state cell at each boundary");
+    checkContext(overlap);
+    checkShape(overlap, model::prefillTargetRows(overlap, plans), "prefill-overlap");
     // A group's experts join in pairs of chunks; a command of one chunk has none to join.
     for (const bool groups : {true, false}) {
       streamed.experts = groups;
@@ -1210,9 +1239,9 @@ int main() {
                               {299'270'144, 241'385'472, 241'385'472});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {108'888'064, 101'744'640},
                               {320'536'576, 313'507'840, 313'507'840});
-    // PLE and the mixer share their row buffers with the block scores.
+    // Prefill shares the block scores with PLE and the mixer. Verify shares them with logits.
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {136'249'344, 127'664'128}, {464'683'008, 399'458'304, 399'458'304});
+                              {119'455'744, 110'870'528}, {464'683'008, 399'458'304, 399'458'304});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
                               {147'800'064, 143'425'536}, {460'718'080, 381'288'448, 381'288'448});
     checkArenasHoldTheirLanes("Muse-Glimmer-1.5-30B", loadedModel<model::MuseGlimmerWeights>(),

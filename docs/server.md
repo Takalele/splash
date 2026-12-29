@@ -177,6 +177,7 @@ Completion suggests commands, installed and suggested models
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for rows of the PLE table, which stays on the SSD, e.g. `2G`; `off` loads the whole table. The same for Mistral 5 Nano's token table. See [PLE table streaming](#ple-table-streaming). |
 | `--ple-file-cache` | `auto` | Whether macOS keeps the PLE rows read from the SSD in its file cache, outside `--max-memory`: `on`, `off`, or `auto`, only for an MLX checkpoint on a Mac of 48 GB or more. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE models: memory for the experts, e.g. `16G`; the others are read from the SSD when a token needs them. `off` loads them all; auto loads them all where they fit. See [streamed experts](#streamed-experts). |
+| `--expert-cache-bias` | `0` | Prefer streamed experts already in memory during decode (`0` to `2`). This can change the answer. See [streamed experts](#streamed-experts). |
 | `--expert-file-cache` | `off` | `on` lets macOS keep streamed experts it read in its file cache, outside `--max-memory`. Try it where the experts in use are many more than `--expert-memory` holds. See [streamed experts](#streamed-experts). |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for KV read back from the SSD, e.g. `1200M`. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before Splash frees the model's memory; the next request loads it again. `off` keeps it. Release waits for chats to be written to the SSD cache, the oldest first, while it accepts writes. A cache too small for all of them keeps the newest; once `--max-cache-disk-writes` is spent, those not yet written are lost. 80,000 tokens take about 0.9 GiB with Qwen4-35B-A3B ([size](#ssd-cache)). |
@@ -213,6 +214,13 @@ Completion suggests commands, installed and suggested models
 | `--loop-adapter` | None | Qwen4-35B-A3B: a looped adapter's folder, local or `OWNER/REPO:FOLDER`. See [loop adapters](models.md#loop-adapters). |
 | `--verify-rows` | `auto` | How many proposed tokens each step checks: `auto` the number that pays off, which is fastest; `all` up to eight a request every time, so that greedy and seeded outputs [can be repeated](api.md#repeating-an-output). |
 | `--allow-idle-sleep` | Off | Let the Mac sleep by itself while requests run. |
+
+For eligible MoE models, startup compares mixer output projections on the GPU
+and Neural Engine using the active weights. Only long prompt batches that
+benefit from overlapping chunks use this additional split. Single chunks
+continue to use the normal mixer and shared expert path. Splash remembers the
+result for the model, memory settings and device. Use `--recalibrate-ane` to
+measure again.
 
 Sizes are bytes, or a number with a `K`, `M` or `G` suffix in binary units: `28G`,
 `28GB` and `28GiB` all mean 28 GiB, and `2.5G` works too. Token counts are a
@@ -477,6 +485,18 @@ The first image a model with vision reads takes 0.08 to 0.45 s longer, up to a s
 replies being written pause as long: until then the vision tower's memory holds
 experts.
 
+For a single prompt chunk of up to 2,048 rows, Splash predicts which experts
+the next layer will use and reads the likely ones ahead. A missed prediction
+only changes when the read happens, not the result.
+
+`--expert-cache-bias 0.3` changes decode routing. The top half of each token's
+experts still win by score. In the other half, a resident expert can replace
+one on disk within the score margin. Weights follow the selected experts' own
+scores. This can change the answer; compare it on your tasks before enabling it.
+It does not change prompt routing or a fully resident model. `/status` reports
+`streamed_experts.cache_bias`, including the number of replacements. In a router
+profile, set `"expert-cache-bias": 0.3` for the individual model.
+
 `--expert-file-cache on` lets macOS keep the experts read in its file cache,
 outside `--max-memory` and up to about the size of the expert files, until memory
 runs short. It helps where the experts a conversation uses are many more than
@@ -703,8 +723,8 @@ memory holds much less. It needs no option, and turns off with
 - The next turn goes on from there without reading the conversation again, and
   with `--persistent-cache` after a restart too.
 
-`--sparse-kv-memory` sets the memory for the parts read back. Auto takes what is set
-aside for reading history anyway; a size below the floor, or beyond what the plan
+`--sparse-kv-memory` sets the memory for the parts read back. Auto keeps up to eight extra
+rows for reuse when memory allows. A size below the floor, or beyond what the plan
 leaves, is refused with both figures. A long prompt whose history is on the SSD is
 read alone. `/status` reports all this under `kv_spill` and
 `memory_plan.budget.kv_spill`, and the start names the context and what bounds it.

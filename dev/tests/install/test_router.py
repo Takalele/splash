@@ -590,7 +590,7 @@ class LauncherTest(unittest.TestCase):
                 },
                 "Qwen3.8-27B": {
                     "kv_formats": ["int8", "bf16"],
-                    "unusable": ["--ple-memory", "--expert-memory"],
+                    "unusable": ["--ple-memory", "--expert-memory", "--expert-cache-bias"],
                     "max_context_tokens": 1010000,
                 },
                 "Flint": {
@@ -615,6 +615,8 @@ class LauncherTest(unittest.TestCase):
                     "nvfp4",
                     "--ple-memory",
                     "2G",
+                    "--expert-cache-bias",
+                    "0.3",
                     "--switch-models",
                 ]
             )
@@ -643,6 +645,7 @@ class LauncherTest(unittest.TestCase):
             # Qwen4 keeps nvfp4, ple-memory, 512K, and only its own alias.
             self.assertIn("--kv-format=nvfp4", commands[0])
             self.assertIn("--ple-memory=2147483648", commands[0])
+            self.assertIn("--expert-cache-bias=0.3", commands[0])
             self.assertIn("--served-model-name=Qwen4-35B-A3B", commands[0])
             self.assertIn("--announce-served-name", commands[0])
             self.assertNotIn("--served-model-name=Ternary-Bonsai-2.5-27B", commands[0])
@@ -650,6 +653,7 @@ class LauncherTest(unittest.TestCase):
             # Bonsai drops nvfp4 (falls back to default int8) and --ple-memory, and gets only its alias.
             self.assertFalse(any(arg.startswith("--kv-format=") for arg in commands[1]))
             self.assertFalse(any(arg.startswith("--ple-memory=") for arg in commands[1]))
+            self.assertFalse(any(arg.startswith("--expert-cache-bias=") for arg in commands[1]))
             self.assertIn("--served-model-name=Ternary-Bonsai-2.5-27B", commands[1])
             self.assertIn("--announce-served-name", commands[1])
             self.assertNotIn("--served-model-name=Qwen4-35B-A3B", commands[1])
@@ -658,6 +662,7 @@ class LauncherTest(unittest.TestCase):
             self.assertFalse(any(arg.startswith("--served-model-name=") for arg in commands[2]))
             self.assertNotIn("--announce-served-name", commands[2])
             self.assertIn("--max-context=262144", commands[2])
+            self.assertIn("--expert-cache-bias=0.3", commands[2])
 
     def test_switch_config_and_cli_model_options_override_per_model(self):
         from install import launcher
@@ -674,6 +679,7 @@ class LauncherTest(unittest.TestCase):
                                 "announce-served-name": True,
                                 "kv-format": "nvfp4",
                                 "max-context": "512K",
+                                "expert-cache-bias": 0.3,
                                 "max-concurrent-requests": 8,
                             },
                             "prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0": {
@@ -681,6 +687,7 @@ class LauncherTest(unittest.TestCase):
                                 "announce-served-name": True,
                                 "kv-format": "int8",
                                 "max-context": "256K",
+                                "expert_cache_bias": 0.4,
                                 "max-concurrent-requests": 4,
                                 "sampling-default": {"temperature": 0.6},
                             },
@@ -698,7 +705,11 @@ class LauncherTest(unittest.TestCase):
                     "--switch-models",
                     "--switch-config",
                     str(config_file),
+                    "--expert-cache-bias",
+                    "0.2",
                     # CLI --model-option overrides --switch-config (even using the alias!).
+                    "--model-option",
+                    "Ternary-Bonsai-2.5-27B:expert-cache-bias=0",
                     "--model-option",
                     "Ternary-Bonsai-2.5-27B:kv-format=bf16",
                     "--model-option",
@@ -727,12 +738,14 @@ class LauncherTest(unittest.TestCase):
                     Path("/tmp/r.json"),
                 )
             # Qwen4 gets its config file settings.
+            self.assertIn("--expert-cache-bias=0.3", commands[0])
             self.assertIn("--kv-format=nvfp4", commands[0])
             self.assertIn("--max-context=524288", commands[0])
             self.assertIn("--max-concurrent-requests=8", commands[0])
             self.assertIn("--served-model-name=Qwen4-35B-A3B", commands[0])
             self.assertIn("--announce-served-name", commands[0])
             # Bonsai gets config file values overridden by CLI --model-option.
+            self.assertFalse(any(arg.startswith("--expert-cache-bias=") for arg in commands[1]))
             self.assertIn("--kv-format=bf16", commands[1])
             self.assertIn("--max-context=262144", commands[1])
             self.assertIn("--max-concurrent-requests=2", commands[1])
@@ -793,6 +806,7 @@ class LauncherTest(unittest.TestCase):
                 "--model-option",
                 "a/one:max-concurrent-requests=99",
             ],
+            ["serve", "--model", "a/one", "--switch-models", "--model-option", "a/one:expert-cache-bias=nan"],
         ):
             with self.subTest(argv=bad), self.assertRaises(launcher.ArgumentRefusal):
                 launcher.parse_args(bad)
@@ -815,6 +829,8 @@ class LauncherTest(unittest.TestCase):
                 "/tmp/splash-cache",
                 "--max-cache-disk",
                 "128G",
+                "--expert-cache-bias",
+                "0.3",
             ]
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -841,6 +857,7 @@ class LauncherTest(unittest.TestCase):
             # Inherited nvfp4 adapts to int8 (default), so serve_argv omits --kv-format.
             self.assertFalse(any(a.startswith("--kv-format") for a in cmd))
             self.assertIn("--max-cache-disk=0", cmd)
+            self.assertFalse(any(a.startswith("--expert-cache-bias=") for a in cmd))
             # 4 is the default --max-concurrent-requests, so serve_argv omits it.
             self.assertFalse(any(a.startswith("--max-concurrent-requests") for a in cmd))
             self.assertNotIn("--persistent-cache", cmd)

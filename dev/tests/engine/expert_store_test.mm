@@ -1,4 +1,4 @@
-// Streamed experts (model::ExpertStore): every step must give the resident experts' bits.
+// Streamed experts (model::ExpertStore): without a decode bias every step must give the resident experts' bits.
 #include "MoeStep.hpp"
 #include "MoeFixture.hpp"
 #include "TestAdmission.hpp"
@@ -328,7 +328,8 @@ void checkStoreAllocation(MetalBackend &backend, const std::filesystem::path &di
     file.blocks.blocks.resize(40, file.blocks.blocks.front());
     const uint64_t bytes = ExpertStore::minimumBytes(file.blocks, shape);
     const uint64_t before = backend.memoryStats().allocatedBytes;
-    ExpertStore store(backend, file.blocks, shape, {.memoryBytes = bytes, .readers = readers()});
+    ExpertStore store(backend, file.blocks, shape,
+                      {.memoryBytes = bytes, .readers = readers(), .cacheBias = mlx ? 0.3 : 0.0});
     require(store.stats().liveBytes == bytes && backend.memoryStats().allocatedBytes - before == bytes,
             "the minimum expert store must match the bytes Metal allocates");
   }
@@ -404,14 +405,15 @@ uint32_t loadSteps(const MoeShape &shape, uint32_t rows) {
 }
 
 // A step's rows of input and residual, drawn from `rng`, and its output, fresh.
-void freshRows(MetalBackend &backend, Buffers &b, const MoeShape &shape, std::mt19937 &rng) {
-  b.input = activations(uint64_t{kMaximumRows} * shape.hiddenSize, rng);
-  b.residual = activations(uint64_t{kMaximumRows} * shape.hiddenSize, rng);
+void freshRows(MetalBackend &backend, Buffers &b, const MoeShape &shape, std::mt19937 &rng,
+               uint32_t rows = kMaximumRows) {
+  b.input = activations(uint64_t{rows} * shape.hiddenSize, rng);
+  b.residual = activations(uint64_t{rows} * shape.hiddenSize, rng);
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
   b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
-  b.moe.output = zeros(backend, uint64_t{kMaximumRows} * shape.hiddenSize * 2, "moe-output");
+  b.moe.output = zeros(backend, uint64_t{rows} * shape.hiddenSize * 2, "moe-output");
   if (shape.routerInputSize)
-    b.moe.routerInput = bfloatBuffer(backend, activations(uint64_t{kMaximumRows} * shape.routerInputSize, rng),
+    b.moe.routerInput = bfloatBuffer(backend, activations(uint64_t{rows} * shape.routerInputSize, rng),
                                      "moe-router-input");
 }
 
@@ -631,9 +633,8 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
     for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
     Buffers b;
     const int before = failures;
-    // The two blocks take turns, so each load evicts the other's experts. Every load reads the next block ahead, one of
-    // no more rows than experts by a prediction: a decode step's exactly, as both blocks read the same rows by the same
-    // router.
+    // The two blocks take turns, so each load evicts the other's experts. A decode step's prediction is exact,
+    // as both blocks read the same rows by the same router.
     const StepPlan plans[] = {decodeStep(shape, 1), decodeStep(shape, 4), prefillStep(shape, 27),
                               prefillStep(shape, kRaggedChunkRows), decodeStep(shape, 3), prefillStep(shape, 9),
                               shortLanesStep(shape), decodeStep(shape, 2), prefillStep(shape, 64),
@@ -2397,11 +2398,57 @@ int integerExpertsReadOnce(MetalBackend &backend, const std::filesystem::path &d
   return ok ? 0 : 1;
 }
 
+// Both blocks read identical rows. Only the last row routes the second group of experts, so a truncated prediction
+// misses it. A prompt should read both groups and nothing else; a decode should read one likely expert.
+void streamedPredictionLimits(MetalBackend &backend, const std::filesystem::path &directory) {
+  std::mt19937 rng(212);
+  constexpr MoeShape shape{256, 64, 4, 256};
+  Model m = makeModel(backend, shape, modelFormats(shape, Q40, false, true), rng);
+  std::vector<float> router(shape.experts * shape.hiddenSize);
+  for (uint32_t i = 0; i < shape.expertsPerToken; ++i) {
+    router[(8 + i) * shape.hiddenSize] = 10.0f;
+    router[(40 + i) * shape.hiddenSize + 1] = 10.0f;
+  }
+  m.weights.router = floatSegment(backend, router, shape.experts, shape.hiddenSize);
+  const ExpertFile file(m, directory / "prediction.bin");
+  ExpertStoreOptions options = storeOptions(arenaBytes(m, 2 * shape.experts), file.blocks, shape);
+  options.readers = std::make_shared<splash::model::SsdReaders>(1);
+  for (const StepPlan &step : {prefillStep(shape, 33), prefillStep(shape, SPLASH_MAXIMUM_STEP_ROWS),
+                               prefillStep(shape, SPLASH_PREFILL_TOKEN_BUDGET),
+                               decodeStep(shape, SPLASH_MAXIMUM_STEP_ROWS / kLaneRows)}) {
+    ExpertStore store(backend, file.blocks, shape, options);
+    std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+    for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+    const uint32_t rows = step.plan.rows();
+    Buffers b;
+    b.input.resize(uint64_t{rows} * shape.hiddenSize);
+    for (uint32_t row = 0; row < rows; ++row) b.input[row * shape.hiddenSize + (row + 1 == rows)] = 1.0f;
+    b.moe.input = bfloatBuffer(backend, b.input, "prediction-input");
+    b.moe.output = zeros(backend, b.input.size() * sizeof(uint16_t), "prediction-output");
+    const auto want = runWeights(backend, m.weights, b, step);
+    CommandGraph graph;
+    splash::test::addMoeStep(graph, b.moe, streamed[0], step.plan);
+    // A fence queued behind the read-ahead on its only reader: let every piece finish before the next load.
+    graph.host([pool = options.readers] {
+      const auto fence = pool->start(1, [](size_t) {}, 1);
+      fence->wait(0);
+      pool->finish(*fence);
+    });
+    splash::test::addMoeStep(graph, b.moe, streamed[1], step.plan);
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    require(std::equal(want.begin(), want.end(), static_cast<const uint16_t *>(b.moe.output.contents())),
+            "prediction changed the next block's output");
+    const auto use = store.stats().uses[step.lanes ? 1 : 0];
+    require(use.readAhead == (step.lanes ? 1 : 2 * shape.expertsPerToken) && use.prefetched == use.readAhead,
+            "read-ahead missed a predicted expert or read one not routed at " + std::to_string(rows) + " rows");
+  }
+}
+
 // A round takes back the places of unrouted experts a read-ahead still reads, and keeps what it read of routed ones:
-// past as many rows as experts, first those the block's prompts routed.
+// past a prompt chunk's rows, first those the block's prompts routed.
 int streamedLateReadAhead(MetalBackend &backend, const std::filesystem::path &directory, uint32_t rows, bool decode) {
   std::mt19937 rng(247);
-  const bool counted = rows > 256;
+  const bool counted = rows > SPLASH_PREFILL_TOKEN_BUDGET;
   const MoeShape shape{256, counted ? 256u : 512u, 8, 256};
   const uint32_t hidden = shape.hiddenSize;
   Model m = makeModel(backend, shape, modelFormats(shape, Q40, false, true), rng);
@@ -2420,12 +2467,12 @@ int streamedLateReadAhead(MetalBackend &backend, const std::filesystem::path &di
   std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
   for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
   const StepPlan step = decode ? decodeStep(shape, 4, rows / 4) : prefillStep(shape, rows);
-  // A counted step's rows are more than experts, whose load predicts nothing.
+  // A counted step is wider than one chunk; its load uses the prompts' route counts.
   const StepPlan warm = prefillStep(shape, counted ? rows : 33);
   // Fresh rows whose input in the router's columns is column(row)'s alone,
   // over the chunk's rows, which hold the step's.
   const auto rowsRouting = [&](Buffers &b, const auto &column) {
-    freshRows(backend, b, shape, rng);
+    freshRows(backend, b, shape, rng, warm.plan.rows());
     for (uint32_t row = 0; row < warm.plan.rows(); ++row) {
       float *input = b.input.data() + uint64_t{row} * hidden;
       std::fill_n(input, 65, 0.0f);
@@ -2484,6 +2531,67 @@ int streamedLateReadAhead(MetalBackend &backend, const std::filesystem::path &di
   return ok ? 0 : 1;
 }
 
+// A cache bias reads fewer experts for the same decode steps, runs the experts it routed, counts the routes it swapped,
+// leaves prompts alone and changes nothing once every expert is in memory.
+int streamedCacheBias(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  int failures = 0;
+  const auto fail = [&](const char *what) {
+    printf("  cache bias: %s FAIL\n", what);
+    ++failures;
+  };
+  std::array<uint64_t, 2> read{};
+  for (const bool whole : {false, true})
+    for (const double bias : {0.0, 2.0}) {
+      std::mt19937 rng(97);
+      const Model m = makeModel(backend, shape, IQ3XXS, true, rng);
+      ExpertFile file(m, directory / "experts-bias.bin", false);
+      const uint64_t slots = whole ? 2 * shape.experts : shape.experts;
+      ExpertStoreOptions options = storeOptions(arenaBytes(m, slots) + kSpareBytes, file.blocks, shape);
+      options.cacheBias = bias;
+      ExpertStore store(backend, file.blocks, shape, options);
+      growToCap(store);
+      std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+      for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+      Buffers b;
+      // Prompts fill the store; their output is the resident experts' at any bias.
+      for (uint32_t block = 0; block < 2; ++block) {
+        freshRows(backend, b, shape, rng);
+        const StepPlan step = prefillStep(shape, kRaggedChunkRows);
+        const std::vector<uint16_t> want = runWeights(backend, m.weights, b, residentStep(backend, m, step));
+        if (runWeights(backend, streamed[block], b, streamedStep(backend, m, step, 1)) != want)
+          fail("a prompt's output changed");
+      }
+      const auto prompt = store.stats();
+      if (prompt.biasedRoutes || prompt.swappedRoutes) fail("a prompt counted routes");
+      if (whole)
+        while (store.fillFree()) {}
+      if (whole != store.whole()) fail("the fixture's store is not as full as meant");
+      uint64_t biased = 0;
+      for (uint32_t index = 0; index < 24; ++index) {
+        freshRows(backend, b, shape, rng);
+        const StepPlan step = index % 2 ? shortLanesStep(shape) : decodeStep(shape, 1);
+        const auto *table = static_cast<const uint32_t *>(streamed[index % 2].slotTable.contents());
+        const bool lacks = std::find(table, table + shape.experts, MOE_SLOT_ABSENT) != table + shape.experts;
+        if (bias > 0 && lacks)
+          for (uint32_t lane = 0; lane < step.lanes; ++lane) biased += step.blocks[lane].rows * shape.expertsPerToken;
+        const std::vector<uint16_t> want = runWeights(backend, m.weights, b, step);
+        const std::vector<uint16_t> got = runWeights(backend, streamed[index % 2], b, step);
+        if (!slotsHoldTheirExperts(m, streamed[index % 2], b, step.plan)) fail("a routed expert's slot holds another");
+        if ((bias == 0 || !lacks) && got != want) fail("the output differs from the model's");
+      }
+      const ExpertStoreStats stats = store.stats();
+      if (!whole) read[bias > 0] = stats.uses[1].read;
+      if (stats.cacheBias != bias || !stats.failure.empty()) fail("the store reports another bias, or failed");
+      if (stats.biasedRoutes != biased) fail("counted predictions, padding, or the wrong decode rows");
+      if ((stats.swappedRoutes != 0) != (bias > 0 && !whole) || stats.swappedRoutes > stats.biasedRoutes / 2)
+        fail("the swapped routes are not a biased streaming decode's");
+    }
+  if (read[1] >= read[0]) fail("the bias saved no read");
+  printf("cache bias 2: %llu experts read for decode instead of %llu %s\n", (unsigned long long)read[1],
+         (unsigned long long)read[0], failures ? "FAIL" : "ok");
+  return failures;
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2505,6 +2613,7 @@ int main(int argc, const char *argv[]) {
                shape.expertIntermediateSize);
         failures += streamedExperts(backend, shape, directory.path()) +
                     streamedChunkOrder(backend, shape, directory.path()) +
+                    streamedCacheBias(backend, shape, directory.path()) +
                     streamedUnionLoads(backend, shape, directory.path()) +
                     streamedLoneBlockSize(backend, shape, directory.path()) +
                     streamedRounds(backend, shape, directory.path()) +
@@ -2532,8 +2641,11 @@ int main(int argc, const char *argv[]) {
       failures += streamedExperts(backend, kUngatedExperts, directory.path(),
                                   {{IQ3XXS, false}, {IQ2S, false}, {MXFP4, true}});
       failures += streamedUnionLoads(backend, kUngatedExperts, directory.path());
+      failures += streamedCacheBias(backend, kUngatedExperts, directory.path());
       failures += integerExpertsReadOnce(backend, directory.path());
-      for (const auto &[rows, decode] : {std::pair{32u, false}, {32u, true}, {33u, false}, {257u, false}})
+      streamedPredictionLimits(backend, directory.path());
+      for (const auto &[rows, decode] : {std::pair{32u, false}, {32u, true}, {33u, false},
+                                        {SPLASH_PREFILL_TOKEN_BUDGET + 1, false}})
         failures += streamedLateReadAhead(backend, directory.path(), rows, decode);
       if (failures) {
         std::cerr << "expert_store_test: " << failures << " failures\n";

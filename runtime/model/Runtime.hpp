@@ -91,7 +91,7 @@ public:
   [[nodiscard]] ModelTelemetry
   telemetry() const noexcept override;
   void setAneFfn(ops::AneFfn *split) override;
-  void setAneMoe(ops::AneMoe *split) override;
+  uint32_t setAneMoe(ops::AneMoe *split, std::optional<uint32_t> recalled) override;
   void withPrefillFfn(const PrefillFfnUse &use) override;
 
 private:
@@ -104,6 +104,7 @@ private:
   void beginWarmupLanes(ModelRequest request, std::span<const ModelBatchItem> items);
   // From passes of a cycle of each point of the costs (StepCosts::measure).
   void measureDecodeSteps(uint32_t width);
+  double timeMixerOutputs(uint32_t rows, bool project);
   [[nodiscard]] StateAdmission beginAt(const ModelRequest &request,
                                        uint32_t stateLane);
   [[nodiscard]] std::unique_ptr<ModelBatchTicket>

@@ -213,7 +213,7 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     step.rangeEnd = layers.end;
     if (const QwenTargetDecodeBuffers *d = step.decode) {
       // A decode step's inputs were prepared per lane.
-      step.scratch = steps_.verifyScratch(geometry_.stepStorageRows());
+      step.scratch = steps_.verifyScratch(geometry_.stepStorageRows(), step.buffers.transient);
       std::array<uint32_t, ExecutionLimits::maximumBatchWidth> positions{};
       std::vector<metal::MetalBuffer> indexTables;
       for (uint32_t lane = 0; lane < d->step.lanes; ++lane) {
@@ -348,7 +348,7 @@ bool Qwen4ExpTarget::defersMixer(const PrefillStep &step, uint32_t index) const 
   return step.outputRows() > HYPER_CONNECTION_NORM_STREAM_ROWS && defersCombine(step, index);
 }
 
-void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
+void Qwen4ExpTarget::addPrefillMixerRows(PrefillStep &step, uint32_t index) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const Qwen4Scratch &h = step.scratch;
   const uint32_t rows = step.rows;
@@ -395,6 +395,13 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
       },
       layer.mixer);
+}
+
+void Qwen4ExpTarget::addPrefillFfnInput(PrefillStep &step, uint32_t index) const {
+  const auto &layer = *applications_[index];
+  const auto &b = step.buffers;
+  const auto &h = step.scratch;
+  takeMixerOutput(step, h.branch);
   // The mixer wrote its read rows alone, from row 0 on.
   addReadGather(step, h.streams, h.streams, geometry_.streamWidth(), geometry_.hyperStreamElement);
   addReadGather(step, h.weights, h.weights, geometry_.hyperConnections, ops::FloatOutput::Float32);

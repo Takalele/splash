@@ -37,6 +37,7 @@ constexpr auto kReloadLimit = std::chrono::seconds(10);
 constexpr double kIntermediateFloor = 0x1p-9;
 constexpr double kMaximumAneError = 0.10;
 constexpr double kMaximumAneInt4Error = 0.25;
+constexpr double kMaximumOutputError = 0.01;
 constexpr uint16_t kHalfNaN = 0x7e00;
 
 std::vector<uint32_t> segments(uint32_t channels) {
@@ -90,6 +91,26 @@ std::optional<MixerMatch> findMixerSlice(const Projection &projection, uint32_t 
   return std::nullopt;
 }
 
+// Equal K segments keep the fp16 matmuls narrow (four 1024-wide segments on Qwen3.6-35B).
+uint32_t outputSegmentsOf(const AneMoeLayer &layer) {
+  const Projection *p = layer.mixerOutput;
+  if (!p || p->lora || p->planeInputs() || p->destination != FloatOutput::BFloat16 ||
+      p->inputSize != layer.mixerAneWidth || p->outputSize != layer.mixerInput->inputSize ||
+      (p->rotation && !p->isTrellis()))
+    return 0;
+  uint32_t segments = 2;
+  while (segments < 8 && p->inputSize / segments > 1536) segments *= 2;
+  if (p->inputSize % (segments * ANE_FFN_ROTATION_UNIT)) return 0;
+  uint32_t covered = 0;
+  for (const QuantizedSegment &s : p->blocks().segments) {
+    if (s.columnOffset != covered || s.quantizedRows() || s.isTrellis() != p->isTrellis() ||
+        (s.isFloat() ? !s.plane0 : !validSegment(s, 0, s.outputSize)))
+      return 0;
+    covered += s.outputSize;
+  }
+  return covered == p->outputSize ? segments : 0;
+}
+
 bool anyTrellis(std::span<const AneMoeLayer> layers) {
   for (const AneMoeLayer &layer : layers) {
     if (layer.sharedGate->isTrellis() || layer.sharedUp->isTrellis() || layer.sharedDown->isTrellis()) return true;
@@ -134,6 +155,7 @@ std::string fp16(double value) {
 
 std::string mixerFuncName(uint32_t rows) { return "mix_" + std::to_string(rows); }
 std::string sharedFuncName(uint32_t rows) { return "shr_" + std::to_string(rows); }
+std::string outputFuncName(uint32_t rows) { return "out_" + std::to_string(rows); }
 
 std::vector<float> bf16Values(const metal::MetalBuffer &buffer, uint64_t count) {
   const auto *bits = static_cast<const uint16_t *>(buffer.contents());
@@ -201,20 +223,43 @@ AneMoe::Shape AneMoe::shapeOf(std::span<const AneMoeLayer> layers) {
   shape.layers = static_cast<uint32_t>(layers.size());
   shape.inputSegments = segments(shape.hidden);
   shape.downSegments = segments(shape.sharedIntermediate);
+  if (anyTrellis(layers))
+    shape.oqhScratchBytes = uint64_t{ANE_FFN_OQH_CHUNK_ROWS} * std::max(shape.hidden, shape.sharedIntermediate) *
+                            sizeof(_Float16);
+  for (const AneMoeLayer &layer : layers) {
+    const uint32_t count = outputSegmentsOf(layer);
+    if (!count) continue;
+    shape.outputSegments = count;
+    if (layer.mixerOutput->isTrellis()) {
+      // Staging decodes a segment at a time; the same scratch then holds rotated activations.
+      const uint64_t weights = uint64_t{shape.hidden} * (shape.mixerWidth / count) * sizeof(_Float16);
+      const uint64_t rotated = trellisRotatedBytes(kMaximumRows, shape.mixerWidth, layer.mixerOutput->rotation.block,
+                                                  sizeof(uint16_t));
+      shape.oqhScratchBytes = std::max({shape.oqhScratchBytes, weights, rotated});
+    }
+  }
   return shape;
 }
 
 template <class MakeBuffer, class MakeSurface>
-AneMoe::Memory AneMoe::allocate(const Shape &shape, bool hasTrellis, Precision precision, MakeBuffer &&buffer,
+AneMoe::Memory AneMoe::allocate(const Shape &shape, Precision precision, MakeBuffer &&buffer,
                                 MakeSurface &&surface) {
   Memory memory;
   memory.signs = buffer(ANE_FFN_INTERMEDIATE_BLOCK * sizeof(float), "ane moe signs");
   memory.codes = buffer(uint64_t{kMaximumRows} * shape.hidden, "ane moe input codes");
   memory.status = buffer(sizeof(uint32_t), "ane moe status");
-  if (hasTrellis)
-    memory.oqhScratch = buffer(
-        uint64_t{ANE_FFN_OQH_CHUNK_ROWS} * std::max(shape.hidden, shape.sharedIntermediate) * sizeof(_Float16),
-        "ane moe oqh scratch");
+  if (shape.oqhScratchBytes) memory.oqhScratch = buffer(shape.oqhScratchBytes, "ane moe oqh scratch");
+  if (shape.outputSegments) {
+    const uint32_t width = shape.mixerWidth / shape.outputSegments;
+    for (uint32_t s = 0; s < shape.outputSegments; ++s)
+      memory.outputWeights.push_back(surface(shape.hidden, width, Element::Float16));
+    for (OutputSlot &slot : memory.outputs) {
+      slot.scales = buffer(kMaximumRows * sizeof(float), "ane moe output scales");
+      for (uint32_t s = 0; s < shape.outputSegments; ++s)
+        slot.inputs.push_back(surface(width, kMaximumRows, Element::Float16));
+      slot.partial = surface(shape.hidden, kMaximumRows, Element::Float16);
+    }
+  }
   memory.mixerRowScales =
       buffer(uint64_t{shape.layers} * shape.mixerWidth * sizeof(_Float16), "ane moe mixer scales");
   memory.sharedRowScales =
@@ -256,7 +301,7 @@ AneMoe::Memory AneMoe::allocate(const Shape &shape, bool hasTrellis, Precision p
 uint64_t AneMoe::plannedBytes(std::span<const AneMoeLayer> layers, Precision precision) {
   uint64_t bytes = 0;
   static_cast<void>(allocate(
-      shapeOf(layers), anyTrellis(layers), precision,
+      shapeOf(layers), precision,
       [&](uint64_t size, const char *) {
         bytes += alignUp(size);
         return metal::MetalBuffer{};
@@ -531,14 +576,13 @@ std::string AneMoe::sharedFunction(const Shape &shape, std::span<const Input> in
 
 AneMoe::AneMoe(metal::MetalBackend &backend, const Linear &linear, std::span<const AneMoeLayer> layers,
                std::function<bool()> interrupted, Precision precision)
-    : backend_(backend), linear_(linear), precision_(precision), hasTrellis_(anyTrellis(layers)),
-      shape_(shapeOf(layers)), handoff_(backend, kHandoffBound) {
+    : backend_(backend), linear_(linear), precision_(precision), shape_(shapeOf(layers)), handoff_(backend, kHandoffBound) {
   const auto buffer = [&](uint64_t bytes, const char *label) {
     metal::MetalBuffer made = backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
     allocatedBytes_ += made.allocatedBytes();
     return made;
   };
-  memory_ = allocate(shape_, hasTrellis_, precision_, buffer, [&](uint32_t rows, uint32_t width, Element element) {
+  memory_ = allocate(shape_, precision_, buffer, [&](uint32_t rows, uint32_t width, Element element) {
     ane::Surface surface = ane::Surface::create(backend_, rows, width, element);
     allocatedBytes_ += surface.buffer.allocatedBytes();
     return surface;
@@ -590,6 +634,7 @@ AneMoe::AneMoe(metal::MetalBackend &backend, const Linear &linear, std::span<con
                        makeSlice(*layer.sharedGate, 0, shape_.sharedIntermediate),
                        makeSlice(*layer.sharedUp, 0, shape_.sharedIntermediate),
                        makeSlice(*layer.sharedDown, 0, shape_.hidden)});
+    if (outputSegmentsOf(layer)) layers_.back().output = *layer.mixerOutput;
   }
 
   if (layers.front().edge0Latent && precision_ == Precision::Int8) {
@@ -610,7 +655,7 @@ AneMoe::AneMoe(metal::MetalBackend &backend, const Linear &linear, std::span<con
     text += sharedFunction(shape_, shrIn, memory_.sharedPartial, rows, precision_);
   }
   program_ = std::make_unique<ane::Program>(text + "}\n", rotationBlob128(shape_.sharedIntermediate, signs),
-                                            ane::Program::Limits{kProgramLimit, std::move(interrupted)});
+                                            ane::Program::Limits{kProgramLimit, interrupted});
 
   const auto bindList = [&](const std::string &name, const std::vector<Input> &inDesc, const ane::Surface &outSurf,
                             uint32_t rows) {
@@ -682,6 +727,122 @@ AneMoe::AneMoe(metal::MetalBackend &backend, const Linear &linear, std::span<con
     addRowScales(layers_[layer].sharedDown, sharedScales(layer, SharedMatrix::Down));
   }
   static_cast<void>(backend_.submitCommandAsync(graph.dispatches()).wait());
+  if (shape_.outputSegments) {
+    try {
+      prepareOutputs(interrupted);
+    } catch (const ane::Refused &error) {
+      outputEvals_.clear();
+      outputProgram_.reset();
+      logWarning("MoE mixer output projections stay on the GPU: ", error.what());
+    }
+  }
+}
+
+// The gate and shared expert already use 14 procedures. Give outputs a separate program and queue, with two
+// bindings per bucket so the GPU can pack a second chunk before taking the first one's result.
+std::string AneMoe::outputFunction(uint32_t rows) const {
+  const uint32_t width = shape_.mixerWidth / shape_.outputSegments;
+  const OutputSlot &slot = memory_.outputs.front();
+  const std::string type = tensor("fp16", shape_.hidden, rows);
+  std::string parameters, body, total;
+  const auto line = [&](const std::string &text) { body += "        " + text + ";\n"; };
+  const auto read = [&](const std::string &name, const ane::Surface &surface, uint32_t height, uint32_t columns) {
+    parameters += (parameters.empty() ? "" : ", ") + surface.bufferType(height, columns) + " " + name;
+    line(tensor("fp16", height, columns) + " " + name + "_t = tensor_buffer_to_tensor<ios17>(input = " + name + ")");
+  };
+  for (uint32_t s = 0; s < shape_.outputSegments; ++s) {
+    const std::string index = std::to_string(s), x = "x" + index, w = "w" + index, m = "m" + index;
+    read(x, slot.inputs[s], width, rows);
+    read(w, memory_.outputWeights[s], shape_.hidden, width);
+    line(type + " " + m + " = matmul(transpose_x = bool(false), transpose_y = bool(false), x = " + w +
+         "_t, y = " + x + "_t)");
+    if (s) line(type + " sum" + index + " = add(x = " + total + ", y = " + m + ")");
+    total = s ? "sum" + index : m;
+  }
+  line(slot.partial.bufferType(shape_.hidden, rows) + " y = tensor_to_tensor_buffer<ios17>(input = " + total +
+       ", interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" +
+       slot.partial.strides(shape_.hidden) + "))");
+  return "    func " + outputFuncName(rows) + "<ios18>(" + parameters + ") {\n" + body + "    } -> (y);\n";
+}
+
+void AneMoe::prepareOutputs(const std::function<bool()> &interrupted) {
+  std::string text = "program(1.3)\n{\n";
+  for (const Evaluation &eval : mixerEvals_) text += outputFunction(eval.rows);
+  outputProgram_ = std::make_unique<ane::Program>(text + "}\n", std::span<const uint8_t>{},
+                                                   ane::Program::Limits{kProgramLimit, interrupted});
+  for (const Evaluation &eval : mixerEvals_) {
+    const uint32_t proc = outputProgram_->procedure(outputFuncName(eval.rows));
+    const auto bind = [&](const OutputSlot &slot) {
+      std::vector<ane::Surface> surfaces;
+      for (const std::string &name : outputProgram_->inputs(proc)) {
+        const auto s = static_cast<size_t>(name.back() - '0');
+        surfaces.push_back(name.front() == 'x' ? slot.inputs.at(s) : memory_.outputWeights.at(s));
+      }
+      return outputProgram_->bind(proc, surfaces, slot.partial);
+    };
+    outputEvals_.push_back({eval.rows, {bind(memory_.outputs[0]), bind(memory_.outputs[1])}});
+  }
+  for (uint32_t layer = 0; layer < shape_.layers; ++layer) {
+    if (!layers_[layer].output) continue;
+    if (interrupted && interrupted()) throw ane::Interrupted("ANE MoE output preparation interrupted");
+    layers_[layer].outputFactor = outputFactor(layer);
+  }
+}
+
+void AneMoe::stageOutput(metal::CommandGraph &graph, uint32_t layer) const {
+  const LayerData &data = layers_.at(layer);
+  const uint32_t inputs = shape_.mixerWidth, width = inputs / shape_.outputSegments;
+  for (const QuantizedSegment &src : data.output->blocks().segments) {
+    const uint32_t rows = src.outputSize;
+    for (uint32_t s = 0; s < shape_.outputSegments; ++s) {
+      const ane::Surface &to = memory_.outputWeights[s];
+      const metal::MetalBuffer output = backend_.view(to.buffer, uint64_t{src.columnOffset} * to.strideBytes,
+                                                      uint64_t{rows} * to.strideBytes);
+      const uint32_t stride = to.strideBytes / uint32_t{sizeof(_Float16)};
+      if (src.isTrellis()) {
+        // Undo the output rotation on the weights; rotate the input rows with Linear's own kernel instead of
+        // unrotating the weights a second time. No int8 rounding in this path.
+        graph.add("ane_ffn_oqh_unrotate_cols", {src.plane0, src.plane1, src.meta, memory_.oqhScratch},
+                  AneFfnOqhUnrotateParams{inputs, 0, rows, 0, s * width, width, width, 0, 0},
+                  {rows / TRELLIS_OUTPUT_BLOCK, width / 64, 1}, {TRELLIS_OUTPUT_BLOCK, 1, 1});
+        graph.specialize({{ANE_FFN_CONSTANT_FORMAT, src.trellisCode}});
+        graph.add("ane_mixer_weights_f16", {memory_.oqhScratch, output},
+                  AneMixerWeightParams{width, 0, 0, width, stride, rows, data.outputFactor},
+                  {width / 32, rows, 1}, {32, 1, 1});
+      } else if (src.isFloat()) {
+        graph.add(src.formatId == QuantizedSegment::kFloat32 ? "ane_mixer_weights_f32" : "ane_mixer_weights_bf16",
+                  {src.plane0, output}, AneMixerWeightParams{inputs, 0, s * width, width, stride, rows, data.outputFactor},
+                  {width / 32, rows, 1}, {32, 1, 1});
+      } else {
+        graph.add("ane_mixer_weights_gguf", {src.plane0, src.plane1Slot(), src.meta, output},
+                  AneMixerWeightParams{inputs / 32, 0, s * width, width, stride, rows, data.outputFactor},
+                  {(rows + ANE_FFN_WEIGHT_ROWS - 1) / ANE_FFN_WEIGHT_ROWS, width / ANE_FFN_ROTATION_UNIT, 1},
+                  {ANE_FFN_WEIGHT_THREADS, 1, 1});
+        graph.specialize({{ANE_FFN_CONSTANT_FORMAT, src.kernelFormat()}});
+      }
+    }
+  }
+}
+
+float AneMoe::outputFactor(uint32_t layer) const {
+  // Reuse a result surface before the first evaluation. Lift small weights above fp16's normal floor while
+  // bounding the sum of absolute products for a row of inputs scaled to at most one.
+  const metal::MetalBuffer &peaks = memory_.outputs.front().partial.buffer;
+  const uint32_t width = shape_.mixerWidth / shape_.outputSegments;
+  const uint64_t bytes = uint64_t{shape_.hidden} * sizeof(float);
+  metal::CommandGraph graph;
+  stageOutput(graph, layer);
+  for (uint32_t s = 0; s < shape_.outputSegments; ++s) {
+    const ane::Surface &weights = memory_.outputWeights[s];
+    graph.add("ane_mixer_peaks_f16", {weights.buffer, backend_.view(peaks, s * bytes, bytes)},
+              AneMixerRowsParams{width, shape_.hidden, weights.strideBytes / uint32_t{sizeof(_Float16)}, 0, 1.0f},
+              {shape_.hidden, 1, 1}, {32, 1, 1});
+  }
+  static_cast<void>(backend_.submitCommandAsync(graph.command()).wait());
+  const auto *values = static_cast<const float *>(peaks.contents());
+  const float peak = *std::max_element(values, values + shape_.hidden * shape_.outputSegments);
+  if (!std::isfinite(peak)) throw ane::Refused("a mixer's output weights exceed fp16 range");
+  return std::exp2(std::floor(std::log2(65504.0f / (float(shape_.mixerWidth) * peak))));
 }
 
 metal::MetalBuffer AneMoe::mixerScales(uint32_t layer) const {
@@ -843,6 +1004,8 @@ bool AneMoe::begin() {
   sharedStagedLayer_ = {~0u, ~0u};
   pendingSharedDone_ = 0;
   pendingSharedRows_ = 0;
+  outputStagedLayer_ = ~0u;
+  outputJobs_ = pendingOutputs_ = 0;
   committedEvaluations_ = 0;
   return !handoff_.retired();
 }
@@ -879,6 +1042,72 @@ void AneMoe::addMixer(metal::CommandGraph &graph, uint32_t layer, const metal::M
             AneMoeWriteMixerParams{shape_.mixerWidth, data.mixerOutStride, data.mixerAneOffset,
                                    memory_.mixerPartial.strideBytes / uint32_t{sizeof(_Float16)}, rows},
             {tiles, shape_.mixerWidth / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
+}
+
+bool AneMoe::canQueueOutput(uint32_t layer, uint32_t rows) const noexcept {
+  return takesOutputs() && layer < layers_.size() && layers_[layer].output && outputJobs_ < kMostInFlight &&
+         pendingOutputs_ < kOutputSlots && (!pendingOutputs_ || outputStagedLayer_ == layer) && splits(rows);
+}
+
+void AneMoe::addOutput(metal::CommandGraph &graph, uint32_t layer, const metal::MetalBuffer &input, uint32_t rows) {
+  if (!canQueueOutput(layer, rows)) throw std::logic_error("ANE MoE cannot queue this mixer output");
+  const uint32_t inputs = shape_.mixerWidth, width = inputs / shape_.outputSegments;
+  requireBytes(input, uint64_t{rows} * inputs * sizeof(uint16_t), "ANE MoE mixer output input");
+  if (outputStagedLayer_ != layer) {
+    stageOutput(graph, layer);
+    outputStagedLayer_ = layer;
+  }
+  const uint32_t slotIndex = outputJobs_ % kOutputSlots, lane = slotIndex + 1;
+  OutputSlot &slot = memory_.outputs[slotIndex];
+  const Projection &projection = *layers_[layer].output;
+  if (projection.isTrellis()) {
+    const uint32_t block = projection.rotation.block;
+    graph.add("gguf_rotate_bits_b" + std::to_string(block), {input, projection.rotation.signs, memory_.oqhScratch},
+              TrellisRotationParams{inputs, static_cast<uint32_t>(trellisSumsOffset(rows, inputs, sizeof(uint16_t))), 0},
+              {inputs / block, rows, 1}, {trellis_rotation_threads(block), 1, 1});
+  }
+  const metal::MetalBuffer &x = projection.isTrellis() ? memory_.oqhScratch : input;
+  graph.add("ane_mixer_peaks_bf16", {x, slot.scales}, AneMixerRowsParams{inputs, rows, inputs, 0, 1.0f},
+            {rows, 1, 1}, {32, 1, 1});
+  const uint32_t tiles = (rows + ANE_FFN_TILE - 1) / ANE_FFN_TILE;
+  for (uint32_t s = 0; s < shape_.outputSegments; ++s) {
+    const ane::Surface &to = slot.inputs[s];
+    graph.add("ane_mixer_pack", {x, slot.scales, to.buffer},
+              AneMixerRowsParams{inputs, rows, to.strideBytes / uint32_t{sizeof(_Float16)}, s * width, 1.0f},
+              {width / ANE_FFN_TILE, tiles, 1}, {ANE_FFN_TILE, 1, 1});
+  }
+  // Wait only for staging, not for the previous chunk's projection. A separate event per slot prevents a later
+  // GPU signal from satisfying the earlier chunk's wait for the ANE.
+  if (pendingOutputs_) {
+    const uint32_t previous = (outputJobs_ - 1) % kOutputSlots;
+    graph.wait(handoff_.event(previous + 1), memory_.outputs[previous].ready);
+  }
+  slot.rows = rows;
+  slot.ready = handoff_.next(lane);
+  slot.done = handoff_.next(lane);
+  graph.signal(handoff_.event(lane), slot.ready);
+  jobs_.push_back({outputProgram_.get(), &outputEvals_.at(bucketIndex(rows)).bindings[slotIndex], slot.ready,
+                   slot.done, lane});
+  ++outputJobs_;
+  ++pendingOutputs_;
+}
+
+void AneMoe::joinOutput(metal::CommandGraph &graph, const metal::MetalBuffer &projected,
+                        const metal::MetalBuffer &residual) {
+  if (!pendingOutputs_) throw std::logic_error("ANE MoE joins a mixer output it did not queue");
+  const uint32_t slotIndex = (outputJobs_ - pendingOutputs_) % kOutputSlots;
+  const OutputSlot &slot = memory_.outputs[slotIndex];
+  const uint64_t bytes = uint64_t{slot.rows} * shape_.hidden * sizeof(uint16_t);
+  requireBytes(projected, bytes, "ANE MoE projected output");
+  if (residual) requireBytes(residual, bytes, "ANE MoE output residual");
+  graph.wait(handoff_.event(slotIndex + 1), slot.done);
+  const uint32_t tiles = (slot.rows + ANE_FFN_TILE - 1) / ANE_FFN_TILE;
+  graph.add(residual ? "ane_mixer_join_residual" : "ane_mixer_join",
+            {slot.partial.buffer, slot.scales, projected, memory_.status, residual ? residual : projected},
+            AneMixerRowsParams{shape_.hidden, slot.rows, slot.partial.strideBytes / uint32_t{sizeof(_Float16)}, 0,
+                               1.0f / layers_[outputStagedLayer_].outputFactor},
+            {shape_.hidden / ANE_FFN_TILE, tiles, 1}, {ANE_FFN_TILE, 1, 1});
+  --pendingOutputs_;
 }
 
 void AneMoe::addShared(metal::CommandGraph &graph, uint32_t layer, const metal::MetalBuffer &normalized,
@@ -930,19 +1159,21 @@ void AneMoe::queue(const Job &job) {
       [&](const metal::SharedEvent &event, uint64_t wait, uint64_t signal, ane::Handoff::Report report) {
         job.program->enqueue(*job.binding, event, wait, signal, std::move(report));
       },
-      0);
+      job.lane);
 }
 
 metal::CommandTicket AneMoe::commit(const metal::CommandGraph &graph, metal::CommandCompletion completion) {
+  if (unfinished_) throw std::logic_error("ANE MoE commits before its previous command finished");
   if (pendingSharedDone_) throw std::logic_error("ANE MoE commits with an unjoined shared expert");
-  if (jobs_.size() > kMostInFlight)
-    throw std::logic_error("ANE MoE command queues " + std::to_string(jobs_.size()) +
-                           " evaluations, more than the Neural Engine holds in flight");
-  const std::vector<Job> jobs = std::exchange(jobs_, {});
-  unfinished_ = !jobs.empty();
-  committedEvaluations_ = static_cast<uint32_t>(jobs.size());
+  if (pendingOutputs_) throw std::logic_error("ANE MoE commits with an unjoined mixer output");
+  if (jobs_.size() - outputJobs_ > kMostInFlight || outputJobs_ > kMostInFlight)
+    throw std::logic_error("ANE MoE command exceeds a program's in-flight evaluation limit");
+  unfinished_ = !jobs_.empty();
+  committedEvaluations_ = static_cast<uint32_t>(jobs_.size());
   const auto cancel = [&](const std::string &reason) {
     if (!std::exchange(unfinished_, false)) return;
+    jobs_.clear();
+    outputJobs_ = 0;
     handoff_.cancel(reason);
     warnStopped();
   };
@@ -956,13 +1187,21 @@ metal::CommandTicket AneMoe::commit(const metal::CommandGraph &graph, metal::Com
     cancel("its Metal command was not submitted");
     throw;
   }
-  for (const Job &job : jobs) queue(job);
+  try {
+    for (const Job &job : jobs_) queue(job);
+  } catch (...) {
+    // Metal is already waiting. Raise all outstanding events and make finish() reject the command.
+    handoff_.retire("its evaluations could not be queued");
+  }
+  jobs_.clear();
+  outputJobs_ = 0;
   return ticket;
 }
 
 std::optional<ane::Handoff::Ran> AneMoe::completed() {
   unfinished_ = false;
   std::optional<ane::Handoff::Ran> ran = handoff_.finish();
+  if (handoff_.retired()) ran.reset();
   const bool projectionsFinite = !edge0_ || edge0_->finite();
   if ((std::exchange(*static_cast<uint32_t *>(memory_.status.contents()), 0u) || !projectionsFinite) && ran) {
     handoff_.retire("the Neural Engine's MoE output or scales were not finite");
@@ -990,6 +1229,7 @@ bool AneMoe::release() {
   if (released_ || (handoff_.retired() && !handoff_.idle())) return false;
   try {
     program_->unload({kReloadLimit, {}});
+    if (outputProgram_) outputProgram_->unload({kReloadLimit, {}});
     if (edge0_) edge0_->program().unload({kReloadLimit, {}});
   } catch (const std::exception &error) {
     handoff_.retire(std::string("its program did not unload: ") + error.what());
@@ -1008,6 +1248,7 @@ void AneMoe::restore() noexcept {
   std::string failure = "an unknown exception";
   try {
     program_->load({kReloadLimit, {}});
+    if (outputProgram_) outputProgram_->load({kReloadLimit, {}});
     if (edge0_) edge0_->program().load({kReloadLimit, {}});
     logLine("Neural Engine MoE program reloaded in ", std::fixed, std::setprecision(2),
             millisecondsSince(start) / 1000.0, " s");
@@ -1024,6 +1265,70 @@ void AneMoe::warnStopped() {
   if (std::exchange(warned_, true)) return;
   logWarning("Neural Engine MoE split stopped (", handoff_.reason(),
              "); the GPU runs the mixer and shared expert alone until the engine restarts.");
+}
+
+double AneMoe::verifyOutputs(const metal::MetalBuffer &input, const metal::MetalBuffer &reference,
+                             const std::array<metal::MetalBuffer, kOutputSlots> &outputs,
+                             const Linear &linear, const LinearScratch &scratch) {
+  fillNormalized(input);
+  const uint64_t rowBytes = uint64_t{shape_.mixerWidth} * sizeof(uint16_t);
+  const metal::MetalBuffer shifted = backend_.view(input, rowBytes, input.sizeBytes() - rowBytes);
+  const auto *gpu = static_cast<const uint16_t *>(reference.contents());
+  double worst = 0.0;
+  std::vector<uint32_t> checked;
+  for (uint32_t layer = 0; layer < shape_.layers; ++layer) {
+    const LayerData &data = layers_[layer];
+    if (!data.output) continue;
+    const auto sameLayout = [&](uint32_t previous) {
+      const LayerData &other = layers_[previous];
+      return data.mixerAneOffset == other.mixerAneOffset && data.mixerOutStride == other.mixerOutStride &&
+             std::ranges::equal(data.output->blocks().segments, other.output->blocks().segments,
+                                [](const QuantizedSegment &a, const QuantizedSegment &b) {
+                                  return a.layout == b.layout && a.kernelFormat() == b.kernelFormat() &&
+                                         a.trellisCode == b.trellisCode && a.rotIn == b.rotIn &&
+                                         a.outputSize == b.outputSize;
+                                });
+    };
+    if (std::ranges::any_of(checked, sameLayout)) continue;
+    checked.push_back(layer);
+    metal::CommandGraph alone;
+    linear.addProjection(alone, input, *data.output, reference, kMaximumRows, scratch);
+    static_cast<void>(backend_.submitCommandAsync(alone.command()).wait());
+    for (const Evaluation &eval : outputEvals_) {
+      // Offset the second chunk's rows so a swapped result or an overwritten input cannot pass this check.
+      const uint32_t rows[] = {eval.rows, std::max(kMinimumRows, eval.rows - 1)};
+      metal::CommandGraph graph;
+      static_cast<void>(begin());
+      for (uint32_t i = 0; i < kOutputSlots; ++i) {
+        const metal::MetalBuffer &partial = memory_.outputs[i].partial.buffer;
+        std::fill_n(static_cast<uint16_t *>(partial.contents()), partial.sizeBytes() / sizeof(uint16_t), kHalfNaN);
+        addOutput(graph, layer, i ? shifted : input, rows[i]);
+      }
+      for (const metal::MetalBuffer &output : outputs) joinOutput(graph, output);
+      static_cast<void>(commit(graph, {}).wait());
+      if (!completed()) throw ane::Refused("ANE MoE mixer output check failed (" + reason() + ")");
+      for (uint32_t i = 0; i < kOutputSlots; ++i) {
+        const auto *result = static_cast<const uint16_t *>(outputs[i].contents());
+        double diff = 0.0, mag = 0.0;
+        for (uint64_t at = 0; at < uint64_t{rows[i]} * shape_.hidden; ++at) {
+          const double expected = widenBfloat16(gpu[at + i * shape_.hidden]);
+          const double delta = widenBfloat16(result[at]) - expected;
+          diff += delta * delta;
+          mag += expected * expected;
+        }
+        const double error = diff == 0.0 ? 0.0 : std::sqrt(diff / mag);
+        if (!(error <= kMaximumOutputError)) {
+          const std::string why = "ANE MoE mixer output at layer " + std::to_string(layer) + " for " +
+                                  std::to_string(rows[i]) + " rows differs from GPU by " +
+                                  std::to_string(100.0 * error) + "%";
+          handoff_.retire(why);
+          throw ane::Refused(why);
+        }
+        worst = std::max(worst, error);
+      }
+    }
+  }
+  return worst;
 }
 
 double AneMoe::verify(std::span<const AneMoeLayer> layers) {
@@ -1052,6 +1357,11 @@ double AneMoe::verify(std::span<const AneMoeLayer> layers) {
     scratchSize.include(linear_.scratchSize(shUp.shape(), kMaximumRows));
     scratchSize.include(linear_.scratchSize(shDown.shape(), kMaximumRows));
   }
+  // Compare fp16 to the unquantized GPU activation path, independently of the gate/shared precision.
+  const Linear outputReference(backend_.capabilities(), Int8Activations::Off, StepKind::Prefill);
+  if (takesOutputs())
+    for (const LayerData &layer : layers_)
+      if (layer.output) scratchSize.include(outputReference.scratchSize(layer.output->shape(), kMaximumRows));
   const auto alloc = [&](uint64_t bytes, const char *label) {
     return bytes ? backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, label) : metal::MetalBuffer{};
   };
@@ -1142,6 +1452,10 @@ double AneMoe::verify(std::span<const AneMoeLayer> layers) {
       checkError("shared expert", bf16Values(sharedOut, shVals), bf16Values(sharedRef, shVals), shape_.hidden, 0,
                  shape_.hidden);
     }
+  }
+  if (takesOutputs()) {
+    const auto input = backend_.view(mixerOutput, 0, uint64_t{kMaximumRows} * shape_.mixerWidth * sizeof(uint16_t));
+    worst = std::max(worst, verifyOutputs(input, sharedRef, {sharedOut, normalized}, outputReference, linearScratch));
   }
   return worst;
 }

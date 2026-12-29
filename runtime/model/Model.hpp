@@ -477,12 +477,10 @@ struct SparseKvShape final {
   uint32_t verifyRows = 0;
   uint32_t denseHistoryTokens = 0;
 
-  // Rows' worth of spare slots, so that the lanes' selections do not evict each other's blocks.
-  static constexpr uint32_t kSpareRows = 8;
-  // Slots a layer of the hot block cache; with fewer free, a lane's resolve throws.
+  // Only complete history blocks need slots. A verify row's partial block is on a Full page.
   [[nodiscard]] constexpr uint64_t laneSlots() const noexcept { return uint64_t{verifyRows} * selectedBlocks; }
   [[nodiscard]] constexpr uint64_t requiredSlots(uint32_t lanes) const noexcept {
-    return lanes ? uint64_t{lanes} * laneSlots() + uint64_t{kSpareRows} * selectedBlocks : 0;
+    return uint64_t{lanes} * laneSlots();
   }
   bool operator==(const SparseKvShape &) const = default;
 };
@@ -640,7 +638,6 @@ static_assert(ExecutionLimits::maximumStepRows >= ExecutionLimits::maximumBatchW
 // How a prefill command's lanes fill its chunks one after another; `rows` includes those a chunk leaves empty.
 struct ChunkFill final {
   uint64_t rows = 0;
-  uint32_t lanesPastChunk = 0;  // one at most: a group has one scratch cell for the state between a lane's parts
   void add(uint32_t laneRows) noexcept {
     constexpr uint64_t chunk = ExecutionLimits::prefillTokenBudget;
     if (!laneRows)
@@ -648,7 +645,6 @@ struct ChunkFill final {
     const auto room = static_cast<uint32_t>(chunk - rows % chunk);
     if (laneRows > room)
       rows += room - chunkPartRows(room, laneRows);
-    lanesPastChunk += rows / chunk != (rows + laneRows - 1) / chunk;
     rows += laneRows;
   }
 };
@@ -678,8 +674,6 @@ commandViolation(const CommandLimits &limits, const BatchPlan &plan,
   }
   if (fill.rows > limits.commandRows)
     return "a prefill command's rows exceed its chunks";
-  if (fill.lanesPastChunk > 1)
-    return "several lanes' rows run past a prefill chunk";
   if (indexed > limits.indexPageLanes)
     return "a prefill command streams the history of more lanes than the runtime reads";
   return std::nullopt;
@@ -707,12 +701,21 @@ struct ModelMemoryPlan final {
   uint64_t joinedExpertBytes = 0;
   // The part of the plan's bytes for states and K/V that the scratch may take: one in this many.
   uint32_t joinedPart = 32;
+  // Whether a command's chunks may take turns beside the Neural Engine, and the prefill scratch for it.
+  bool overlapsChunks = false;
+  uint64_t overlapBytes = 0;
 
   // Takes or gives back the scratch to fit the context a plan holds; true means that the plan must be made again.
   // `askedTokens` is zero for the automatic context.
   bool holdShardedSelection(uint32_t askedTokens, uint32_t heldTokens);
   // Of `kvBytes`, the plan's for states and K/V. True means that the plan must be made again.
   bool joinExperts(uint64_t kvBytes);
+  void overlapChunks() noexcept {
+    if (std::exchange(overlapsChunks, true)) return;
+    // Resident experts never join. In a streamed group, joined experts already carry each chunk's mixer and PLE rows.
+    if (joinedExpertBytes) joinedExpertBytes -= overlapBytes;
+    if (!joinsExperts) sharedPrefillPlannedAllocatedBytes += overlapBytes;
+  }
   // `requestedTokens` is zero for the automatic context.
   [[nodiscard]] static bool plannedWithShardedSelection(uint32_t requestedTokens);
 };
@@ -938,7 +941,8 @@ public:
   [[nodiscard]] virtual ModelTelemetry telemetry() const noexcept = 0;
   // Set between commands only; it changes commandLimits(). Null for the GPU alone.
   virtual void setAneFfn(ops::AneFfn *split) { static_cast<void>(split); }
-  virtual void setAneMoe(ops::AneMoe *split) { static_cast<void>(split); }
+  // Returns the first prompt length that benefits from overlapping mixer outputs, zero for GPU outputs.
+  virtual uint32_t setAneMoe(ops::AneMoe *, std::optional<uint32_t>) { return 0; }
   // Runs `use` between commands on prefill buffers it may overwrite. Throws if the runtime has none.
   using PrefillFfnUse =
       std::function<void(const ops::PrefillFfnBuffers &, const std::array<metal::MetalBuffer, 2> &)>;

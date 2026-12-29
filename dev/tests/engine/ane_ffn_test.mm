@@ -659,7 +659,7 @@ void splitPrecisionAndTrellis(MetalBackend &backend, const Linear &linear, const
     if (split4->allocatedBytes() > bytesInt4)
       fail("GGUF int4 allocated " + std::to_string(split4->allocatedBytes()) + " > planned " +
            std::to_string(bytesInt4));
-    const double err = split4->verify(gguf.layers, buffers.ffn, buffers.hidden);
+    const double err = split4->verify(gguf.layers, buffers.ffn, buffers.hidden).error;
     std::cout << "  GGUF int4 (" << (blocks ? "blocks" : "whole") << "): " << 100.0 * err
               << "% from the GPU alone on the Neural Engine's part (planned " << bytesInt4 / (1024 * 1024)
               << " MiB vs int8 " << bytesInt8 / (1024 * 1024) << " MiB)\n";
@@ -680,7 +680,7 @@ void splitPrecisionAndTrellis(MetalBackend &backend, const Linear &linear, const
     if (splitT->allocatedBytes() > planned)
       fail("oQh v2 Trellis allocated " + std::to_string(splitT->allocatedBytes()) + " > planned " +
            std::to_string(planned));
-    const double err = splitT->verify(trellisMuse.layers, museChunk.ffn, museChunk.hidden);
+    const double err = splitT->verify(trellisMuse.layers, museChunk.ffn, museChunk.hidden).error;
     std::cout << "  oQh v2 Trellis H=6656 " << (prec == AneFfn::Precision::Int4 ? "int4" : "int8") << ": "
               << 100.0 * err << "% from the GPU alone on the Neural Engine's part (planned "
               << planned / (1024 * 1024) << " MiB)\n";
@@ -692,7 +692,7 @@ void splitPrecisionAndTrellis(MetalBackend &backend, const Linear &linear, const
   const Chunk wideChunk = chunk(backend, AneFfn::kMaximumRows, kHidden, trellisWide.layers);
   for (const AneFfn::Precision prec : {AneFfn::Precision::Int8, AneFfn::Precision::Int4}) {
     const std::unique_ptr<AneFfn> splitW = splitOf(backend, trellisWide, kShares, kBothRows, std::nullopt, prec);
-    const double err = splitW->verify(trellisWide.layers, wideChunk.ffn, wideChunk.hidden);
+    const double err = splitW->verify(trellisWide.layers, wideChunk.ffn, wideChunk.hidden).error;
     std::cout << "  oQh v2 Trellis H=5120 (rotIn=1024) " << (prec == AneFfn::Precision::Int4 ? "int4" : "int8") << ": "
               << 100.0 * err << "% from the GPU alone on the Neural Engine's part\n";
   }
@@ -1230,7 +1230,7 @@ void programAndInFlight(MetalBackend &backend, const Linear &linear, const Model
           "are the most the ANE holds in flight, and a command of 127 evaluations runs, one of 128 is refused");
 }
 
-void aneMoeSuite(MetalBackend &backend, const Linear &linear) {
+void aneMoeSuite(MetalBackend &backend, const Linear &linear, bool outputsOnly = false) {
   using namespace gguf_reference;
   const auto makeGgufSeg = [&](Fmt fmt, uint32_t outputs, uint32_t inputs, uint32_t colOffset = 0) {
     std::uniform_real_distribution<float> range = scaleRange(fmt);
@@ -1324,6 +1324,113 @@ void aneMoeSuite(MetalBackend &backend, const Linear &linear) {
     }
     return m;
   };
+
+  // Qwen3.6/Qwen4-35B output dimensions. Keep this check independently runnable without the other ANE programs.
+  if (outputsOnly) {
+    constexpr uint32_t hidden = 2048, inputs = 4096, rows = 513, storage = 544;
+    SynthMoe model = buildSynth(hidden, 8192, inputs, 512, 64, 512, false);
+    const uint64_t base = AneMoe::plannedBytes(model.layers);
+    const Projection gdn(hidden, inputs, BlockWeights{{makeGgufSeg(Q5K, hidden, inputs)}});
+    Projection updated = gdn;
+    updated.lora.rank = 8;
+    model.layers[1].mixerOutput = &updated;
+    if (AneMoe::plannedBytes(model.layers) != base) fail("ANE planned output surfaces for an ineligible LoRA");
+    const Projection trellis(hidden, inputs, BlockWeights{{makeTrellisSeg(TrellisT4, hidden, inputs)}});
+    std::vector<uint16_t> bf16(uint64_t{hidden / 2} * inputs);
+    std::normal_distribution<float> normal;
+    for (uint16_t &bits : bf16) bits = floatToBf16(normal(rng) * 0.02f);
+    QuantizedSegment tail = QuantizedSegment::rows(GGUF_FMT_BF16, hidden / 2, inputs, upload(backend, bf16));
+    tail.columnOffset = hidden / 2;
+    const Projection attention(hidden, inputs, BlockWeights{{makeFloatSeg(hidden / 2, inputs), tail}});
+    model.layers[0].mixerOutput = &gdn;
+    model.layers[2].mixerOutput = &trellis;
+    model.layers[3].mixerOutput = &attention;
+    const uint64_t planned = AneMoe::plannedBytes(model.layers);
+    AneMoe split(backend, linear, model.layers, nullptr);
+    if (!split.takesOutputs() || split.canQueueOutput(1, rows) || !split.canQueueOutput(0, rows) ||
+        !split.canQueueOutput(2, rows) || !split.canQueueOutput(3, rows))
+      return fail("ANE did not select the GGUF, Trellis and plain outputs independently of LoRA");
+    if (split.allocatedBytes() > planned || planned <= base) fail("ANE mixer output allocation exceeds plan");
+    static_cast<void>(split.verify(model.layers));
+    if (!split.release()) fail("ANE mixer output idle release failed");
+    split.restore();
+    if (split.retired()) return fail("ANE mixer output restore failed: " + split.reason());
+
+    const auto randomRows = [&](uint32_t width) {
+      MetalBuffer buffer = test::sharedBuffer(backend, uint64_t{storage} * width * sizeof(uint16_t));
+      auto *bits = static_cast<uint16_t *>(buffer.contents());
+      for (uint64_t i = 0; i < uint64_t{storage} * width; ++i) bits[i] = floatToBf16(normal(rng));
+      return buffer;
+    };
+    const MetalBuffer input = randomRows(inputs), residual = randomRows(hidden);
+    const MetalBuffer reference = test::sharedBuffer(backend, residual.sizeBytes());
+    const Linear exact(backend.capabilities(), Int8Activations::Off, StepKind::Prefill);
+    CommandGraph gpu;
+    exact.addResidualProjection(gpu, input, gdn, residual, reference, storage, {});
+    run(backend, gpu);
+    const auto from = [&](const MetalBuffer &buffer, uint32_t first, uint32_t width) {
+      const uint64_t start = uint64_t{first} * width * sizeof(uint16_t);
+      return backend.view(buffer, start, buffer.sizeBytes() - start);
+    };
+    constexpr uint32_t chunks = 4;
+    std::array<MetalBuffer, chunks> results;
+    for (MetalBuffer &result : results) result = filled(backend, residual.sizeBytes(), kUntouched);
+    const MetalBuffer shared = filled(backend, residual.sizeBytes(), 0);
+    const MetalBuffer weights = upload(backend, std::vector<float>(rows, 1.0f));
+    CommandGraph graph;
+    static_cast<void>(split.begin());
+    const auto join = [&](uint32_t i) { split.joinOutput(graph, results[i], from(residual, i, hidden)); };
+    for (uint32_t i = 0; i < chunks; ++i) {
+      split.addOutput(graph, 0, from(input, i, inputs), rows);
+      if (!i) {
+        if (split.canQueueOutput(3, rows)) fail("ANE allowed replacing live mixer weights");
+        test::rejects([&] { static_cast<void>(split.commit(graph, {})); }, "unjoined mixer output",
+                      "ANE committed a pending mixer projection");
+        split.addShared(graph, 0, residual, rows);
+        split.joinShared(graph, shared, weights, 1, 0, rows);
+      } else {
+        if (split.canQueueOutput(0, rows)) fail("ANE allowed overwriting a pending mixer slot");
+        join(i - 1);
+      }
+    }
+    join(chunks - 1);
+    static_cast<void>(split.commit(graph, {}).wait());
+    if (!split.finish()) return fail("ANE mixer output command failed: " + split.reason());
+    for (uint32_t i = 0; i < chunks; ++i) {
+      const uint16_t *got = contents<uint16_t>(results[i]);
+      const uint16_t *expected = contents<uint16_t>(reference) + uint64_t{i} * hidden;
+      double diff = 0.0, mag = 0.0;
+      for (uint64_t j = 0; j < uint64_t{rows} * hidden; ++j) {
+        const double value = bf16ToFloat(expected[j]);
+        const double delta = bf16ToFloat(got[j]) - value;
+        diff += delta * delta;
+        mag += value * value;
+      }
+      const double error = std::sqrt(diff / mag);
+      std::cout << "  ANE output + residual chunk " << i << ": " << error * 100.0 << "% RMS from GPU\n";
+      if (!(error <= 0.01) || got[uint64_t{rows} * hidden] != kUntouchedHalf)
+        fail("ANE mixer output differed from GPU or wrote past its rows");
+    }
+    // Queue boundaries are an encoding contract: never submit the over-limit command.
+    CommandGraph full;
+    static_cast<void>(split.begin());
+    for (uint32_t i = 0; i < AneMoe::kMostInFlight; ++i) {
+      split.addOutput(full, 0, input, rows);
+      split.joinOutput(full, results[0]);
+    }
+    if (split.canQueueOutput(0, rows) || split.remainingEvaluations() != AneMoe::kMostInFlight)
+      fail("ANE mixer output queue overflowed or consumed gate/shared capacity");
+    CommandGraph bad;
+    static_cast<void>(split.begin());
+    static_cast<uint16_t *>(residual.contents())[0] = 0x7f80;
+    split.addOutput(bad, 0, input, rows);
+    split.joinOutput(bad, results[0], residual);
+    static_cast<void>(split.commit(bad, {}).wait());
+    if (split.finish() || !split.retired() || split.canQueueOutput(0, rows))
+      fail("ANE did not retire after a non-finite mixer output");
+    section("AneMoe output: GGUF, Trellis and plain projections, staggered chunks, residual, limits and retirement");
+    return;
+  }
 
   // 1. Qwen4-35B-A3B shape (H=2048, GDN 8192+4096+64, Full 8192+512+512, sharedI=512) in GGUF Q4_K/Q5_K & oQh v2 Trellis.
   for (const bool trellis : {false, true}) {
@@ -1839,8 +1946,8 @@ void program(MetalBackend &backend) {
 
 int main(int argc, char **argv) {
   const std::string_view mode = argc == 3 ? argv[2] : "";
-  if (mode != "kernels" && mode != "split" && mode != "faults" && mode != "program") {
-    std::cerr << "usage: ane-ffn METALLIB kernels|split|faults|program\n";
+  if (mode != "kernels" && mode != "split" && mode != "mixer-output" && mode != "faults" && mode != "program") {
+    std::cerr << "usage: ane-ffn METALLIB kernels|split|mixer-output|faults|program\n";
     return 2;
   }
   try {
@@ -1854,6 +1961,8 @@ int main(int argc, char **argv) {
       join(backend);
     } else if (mode == "split") {
       split(backend);
+    } else if (mode == "mixer-output") {
+      aneMoeSuite(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill), true);
     } else if (mode == "faults") {
       faults(backend);
     } else {

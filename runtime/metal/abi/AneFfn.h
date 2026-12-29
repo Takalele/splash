@@ -1,6 +1,6 @@
 #pragma once
 
-// Parameter layouts and constants of the GPU side of the ANE FFN split (ops/AneFfn.cpp).
+// GPU side of the Neural Engine splits (ops/AneFfn.cpp and ops/AneMoe.cpp).
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
 #else
@@ -125,6 +125,29 @@ struct AneMoeJoinSharedParams {
   uint32_t shared_slot;
 };
 
+// A mixer's fp16 output projection. Rows [row, row + rows), inputs [input, input + width), scaled by factor;
+// groups of 32 inputs on block planes, or elements per plain row. Stride in halves.
+struct AneMixerWeightParams {
+  uint32_t groups;
+  uint32_t row;
+  uint32_t input;
+  uint32_t width;
+  uint32_t stride;
+  uint32_t rows;
+  float factor;
+};
+
+// Rows [rows][width] from channel on, in a surface of stride halves per channel.
+struct AneMixerRowsParams {
+  uint32_t width;
+  uint32_t rows;
+  uint32_t stride;
+  uint32_t channel;
+  float factor;
+};
+
+static_assert(sizeof(AneMixerWeightParams) == 28, "ANE mixer weight parameters are 28 bytes");
+static_assert(sizeof(AneMixerRowsParams) == 20, "ANE mixer rows parameters are 20 bytes");
 static_assert(sizeof(AneFfnRotateParams) == 4, "ANE FFN rotate parameters are 4 bytes");
 static_assert(sizeof(AneFfnPackParams) == 12, "ANE FFN pack parameters are 12 bytes");
 static_assert(sizeof(AneFfnWeightParams) == 28, "ANE FFN weight parameters are 28 bytes");

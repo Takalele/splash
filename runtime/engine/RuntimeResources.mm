@@ -12,6 +12,8 @@
 #include "ops/AneMoe.hpp"
 #include "ops/KvSlotFormat.hpp"
 
+#import <Foundation/Foundation.h>
+
 #include <array>
 #include <chrono>
 #include <iomanip>
@@ -430,6 +432,7 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   if (identity.aneOff) canonical << "ane off\n";
   else if (identity.aneWeights == ops::AneFfn::Precision::Int4) canonical << "ane int4\n";
   else if (identity.edge0Projections) canonical << "edge0 int8 projections\n";
+  if (identity.expertCacheBias) canonical << "expert bias " << std::hexfloat << identity.expertCacheBias << '\n';
   if (identity.moeTopK) canonical << "moe topk " << identity.moeTopK << '\n';
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
@@ -561,16 +564,20 @@ uint32_t RuntimeResources::aneFfnMinimumRows() const noexcept {
 void RuntimeResources::finishAneFfn(double prefillMilliseconds, model::RuntimeModel &runtime) {
   if (aneMoePlanned_) {
     aneMoePlanned_ = false;
-    const std::vector<ops::AneMoeLayer> moeLayers = model::aneMoeLayers(model_);
+    auto moeLayers = model::aneMoeLayers(model_);
+    if (mixerOutputRows_ == 0)
+      for (auto &layer : moeLayers) layer.mixerOutput = nullptr;
     try {
       const auto started = AwakeClock::now();
       auto split =
           std::make_unique<ops::AneMoe>(*backend_, operators_.linear(), moeLayers, cancelled_, aneFfnWeights_);
       const double error = split->verify(moeLayers);
+      const uint32_t rows = runtime.setAneMoe(split.get(), mixerOutputRows_);
+      if (!mixerOutputRows_ && split->takesOutputs()) ane::remember(mixerCalibrationKey_, std::to_string(rows));
+      if (mixerOutputRows_) logLine("Mixer output calibration: ", rows ? "overlap" : "GPU", " (cached).");
       aneMoe_ = std::move(split);
       aneFfnOutcome_.kind = AneFfnOutcome::Kind::Split;
       aneFfnOutcome_.reason.clear();
-      runtime.setAneMoe(aneMoe_.get());
       logLine("Neural Engine MoE prefill split: mixer gate (", aneMoe_->mixerWidth(), " ch) + shared expert (",
               aneMoe_->sharedIntermediate(), " ch)", aneMoe_->edge0() ? " + Edge0 grouped D/U" : "",
               " in ", ops::AneFfn::precisionName(aneFfnWeights_),
@@ -754,6 +761,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                            .tableRowBytes = stores.tableBytes ? files.weights.tableRowBytes : 0,
                            .kv = kvSpills});
   };
+  bool planMixerOutputs = false;
   const auto streamedPlan = [&](StreamedMemoryInputs in, uint64_t stagingBytes, uint64_t aneFfnBytes) {
     in.fixedBytes += stagingBytes + aneFfnBytes;
     in.tierWritable = stagingBytes && kvFileOpen;
@@ -770,9 +778,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     };
     in.experts.setting = sized(stores.expertBytes);
     in.table.setting = sized(stores.tableBytes);
+    const bool overlap = aneFfnBytes && planMixerOutputs;
+    if (overlap) in.fixedBytes += runtimeWith(stores, in.lanes, false).overlapBytes;
     const StreamedMemoryResult streamed = streamedPlan(in, stagingBytes, aneFfnBytes);
     ModelMemoryFootprint footprint = weights;
     footprint.runtime = runtimeWith(stores, in.lanes, streamed.plan && streamed.plan->spill.enabled);
+    if (overlap) footprint.runtime.overlapChunks();
     footprint.stateStagingBytes = stagingBytes;
     footprint.aneFfnBytes = aneFfnBytes;
     footprint.cachedStatesBytes = stores.cachedStatesBytes;
@@ -925,6 +936,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                .expertLentBytes = stores.expertLentBytes,
                                .expertFloorShare = stores.expertFloorShare,
                                .expertFileCache = config.expertFileCache,
+                               .expertCacheBias = config.expertCacheBias,
                                .readers = readers,
                                .weights = config.weights,
                                .verifyRows = config.verifyRows,
@@ -963,7 +975,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   EngineMemoryPlan memoryPlan = requirePlan();
 
   RuntimeCacheIdentity cacheIdentity;
-  const auto moeLayers = model::aneMoeLayers(loaded);
+  auto moeLayers = model::aneMoeLayers(loaded);
   try {
     cacheIdentity = makeRuntimeCacheIdentity(loaded.manifestFingerprintSha256, loaded.targetManifestFingerprint(),
                                              config.buildId, kvLayout, loaded.descriptor.ropeScaling);
@@ -976,6 +988,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       cacheIdentity.edge0Projections = !moeLayers.empty() && moeLayers.front().edge0Latent != 0;
     }
     if (files.geometry.moeEq4Preserve) cacheIdentity.moeTopK = files.geometry.expertsPerToken;
+    if (stores.expertBytes) cacheIdentity.expertCacheBias = config.expertCacheBias;
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }
@@ -1014,13 +1027,40 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                                   .relaunch = config.relaunchContext != 0};
     AneFfnStart aneFfn = startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
     bool aneMoePlanned = false;
+    std::string mixerKey;
+    std::optional<uint32_t> outputRows;
     if (!moeLayers.empty() && config.aneFfn.enabled && !ane::unavailable()) {
       if (const char *why = ops::AneMoe::unsupported(moeLayers)) {
         aneFfn.outcome.reason = why;
         logLine("The GPU runs the prefill mixer and shared expert alone: ", why, ".");
       } else {
-        EngineMemoryPlanResult moePlan = planMemory(ops::AneMoe::plannedBytes(moeLayers, config.aneFfn.weights));
+        // A losing output split should not keep either its ANE surfaces or its four-chunk arena on later starts.
+        std::ostringstream key;
+        key << "mixer-outputs " << cacheIdentity.modelLayoutSha256 << ' ' << config.buildId << ' '
+            << backend->capabilities().deviceName << ' '
+            << [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String << ' '
+            << ops::AneFfn::precisionName(config.aneFfn.weights) << ' ' << stores.expertBytes << ' '
+            << stores.tableBytes << ' ' << config.lanes << ' ' << static_cast<int>(cacheIdentity.activations)
+            << ' ' << kv::formatName(config.kvFormat);
+        mixerKey = key.str();
+        if (!config.aneFfn.recalibrate) {
+          if (auto line = ane::recall(mixerKey)) {
+            for (uint32_t threshold : {0u, model::kPrefillRows + 1, 2 * model::kPrefillRows + 1})
+              if (*line == std::to_string(threshold)) outputRows = threshold;
+          }
+        }
+        const auto plan = [&] {
+          planMixerOutputs = outputRows != 0;
+          if (!planMixerOutputs)
+            for (auto &layer : moeLayers) layer.mixerOutput = nullptr;
+          return planMemory(ops::AneMoe::plannedBytes(moeLayers, config.aneFfn.weights));
+        };
+        auto moePlan = plan();
         const uint32_t required = asked ? asked : std::min(kResidentAllowanceTokens, memoryPlan.maximumContextTokens());
+        if (planMixerOutputs && (!moePlan.plan || moePlan.plan->maximumContextTokens() < required)) {
+          outputRows = 0;
+          moePlan = plan();
+        }
         if (moePlan.plan && moePlan.plan->maximumContextTokens() >= required) {
           aneFfn.plan = std::move(*moePlan.plan);
           aneFfn.outcome.context = aneFfn.plan->maximumContextTokens();
@@ -1058,6 +1098,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         config, std::move(backend), std::move(readers), std::move(loaded), std::move(operators), memoryPlan,
         std::move(cacheIdentity), stateLayout, std::move(disk), std::move(memoryGovernor), startClaim,
         std::move(startScope), std::move(aneFfn), aneMoePlanned));
+    result->mixerCalibrationKey_ = std::move(mixerKey);
+    result->mixerOutputRows_ = outputRows;
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1188,7 +1230,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           historyStream_.get(), verifyRows_, ane::recall(key).value_or(""),
           [key](std::string_view line) { ane::remember(key, line); },
           memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
-          memoryPlan_.model().footprint.runtime.joinsExperts,
+          memoryPlan_.model().footprint.runtime.joinsExperts, memoryPlan_.model().footprint.runtime.overlapsChunks,
           memoryGovernor_->unheldAdmission()};
 }
 

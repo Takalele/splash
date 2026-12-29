@@ -529,9 +529,13 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   const uint32_t lanes = buffers.lanes;
   if (lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("a MoE step has more lanes than a batch");
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
+  const MoeResidentSelection residents{weights.residentBias, weights.slotTable, buffers.laneRows,
+                                       weights.residentCounts, lanes};
+  const bool prefers = lanes && weights.residentBias > 0 && weights.stream &&
+                       (graph.preparesAlternates() || weights.loads());
   MoE::addRoutes(graph, routerInput, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
-                 plan.configuration().router);
+                 plan.configuration().router, prefers ? &residents : nullptr);
   // Edge0 only needs the grouping to tell the store which experts to fetch. Its own passes use
   // selection order, not the indirect grids, shared tiles or chained counters of a GGUF pass.
   if (weights.edge0 && !weights.loads()) return;
@@ -633,21 +637,36 @@ void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &co
 void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,
                     const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                     const metal::MetalBuffer &scores, const metal::MetalBuffer &selected,
-                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatPlan routerPlan) {
+                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatPlan routerPlan,
+                    const MoeResidentSelection *residents) {
   // The select kernel of this width reads the fp32 scores in rows of as many expert slots.
   const uint32_t width = shape.routerWidth();
   addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32, routerPlan);
   const MoeRouteParams route{rows, shape.routerInputs(), shape.experts, shape.expertsPerToken, shape.routerPreserve};
-  const std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
-  if (shape.selectionBias) {
-    graph.add(select, {scores, selectionBias, selected, routingWeights}, MoeBiasedRouteParams{route, shape.routedScale},
-              {rows, 1, 1}, {width, 1, 1});
-    return;
-  }
+  std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
   metal::BufferList bindings{scores};
+  if (shape.selectionBias) bindings.push_back(selectionBias);
   if (shape.sharedGate) bindings.insert(bindings.end(), {input, sharedScalarGate.plane0});
   bindings.insert(bindings.end(), {selected, routingWeights});
-  graph.add(select, std::move(bindings), route, {rows, 1, 1}, {width, 1, 1});
+  const metal::DispatchSize grid{rows, 1, 1}, group{width, 1, 1};
+  const MoeBiasedRouteParams biased{route, shape.routedScale};
+  if (residents && residents->bias > 0) {
+    // A store may become whole after preparation. In that case the selection uses the model's kernel.
+    if (graph.preparesAlternates()) {
+      if (shape.selectionBias) graph.add(select, bindings, biased, grid, group);
+      else graph.add(select, bindings, route, grid, group);
+    }
+    bindings.insert(bindings.end(), {residents->slotTable, residents->laneRows, residents->counts});
+    // Only the routers with a selection bias rank by sigmoid, whose slope is at most a quarter.
+    const float bias = shape.selectionBias ? residents->bias / 4 : residents->bias;
+    select += "_resident";
+    graph.add(std::move(select), std::move(bindings),
+              MoeResidentRouteParams{biased, bias, (shape.expertsPerToken + 1) / 2, residents->lanes}, grid, group);
+  } else if (shape.selectionBias) {
+    graph.add(std::move(select), std::move(bindings), biased, grid, group);
+  } else {
+    graph.add(std::move(select), std::move(bindings), route, grid, group);
+  }
 }
 
 uint32_t MoE::expertLoadGroups(const MoeExpertLoadParams &params) noexcept {
