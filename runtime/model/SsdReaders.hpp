@@ -69,6 +69,7 @@ public:
     // count_, or the tasks taken before stop().
     std::atomic<size_t> limit_;
     std::atomic<uint64_t> retries_{0};
+    std::atomic<bool> hasFailures_{false};
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     std::vector<std::pair<size_t, std::exception_ptr>> failures_;
@@ -107,6 +108,7 @@ private:
   // Until no task is left or, in the background, until a batch runs now.
   void work(const std::shared_ptr<Batch> &batch, bool background);
   void runNow(const std::shared_ptr<Batch> &batch);
+  void finishForeground(const Batch *batch);
   void attempt(Batch &batch, size_t index);
   void wakeReaders(size_t count);
 

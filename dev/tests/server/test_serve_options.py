@@ -152,6 +152,11 @@ OPTIONS = {
         {"original": "original", "auto": "auto"},
         ("", "q8", "published", "16bit", "bf16"),
     ),
+    "--token-weights": values(
+        "--token-weights",
+        {"as-stored": "as-stored", "q8_0": "q8_0"},
+        ("", "q8", "auto", "Q8_0", "bf16", "original"),
+    ),
     "--kv-format": values(
         "--kv-format",
         {name: name for name in ("int8", "bf16", "nvfp4", "q4_gs32_zpf16")},
@@ -178,6 +183,21 @@ OPTIONS = {
         "--verify-rows",
         {"auto": "auto", "all": "all"},
         ("", "budget", "every", "ALL"),
+    ),
+    "--expert-top-p": values(
+        "--expert-top-p",
+        {"1": 1.0, "1.0": 1.0, "0.85": 0.85},
+        ("", "0", "-0.5", "1.01", "nan", "inf", "1e-300", "bad"),
+    ),
+    "--expert-min-k": values(
+        "--expert-min-k",
+        {"0": 0, "1": 1, "4": 4},
+        ("", "-1", "1.5", str(2**32), "bad"),
+    ),
+    "--loop-pass-top-k": values(
+        "--loop-pass-top-k",
+        {"0": 0, "2": 2, "4": 4},
+        ("", "-1", "1.5", str(2**32), "bad"),
     ),
     "--ple-memory": values(
         "--ple-memory",

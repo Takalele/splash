@@ -71,6 +71,7 @@ struct RuntimeCacheIdentity {
   ops::AneFfn::Precision aneWeights = ops::AneFfn::Precision::Int8;
   bool edge0Projections = false;
   double expertCacheBias = 0;
+  ops::MoeRoutePruning expertPruning{};
   // Zero for the trained route count.
   uint32_t moeTopK = 0;
 };
@@ -137,6 +138,7 @@ struct RuntimeResourcesConfig {
   bool expertFileCache = false;
   // The bias of decode steps' routing toward streamed experts in memory; 0 routes by the model's scores alone.
   double expertCacheBias = 0;
+  ops::MoeRoutePruning expertPruning{};
   // The target size of the hot block cache for spilled KV; none keeps its floor.
   std::optional<uint64_t> sparseKvMemory;
   // For validation: every request spills if the target can.
@@ -148,6 +150,8 @@ struct RuntimeResourcesConfig {
   std::optional<ops::Int8Activations> int8Activations;
   // Whether 16-bit projections load as Q8_0. It changes the weights' manifest, and so the persistent cache's directory.
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
+  // Whether a loaded 16-bit float token embedding table quantizes to Q8_0 on load.
+  model::gguf::TokenWeights tokenWeights = model::gguf::TokenWeights::AsStored;
   // A benchmark reuses the first round's split, so that rounds repeat one another.
   AneFfnSetting aneFfn;
   // The context the server's first engine served, which a relaunched engine should serve again; zero for a first start.
@@ -318,6 +322,7 @@ private:
   std::function<bool()> cancelled_;
   bool spillAlways_ = false;
   model::VerifyRows verifyRows_ = model::VerifyRows::Auto;
+  ops::MoeRoutePruning expertPruning_{};
   // Ends the persistent tier's probation after its time, unless the process stops first.
   std::thread probation_;
   std::mutex probationMutex_;

@@ -311,10 +311,10 @@ public:
 
   // Only while no command is in flight. A restore changes the views' GPU address and leaves the contents undefined.
   void releaseMemory(const MetalBuffer &buffer);
+  // One residency commit for both groups. Only complete, immutable weight images may be offered as volatile idle
+  // copies. Their views stay unbindable until the ordinary admission path takes them back.
+  void releaseMemory(std::span<const MetalBuffer> buffers, std::span<const MetalBuffer> idle = {});
   void restoreMemory(const MetalBuffer &buffer);
-  // Only complete, immutable weight images enter this cache. A detached view
-  // stays unbindable until the ordinary admission path takes it back.
-  void offerIdleBuffer(const MetalBuffer &buffer);
   [[nodiscard]] bool recoverIdleBuffer(const MetalBuffer &buffer);
   void discardIdleBuffer(const MetalBuffer &buffer);
   // All of them or none. Throws MetalAllocationError, naming `what`, when the admission is refused.

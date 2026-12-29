@@ -62,6 +62,24 @@ double parseDecodeShare(std::string_view value) {
   return result;
 }
 
+float parseExpertTopP(std::string_view value) {
+  double parsed = 0.0;
+  if (!parseFinite(value, parsed) || parsed <= 0.0 || parsed > 1.0)
+    throw UsageError("--expert-top-p requires a number in (0, 1]");
+  const auto result = static_cast<float>(parsed);
+  if (result <= 0.0F || result > 1.0F)
+    throw UsageError("--expert-top-p requires a number in (0, 1]");
+  return result;
+}
+
+uint32_t parseNonnegativeCount(std::string_view option, std::string_view value) {
+  if (value == "0") return 0;
+  uint32_t result = 0;
+  if (!parsePositive(value, result))
+    throw UsageError(std::string(option) + " requires a nonnegative integer");
+  return result;
+}
+
 double parseExpertCacheBias(std::string_view value) {
   double result = 0.0;
   if (!parseFinite(value, result) || result < 0.0 || result > 2.0)
@@ -205,6 +223,12 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       resources.expertMemory = parseStreamedSetting(option, value);
     } else if (option == "--expert-file-cache") {
       resources.expertFileCache = isFirst("on", "off");
+    } else if (option == "--expert-top-p") {
+      resources.expertPruning.topP = parseExpertTopP(value);
+    } else if (option == "--expert-min-k") {
+      resources.expertPruning.minK = parseNonnegativeCount(option, value);
+    } else if (option == "--loop-pass-top-k") {
+      resources.expertPruning.loopPassTopK = parseNonnegativeCount(option, value);
     } else if (option == "--expert-cache-bias") {
       resources.expertCacheBias = parseExpertCacheBias(value);
     } else if (option == "--sparse-kv-memory") {
@@ -230,6 +254,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--weights") {
       resources.weights =
           isFirst("original", "auto") ? model::gguf::Float16Weights::Published : model::gguf::Float16Weights::Q8_0;
+    } else if (option == "--token-weights") {
+      resources.tokenWeights =
+          isFirst("as-stored", "q8_0") ? model::gguf::TokenWeights::AsStored : model::gguf::TokenWeights::Q8_0;
     } else if (option == "--verify-rows") {
       resources.verifyRows = isFirst("auto", "all") ? model::VerifyRows::Auto : model::VerifyRows::All;
     } else if (option == "--gpu-share") {
@@ -263,6 +290,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-model-slots requires --persistent-cache");
   requireModelRoot(argv[2], result);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);
+  if ((result.paddleOcr || result.residentTarget) &&
+      (resources.expertPruning.enabled() || resources.expertPruning.minK ||
+       resources.tokenWeights != model::gguf::TokenWeights::AsStored))
+    throw UsageError("this target does not support token quantization or expert pruning");
   if (result.paddleOcr) {
     using Ocr = model::PaddleDecoder;
     if (loopAdapter || edge0Mtp || moeTopK || resources.expertCacheBias || !resources.persistentCacheKey.empty())

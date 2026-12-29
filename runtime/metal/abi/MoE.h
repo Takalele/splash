@@ -23,10 +23,13 @@ struct MoeRouteParams {
   // Eq. 4's preserved route mass (0 = router's own top-k weights): when
   // top_k > preserve on a Softmax router, weights are scaled by 1 / sum(top-preserve).
   uint32_t preserve;
+  float top_p;
+  uint32_t min_k;
+  uint32_t max_k;
 };
 
-static_assert(sizeof(MoeRouteParams) == 20,
-              "MoE routing parameters are 20 bytes on both sides");
+static_assert(sizeof(MoeRouteParams) == 32,
+              "MoE routing parameters are 32 bytes on both sides");
 
 // scale multiplies the routing weights of a biased selection (ops::MoeShape::selectionBias).
 struct MoeBiasedRouteParams {
@@ -34,8 +37,8 @@ struct MoeBiasedRouteParams {
   float scale;
 };
 
-static_assert(sizeof(MoeBiasedRouteParams) == 24,
-              "biased MoE routing parameters are 24 bytes on both sides");
+static_assert(sizeof(MoeBiasedRouteParams) == 36,
+              "biased MoE routing parameters are 36 bytes on both sides");
 
 // A streamed decode keeps the model's best `keep` experts and prefers those in memory by `bias` for the
 // remaining ranks. The weights still use the chosen experts' own scores.
@@ -46,8 +49,8 @@ struct MoeResidentRouteParams {
   uint32_t lanes; // whose rows count, zero for prediction
 };
 
-static_assert(sizeof(MoeResidentRouteParams) == 36,
-              "resident MoE routing parameters are 36 bytes on both sides");
+static_assert(sizeof(MoeResidentRouteParams) == 48,
+              "resident MoE routing parameters are 48 bytes on both sides");
 
 // Counts while a block lacks an expert: the lanes' routes and those outside the model's top_k.
 #define MOE_RESIDENT_ROUTES 0u

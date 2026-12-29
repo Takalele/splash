@@ -65,6 +65,14 @@ metal::AllocationResult WeightImages::loadDeferred(const metal::AllocationAdmiss
   return {};
 }
 
+uint64_t WeightImages::releaseDeferred() {
+  if (!deferredHeld()) return 0;
+  const uint64_t bytes = images_.back().buffer.allocatedBytes();
+  backend_->releaseMemory(images_.back().buffer);
+  deferral_ = Deferral::Waits;
+  return bytes;
+}
+
 WeightImages::~WeightImages() { static_cast<void>(endWrite()); }
 
 std::exception_ptr WeightImages::endWrite() {
@@ -82,19 +90,17 @@ void WeightImages::release(WeightRelease how) {
   discardIdleCopies();
   // During a restore, only the images it took back hold memory.
   const size_t held = released_ ? restored_ : undeferred();
+  std::vector<metal::MetalBuffer> releasing, idle;
+  if (offer) idle.reserve(held);
+  else releasing.reserve(held + (deferral_ == Deferral::Held));
   for (size_t index = 0; index < held; ++index) {
     const Image &image = images_[index];
-    if (offer && image.validateSource) {
-      backend_->offerIdleBuffer(image.buffer);
-      offered_ = true;
-    } else {
-      backend_->releaseMemory(image.buffer);
-    }
+    (offer && image.validateSource ? idle : releasing).push_back(image.buffer);
   }
-  if (deferral_ == Deferral::Held) {
-    backend_->releaseMemory(images_.back().buffer);
-    deferral_ = Deferral::Waits;
-  }
+  if (deferral_ == Deferral::Held) releasing.push_back(images_.back().buffer);
+  backend_->releaseMemory(releasing, idle);
+  offered_ = !idle.empty();
+  if (deferral_ == Deferral::Held) deferral_ = Deferral::Waits;
   released_ = true;
   restored_ = 0;
   reused_ = 0;

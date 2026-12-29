@@ -319,20 +319,24 @@ void findsRowsReadAheadBeforeTheirPrefetchEnds() {
   Fixture f(50'000, 40'000, 4);
   std::vector<uint32_t> chunk(8192);
   std::mt19937 random(3);
-  for (uint32_t &id : chunk) id = random() % 49'000;
+  // Reserve four IDs in the middle so sorted prefetch still has work on both sides of the gate.
+  for (uint32_t &id : chunk) {
+    id = random() % 49'000;
+    if (id >= 24'500) id += 4;
+  }
   Gate gate;
   f.reader->hook = [&](uint64_t row) {
-    if (row >= 49'000) gate.wait();
+    if (row >= 24'500 && row < 24'504) gate.wait();
     std::this_thread::sleep_for(std::chrono::microseconds(20));
   };
   std::vector<uint32_t> ahead = chunk;
-  ahead.insert(ahead.begin() + 4000, {49'000, 49'001, 49'002, 49'003});
+  ahead.insert(ahead.begin() + 4000, {24'500, 24'501, 24'502, 24'503});
   f.store->prefetch(ahead);
   while (gate.waiting.load() < 4) std::this_thread::yield();
   const SparseRowStageResult result = f.stage(chunk, SparseRowUse::Prefill);
-  require(result.readRows && result.hitRows, "a stage did not share its rows with a prefetch in flight");
   gate.release();
   f.store->drainPrefetch();
+  require(result.readRows && result.hitRows, "a stage did not share its rows with a prefetch in flight");
   require(f.reader->reads.load() == result.uniqueRows + 4, "rows were read twice");
 }
 

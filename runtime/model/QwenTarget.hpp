@@ -478,6 +478,8 @@ public:
   virtual void addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
                                const ops::LaneTable &pageTables, std::span<const uint32_t> committed,
                                uint32_t laneRows, const metal::MetalBuffer &paths) const;
+  // Opt-in MoE expert route pruning; default keeps every routed expert.
+  void setExpertPruning(ops::MoeRoutePruning pruning) noexcept { expertPruning_ = pruning; }
   // For tests: the table rows that a lane's rows of the last step read, in row order.
   [[nodiscard]] virtual std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const;
 
@@ -637,6 +639,9 @@ protected:
       metal::CommandGraph &graph = steps.front().graph;
       std::vector<ops::MoeLoadPart> parts;
       const auto route = [&] {
+        uint32_t pass = 0;
+        if constexpr (requires { layers.moePass(index); })
+          if (expertPruning_.loopPassTopK) pass = layers.moePass(index);
         for (size_t run = 0; ffn && !ffn->externalExperts && run < runs.size(); ++run) {
           if (joins) runs[run].ffn = steps[run ? ends[run - 1] : 0].ffn;
           const bool aneShared = !ffn->sharedLora && runs[run].aneMoe && runs[run].readRows.empty() &&
@@ -648,7 +653,7 @@ protected:
             runs[run].ffn.futureMixers = futureMixers;
           }
           if (aneShared) addAneMoeShared(runs[run], index);
-          ops::MoE::addRouting(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
+          ops::MoE::addRouting(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe, expertPruning_, pass);
           parts.push_back({&runs[run].ffn, &*runs[run].moe});
         }
       };
@@ -795,6 +800,7 @@ protected:
   QwenTargetGeometry geometry_;
   metal::MetalBackend &backend_;
   const ops::ExecutionPlans &operators_;
+  ops::MoeRoutePruning expertPruning_{};
 
 private:
   void requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,

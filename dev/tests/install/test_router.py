@@ -693,6 +693,10 @@ class LauncherTest(unittest.TestCase):
                                 "kv-format": "nvfp4",
                                 "max-context": "512K",
                                 "expert-cache-bias": 0.3,
+                                "token-weights": "q8_0",
+                                "expert-top-p": 0.8,
+                                "expert-min-k": 4,
+                                "loop-pass-top-k": 6,
                                 "max-concurrent-requests": 8,
                             },
                             "prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0": {
@@ -751,6 +755,14 @@ class LauncherTest(unittest.TestCase):
                     Path("/tmp/r.json"),
                 )
             # Qwen4 gets its config file settings.
+            for flag in (
+                "--token-weights=q8_0",
+                "--expert-top-p=0.8",
+                "--expert-min-k=4",
+                "--loop-pass-top-k=6",
+            ):
+                self.assertIn(flag, commands[0])
+                self.assertNotIn(flag, commands[1])
             self.assertIn("--expert-cache-bias=0.3", commands[0])
             self.assertIn("--kv-format=nvfp4", commands[0])
             self.assertIn("--max-context=524288", commands[0])

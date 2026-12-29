@@ -357,6 +357,7 @@ void SparseRowStore::prefetch(std::span<const uint32_t> ids, bool idle) {
     }
   }
   if (wanted->empty()) return;
+  std::ranges::sort(*wanted);
   s.prefetching.push_back(s.options.readers->start(
       wanted->size(), [&s, wanted](size_t index) { s.readAhead((*wanted)[index]); },
       std::max(1u, s.options.readers->readers()),

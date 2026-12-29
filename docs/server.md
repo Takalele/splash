@@ -172,6 +172,7 @@ Completion suggests commands, installed and suggested models
 | `--max-memory` | Auto | The most memory Metal may take, e.g. `28G`. Set it to leave room for other applications or a second server. See [memory and context](#memory-and-context). |
 | `--max-context` | Auto | The context limit, e.g. `100K` or `1M`. Set it for a shorter context, or to go past a Qwen model's 256K window, which turns YaRN on. See [memory and context](#memory-and-context). |
 | `--weights` | `original` | How BF16 and F16 projections, experts and heads load: `original` as stored, `auto` as Q8_0, in about half the memory. Pass `auto` where a 16-bit model does not fit; other models load the same under both. See [16-bit weights](models.md#16-bit-weights). |
+| `--token-weights` | `as-stored` | `q8_0` loads eligible, untied BF16 or F16 token embeddings in 8 bits. Independent of `--weights`. Streamed token tables stay in their original format. |
 | `--kv-format` | `int8` | How the KV cache is stored: `int8`, or `bf16` for more precision at twice the memory; 4-bit is `nvfp4` on Qwen4-35B-A3B and `q4_gs32_zpf16` on Muse Glimmer. See [KV cache precision](#kv-cache-precision). |
 | `--state-format` | `fp32` | How running requests' recurrent states are stored: `bf16` takes half the memory, for [many requests at once](#many-requests-at-once). See [state precision](#state-precision). |
 | `--cached-states` | `int8` | How cached recurrent states are stored: `exact` keeps them unrounded, in about three times the room. See [state precision](#state-precision). |
@@ -179,6 +180,9 @@ Completion suggests commands, installed and suggested models
 | `--ple-file-cache` | `auto` | Whether macOS keeps the PLE rows read from the SSD in its file cache, outside `--max-memory`: `on`, `off`, or `auto`, only for an MLX checkpoint on a Mac of 48 GB or more. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE models: memory for the experts, e.g. `16G`; the others are read from the SSD when a token needs them. `off` loads them all; auto loads them all where they fit. See [streamed experts](#streamed-experts). |
 | `--expert-cache-bias` | `0` | Prefer streamed experts already in memory during decode (`0` to `2`). This can change the answer. See [streamed experts](#streamed-experts). |
+| `--expert-top-p` | `1` | Keep the highest ranked experts until their cumulative weight reaches this fraction of the selected total, then renormalize. Greater than 0 and at most 1; 1 disables pruning. |
+| `--expert-min-k` | `0` | Minimum experts retained when pruning. Zero keeps at least one. |
+| `--loop-pass-top-k` | `0` | Maximum routed experts on passes after the first in looped models. Overrides a higher minimum. Zero leaves all passes uncapped. |
 | `--expert-file-cache` | `off` | `on` lets macOS keep streamed experts it read in its file cache, outside `--max-memory`. Try it where the experts in use are many more than `--expert-memory` holds. See [streamed experts](#streamed-experts). |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for KV read back from the SSD, e.g. `1200M`. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before Splash frees the model's memory; the next request loads it again. `off` keeps it. Release waits for chats to be written to the SSD cache, the oldest first, while it accepts writes. A cache too small for all of them keeps the newest; once `--max-cache-disk-writes` is spent, those not yet written are lost. 80,000 tokens take about 0.9 GiB with Qwen4-35B-A3B ([size](#ssd-cache)). |
@@ -894,6 +898,11 @@ either the full model ID or a configured alias). Precedence is global CLI flags
 (`--host`, `--api-key`, `--persistent-cache`, `--cache-dir`, `--max-cache-disk`)
 cannot be overridden per model. `/v1/models` immediately reports each unloaded
 model's configured `max_model_len` / `context_length` and aliases.
+
+For example, to opt one model into lower memory use and fewer expert reads,
+add `"token-weights": "q8_0", "expert-top-p": 0.8, "expert-min-k": 4,
+"loop-pass-top-k": 4` to its entry in `models.json`. Both quantization and
+pruning can change answers. Omit these keys for the original behavior.
 
 Models can also live in additional directories beside Splash's default models
 folder: set top-level `"models-dirs": ["/Volumes/LLM_USB/models"]` or per-model

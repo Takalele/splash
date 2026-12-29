@@ -430,7 +430,8 @@ private:
     uint64_t heldTokens = 0; // the tokens of KV that fit
     [[nodiscard]] bool holds() const noexcept { return available >= needed; }
   };
-  [[nodiscard]] ResidentRoom residentRoom(const Request &request, const ClaimSpec &spec, uint64_t tokens) const;
+  [[nodiscard]] ResidentRoom residentRoom(const Request &request, const ClaimSpec &spec, uint64_t tokens,
+                                          bool requireHostRoom = false) const;
   // The lanes' projected growth that has not happened yet.
   struct LaneDemand final {
     uint32_t fullPages = 0;  // the Resident lanes' pages and the Spill lanes' next prefill commands'

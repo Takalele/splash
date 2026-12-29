@@ -301,6 +301,21 @@ def parse_decode_share(value):
     return share
 
 
+def parse_expert_top_p(value):
+    try:
+        top_p = float(value)
+    except ValueError:
+        top_p = math.nan
+    # Reject values that underflow float32 to zero in the native engine.
+    if not math.isfinite(top_p) or top_p <= 0.0 or top_p > 1.0 or top_p < 1e-37:
+        raise argparse.ArgumentTypeError("must be a number in (0, 1]")
+    return top_p
+
+
+def parse_expert_count(value):
+    return _whole(value, 0, 2**32 - 1, "must be a nonnegative integer")
+
+
 def parse_expert_cache_bias(value):
     try:
         bias = float(value)
@@ -698,6 +713,49 @@ SERVE_OPTIONS = (
         needs="experts",
     ),
     ServeOption(
+        "--expert-top-p",
+        "requests",
+        dict(
+            type=parse_expert_top_p,
+            default=1.0,
+            metavar="P",
+            help="cumulative normalized routing-weight threshold in (0, 1] for "
+            "confidence-adaptive MoE expert pruning; drops tail experts once "
+            "kept weights reach P of the top-k sum and renormalizes kept "
+            "weights (default: 1.0, off)",
+        ),
+        engine=EngineArgument("--expert-top-p"),
+        needs="experts",
+    ),
+    ServeOption(
+        "--expert-min-k",
+        "requests",
+        dict(
+            type=parse_expert_count,
+            default=0,
+            metavar="K",
+            help="minimum routed experts kept per token when --expert-top-p "
+            "prunes tail experts; 0 keeps at least 1 expert when pruning is "
+            "active and leaves default routing unchanged (default: 0)",
+        ),
+        engine=EngineArgument("--expert-min-k"),
+        needs="experts",
+    ),
+    ServeOption(
+        "--loop-pass-top-k",
+        "requests",
+        dict(
+            type=parse_expert_count,
+            default=0,
+            metavar="K",
+            help="maximum routed experts kept per token on looped passes after "
+            "pass 0, renormalizing kept weights while leaving attention and "
+            "recurrent mixers intact; 0 leaves every pass uncapped (default: 0)",
+        ),
+        engine=EngineArgument("--loop-pass-top-k"),
+        needs="experts",
+    ),
+    ServeOption(
         "--sparse-kv-memory",
         "memory",
         dict(
@@ -726,6 +784,18 @@ SERVE_OPTIONS = (
             "MXFP8 holds exactly load as MXFP8 under either",
         ),
         engine=EngineArgument("--weights"),
+    ),
+    ServeOption(
+        "--token-weights",
+        "memory",
+        dict(
+            choices=("as-stored", "q8_0"),
+            default="as-stored",
+            help="how a loaded 16-bit float token embedding table loads (default: "
+            "as-stored): as-stored keeps the table in the model's format; q8_0 "
+            "quantizes an untied BF16 or F16 token table to Q8_0 on load",
+        ),
+        engine=EngineArgument("--token-weights"),
     ),
     ServeOption(
         "--kv-format",
@@ -1323,6 +1393,10 @@ RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--cache-history-spacing": None,
     "--sparse-kv-memory": None,
     "--expert-cache-bias": None,
+    "--expert-top-p": None,
+    "--expert-min-k": None,
+    "--loop-pass-top-k": None,
+    "--token-weights": None,
     "--ple-memory": None,
     "--ple-file-cache": None,
     "--state-format": None,

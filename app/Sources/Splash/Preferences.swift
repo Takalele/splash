@@ -508,6 +508,10 @@ extension LaunchOption {
             help: "Original loads every weight as the model’s files store it. Auto loads a model’s BF16 and F16 projections and head in 8 bits: about half their memory and faster answers, at a small cost in precision.",
             section: .memory, kind: .choice(standard: "Original", choices: [("auto", "Auto")], custom: nil)),
         LaunchOption(
+            flag: "--token-weights", title: "Token weights",
+            help: "As Stored keeps the token embedding table in the model’s format. Q8_0 quantizes an untied BF16 or F16 token table to 8 bits on load to save memory.",
+            section: .memory, kind: .choice(standard: "As Stored", choices: [("q8_0", "Q8_0")], custom: nil)),
+        LaunchOption(
             flag: "--kv-format", title: "KV cache",
             help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. Where available, 4-bit saves memory on long conversations. Muse Glimmer keeps its sliding windows in 16 bits.",
             section: .memory,
@@ -611,6 +615,28 @@ extension LaunchOption {
                           choices: [("\(LaunchOption.loopedQwen4):mlx/default_t2", "2 Passes"),
                                     ("\(LaunchOption.loopedQwen4):mlx/default_t3", "3 Passes")],
                           custom: nil)),
+        LaunchOption(
+            flag: "--expert-top-p", title: "Expert route top-p",
+            help: "Keep only the highest-weight MoE experts whose weights reach this share of the top-k mass, then renormalize. Off keeps every routed expert.",
+            section: .inference,
+            kind: .choice(standard: "Off", choices: [("0.9", "0.9"), ("0.85", "0.85"), ("0.8", "0.8")],
+                          custom: Value(prompt: "0.85", message: "A number in (0, 1], such as 0.85.",
+                                        parse: { Double($0.trimmingCharacters(in: .whitespaces))
+                                            .flatMap { $0.isFinite && $0 >= 1e-37 && $0 <= 1 ? String($0) : nil } }))),
+        LaunchOption(
+            flag: "--expert-min-k", title: "Minimum routed experts",
+            help: "Minimum routed experts kept per token when expert route top-p prunes tail experts.",
+            section: .inference,
+            kind: .choice(standard: "Default", choices: [("2", "2"), ("4", "4")],
+                          custom: Value(prompt: "4", message: "A whole number, 1 or more.",
+                                        parse: whole(upTo: Int(UInt32.max))))),
+        LaunchOption(
+            flag: "--loop-pass-top-k", title: "Looped pass top-k cap",
+            help: "Cap routed experts per token on looped passes after pass 0, leaving attention and recurrent mixers intact.",
+            section: .inference,
+            kind: .choice(standard: "Unlimited", choices: [("4", "4"), ("6", "6")],
+                          custom: Value(prompt: "4", message: "A whole number, 1 or more.",
+                                        parse: whole(upTo: Int(UInt32.max))))),
         LaunchOption(
             flag: "--verify-rows", title: "Prefer repeatable output",
             help: "Verify a fixed number of drafted tokens at each step. This can slow replies. Changes in cache or workload can still affect output.",

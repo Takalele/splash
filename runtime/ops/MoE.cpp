@@ -512,7 +512,7 @@ void MoE::addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
 }
 
 void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
-                     const MoePlan &plan) {
+                     const MoePlan &plan, MoeRoutePruning pruning, uint32_t pass) {
   const MoeShape shape = plan.shape();
   const uint32_t rows = plan.rows();
   validate(weights, shape);
@@ -535,7 +535,7 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
                        (graph.preparesAlternates() || weights.loads());
   MoE::addRoutes(graph, routerInput, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
-                 plan.configuration().router, prefers ? &residents : nullptr);
+                 plan.configuration().router, prefers ? &residents : nullptr, pruning, pass);
   // Edge0 only needs the grouping to tell the store which experts to fetch. Its own passes use
   // selection order, not the indirect grids, shared tiles or chained counters of a GGUF pass.
   if (weights.edge0 && !weights.loads()) return;
@@ -638,11 +638,15 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                     const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                     const metal::MetalBuffer &scores, const metal::MetalBuffer &selected,
                     const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatPlan routerPlan,
-                    const MoeResidentSelection *residents) {
+                    const MoeResidentSelection *residents, MoeRoutePruning pruning, uint32_t pass) {
+  if (!pruning.valid())
+    throw std::invalid_argument("MoE route pruning requires top_p in (0, 1]");
   // The select kernel of this width reads the fp32 scores in rows of as many expert slots.
   const uint32_t width = shape.routerWidth();
   addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32, routerPlan);
-  const MoeRouteParams route{rows, shape.routerInputs(), shape.experts, shape.expertsPerToken, shape.routerPreserve};
+  const MoeRouteParams route{rows, shape.routerInputs(), shape.experts, shape.expertsPerToken, shape.routerPreserve,
+                             pruning.topP, pruning.effectiveMinK(shape.expertsPerToken, pass),
+                             pruning.effectiveMaxK(shape.expertsPerToken, pass)};
   std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
   metal::BufferList bindings{scores};
   if (shape.selectionBias) bindings.push_back(selectionBias);

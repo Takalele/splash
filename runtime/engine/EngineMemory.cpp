@@ -89,11 +89,12 @@ KvMode Engine::placement(const Request &active) const {
   if (imagesRefusal(active, probedTokens(active)))
     return KvMode::Spill;
   // Otherwise it stays Resident if memory holds its KV beside what the lanes still grow into.
-  return residentRoom(active, claimFor(active, ClaimClass::Start), tokens).holds() ? KvMode::Resident
-                                                                                   : KvMode::Spill;
+  return residentRoom(active, claimFor(active, ClaimClass::Start), tokens, true).holds() ? KvMode::Resident
+                                                                                       : KvMode::Spill;
 }
 
-Engine::ResidentRoom Engine::residentRoom(const Request &active, const ClaimSpec &spec, uint64_t tokens) const {
+Engine::ResidentRoom Engine::residentRoom(const Request &active, const ClaimSpec &spec, uint64_t tokens,
+                                          bool requireHostRoom) const {
   // The restored chain stays; growth takes free Full pages, then whole extents. Captures are optional, so not counted.
   RestoredChains own;
   const auto chain = active.admissionProbe ? active.admissionProbe->restoredChain() : std::span<const uint64_t>{};
@@ -107,6 +108,9 @@ Engine::ResidentRoom Engine::residentRoom(const Request &active, const ClaimSpec
   need.bytes += beside;
   need.afterStart = true;
   const uint64_t available = governor().available(spec, need, &own);
+  // Placement can still choose spill. A lane already in service must be able to make progress.
+  if (requireHostRoom && available >= need.bytes && !governor().hostHolds(spec, need, &own))
+    return {.needed = need.bytes, .available = 0, .heldTokens = 0};
   // The pages left in a last extent stay free only beside another lane, for both lanes' next commands.
   if (available < need.bytes && spec.cls == ClaimClass::InService) {
     const uint64_t bought = (need.bytes - beside) / cache_.bytesPerBlock();
@@ -1176,6 +1180,13 @@ void Engine::collectLandings(double now) {
   spillLanded(true);
   if (idle() && now - idleSinceMilliseconds_ >= kIdleTrimMilliseconds)
     static_cast<void>(model_.releaseIdleBuffers(true));
+  if (weightsHeld() && model_.wantsVisionReclaim(now)) {
+    ClaimHandle claim;
+    claim.governor = &governor();
+    claim.id = governor().ledger().open({.cls = ClaimClass::Floor, .timing = NeedTiming::Immediate});
+    const MemoryGovernor::Scope scope(governor(), claim.id);
+    static_cast<void>(model_.reclaimIdleVision(now, governor().admits(ClaimClass::Floor)));
+  }
   governor().ledger().setLanes(laneDemandBytes(), highestLanePriority());
   governor().setReleased(weights_ && idle() && !weights_->held() && !weights_->restoring());
   // A host pass may spare the last paid reply until a request arrives.

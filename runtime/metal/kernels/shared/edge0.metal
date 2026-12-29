@@ -62,10 +62,12 @@ kernel void edge0_d(device const bfloat4 *input [[buffer(0)]], device const ucha
     SplashLaneRows last = lanes[p.lanes - 1];
     active = token < last.first + last.rows;
   }
-  if (column == 0 && tile.y == 0 && lane < EDGE0_ROUTES)
-    route_rows[first + lane] = !active || (p.skip_shared && lane == EDGE0_TOP_K) ? ~0u : first + lane;
-  if (!active) return;
-  if (!simd_any(labels[selected[first + min(lane, EDGE0_TOP_K - 1)]] == tile.y)) return;
+  uint expert = active && lane < EDGE0_TOP_K ? selected[first + lane] : ~0u;
+  if (column == 0 && tile.y == 0 && lane < EDGE0_ROUTES) {
+    bool keep = lane == EDGE0_TOP_K ? active && !p.skip_shared : expert != ~0u;
+    route_rows[first + lane] = keep ? first + lane : ~0u;
+  }
+  if (!simd_any(expert != ~0u && labels[expert] == tile.y)) return;
 
   uint row = tile.y * p.latent + column;
   float v = edge0_q8(d + row * (EDGE0_HIDDEN / 32 * 34), input + token * (EDGE0_HIDDEN / 4), EDGE0_HIDDEN, lane);
@@ -227,7 +229,7 @@ kernel void edge0_u(device const float4 *down [[buffer(0)]], device const uchar 
                     uint lane [[thread_index_in_simdgroup]]) {
   uint row = tile.x * EDGE0_SIMDGROUPS + sg;
   uint route = edge0_route(p, tile);
-  if (p.lanes && route_rows[route] == ~0u) return;
+  if (route_rows[route] == ~0u) return;
   uint group = labels[selected[route]];
   device const uchar *w = u + (group * EDGE0_HIDDEN + row) * (p.latent / 32 * 34);
   device const float4 *x = down + (tile.z * EDGE0_TOP_K + tile.y) * (p.latent / 4);

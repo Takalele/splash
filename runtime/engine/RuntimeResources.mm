@@ -459,6 +459,9 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   else if (identity.aneWeights == ops::AneFfn::Precision::Int4) canonical << "ane int4\n";
   else if (identity.edge0Projections) canonical << "edge0 int8 projections\n";
   if (identity.expertCacheBias) canonical << "expert bias " << std::hexfloat << identity.expertCacheBias << '\n';
+  if (identity.expertPruning.enabled())
+    canonical << "expert-pruning " << std::hexfloat << identity.expertPruning.topP << ' '
+              << identity.expertPruning.minK << ' ' << identity.expertPruning.loopPassTopK << '\n';
   if (identity.moeTopK) canonical << "moe topk " << identity.moeTopK << '\n';
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
@@ -517,7 +520,8 @@ RuntimeResources::RuntimeResources(const RuntimeResourcesConfig &config, std::un
                                                 }}),
       aneFfnOutcome_(aneFfn.outcome), aneMoePlanned_(aneMoePlanned), aneFfnWeights_(config.aneFfn.weights),
       kvFormat_(config.kvFormat), buildId_(config.buildId),
-      cancelled_(config.cancelled), spillAlways_(config.kvSpillAlways), verifyRows_(config.verifyRows) {
+      cancelled_(config.cancelled), spillAlways_(config.kvSpillAlways), verifyRows_(config.verifyRows),
+      expertPruning_(config.expertPruning) {
   const EngineMemoryBreakdown &budget = memoryPlan_.breakdown();
   const KvSpillPlan &spill = budget.kvSpill;
   const kv::Layout &kvLayout = cacheIdentity_.kvLayout;
@@ -756,13 +760,15 @@ ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesCo
   files.weights = model::streamableWeights(config.modelRoot, config.model,
                                            {.streamExperts = true,
                                             .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
-                                            .weights = config.weights});
+                                            .weights = config.weights,
+                                            .tokenWeights = config.tokenWeights});
   // A table that may stream goes through its smallest row cache here.
   files.target = model::plannedTarget(
       backend, config.modelRoot, config.model,
       {.streamedTableBytes = files.weights.tableBytes ? files.weights.tableMinimumBytes : 0,
        .readers = readers,
        .weights = config.weights,
+       .tokenWeights = config.tokenWeights,
        .verifyRows = config.verifyRows,
        .lanes = config.lanes});
   files.geometry = model::targetGeometry(files.target);
@@ -820,6 +826,8 @@ StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, 
 std::unique_ptr<RuntimeResources>
 RuntimeResources::create(const RuntimeResourcesConfig &config,
                          uint32_t requestedContextTokens) {
+  if (!config.expertPruning.valid())
+    throw RuntimeResourcesError(RuntimeResourceStage::Configuration, "invalid MoE expert pruning threshold");
   if (config.metallibPath.empty() || config.modelRoot.empty() ||
       !kv::validFormat(config.kvFormat) || !ops::validFormat(config.stateFormat) ||
       !config.model.valid() || !config.hostMemory || !config.diskVolume ||
@@ -1082,6 +1090,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                .expertCacheBias = config.expertCacheBias,
                                .readers = readers,
                                .weights = config.weights,
+                               .tokenWeights = config.tokenWeights,
                                .verifyRows = config.verifyRows,
                                .lanes = config.lanes});
     requireLoadedModel(loaded);
@@ -1132,6 +1141,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     }
     if (files.geometry.moeEq4Preserve) cacheIdentity.moeTopK = files.geometry.expertsPerToken;
     if (stores.expertBytes) cacheIdentity.expertCacheBias = config.expertCacheBias;
+    if (config.expertPruning.enabled()) {
+      cacheIdentity.expertPruning = config.expertPruning;
+      logLine("Expert route pruning is on: --expert-top-p ", config.expertPruning.topP,
+              ", --expert-min-k ", config.expertPruning.minK,
+              ", --loop-pass-top-k ", config.expertPruning.loopPassTopK, ".");
+    }
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }
@@ -1432,7 +1447,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           [key](std::string_view line) { ane::remember(key, line); },
           memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
           memoryPlan_.model().footprint.runtime.joinsExperts, memoryPlan_.model().footprint.runtime.overlapsChunks,
-          memoryGovernor_->unheldAdmission()};
+          memoryGovernor_->unheldAdmission(), expertPruning_};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {

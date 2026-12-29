@@ -435,15 +435,18 @@ struct MetalAllocation {
                   accounting->allocatedBytes.fetch_add(
                       bytes, std::memory_order_relaxed) + bytes);
     }
-    void detach() noexcept {
-        if (!buffer) return;
-        if (auto kept = residency.lock()) kept->remove(buffer);
+    // Called after removal from residency, individually or as part of a batch.
+    void finishRelease() noexcept {
         accounting->allocatedBytes.fetch_sub(bytes, std::memory_order_relaxed);
         buffer = nil;
         bytes = 0;
     }
 
-    ~MetalAllocation() { detach(); }
+    ~MetalAllocation() {
+        if (!buffer) return;
+        if (auto kept = residency.lock()) kept->remove(buffer);
+        finishRelease();
+    }
 };
 
 // Always has an allocation, whose buffer is nil only while its memory is released.
@@ -2449,25 +2452,44 @@ MetalBuffer MetalBackend::wrapSharedMemory(void *address, uint64_t bytes,
 }
 
 void MetalBackend::releaseMemory(const MetalBuffer &buffer) {
-    MetalAllocation &allocation = impl_->baseAllocation(buffer);
-    if (allocation.owner)
-        throw MetalBackendError("wrapped memory is its owner's to release");
-    if (!allocation.buffer)
-        throw MetalBackendError("Metal buffer memory is already released");
+    releaseMemory({&buffer, 1});
+}
+
+void MetalBackend::releaseMemory(std::span<const MetalBuffer> buffers, std::span<const MetalBuffer> idle) {
+    const size_t count = buffers.size() + idle.size();
+    if (!count) return;
+    MetalAllocation *single = nullptr;
+    std::vector<id<MTLBuffer>> native;
+    if (count > 1) native.reserve(count);
+    for (const auto group : {buffers, idle}) {
+        for (const MetalBuffer &buffer : group) {
+            MetalAllocation &allocation = impl_->baseAllocation(buffer);
+            if (allocation.owner)
+                throw MetalBackendError("wrapped memory is its owner's to release");
+            if (!allocation.buffer || std::find(native.begin(), native.end(), allocation.buffer) != native.end())
+                throw MetalBackendError("Metal buffer memory is already released");
+            if (count == 1) single = &allocation;
+            else native.push_back(allocation.buffer);
+        }
+    }
     if (commandInFlight())
         throw MetalBackendError(
             "Metal buffer memory is released while a command is in flight");
     impl_->settleTail();
-    allocation.detach();
+    if (single) {
+        impl_->residency->remove(single->buffer);
+    } else {
+        impl_->residency->remove(native);
+        native.clear();
+    }
+    for (const MetalBuffer &buffer : buffers) buffer.impl_->allocation->finishRelease();
+    for (const MetalBuffer &buffer : idle) {
+        MetalAllocation &allocation = *buffer.impl_->allocation;
+        [allocation.buffer setPurgeableState:MTLPurgeableStateVolatile];
+        allocation.idleBuffer = allocation.buffer;
+        allocation.finishRelease();
+    }
     impl_->sampleDeviceMemory();
-}
-
-void MetalBackend::offerIdleBuffer(const MetalBuffer &buffer) {
-    MetalAllocation &allocation = impl_->baseAllocation(buffer);
-    id<MTLBuffer> candidate = allocation.buffer;
-    releaseMemory(buffer);
-    [candidate setPurgeableState:MTLPurgeableStateVolatile];
-    allocation.idleBuffer = candidate;
 }
 
 void MetalBackend::discardIdleBuffer(const MetalBuffer &buffer) {
@@ -2516,7 +2538,7 @@ void MetalBackend::restoreMemory(std::span<const MetalBuffer> buffers, const All
         try {
             for (; restored < buffers.size(); ++restored) restoreMemory(buffers[restored]);
         } catch (const MetalAllocationError &) {
-            while (restored) releaseMemory(buffers[--restored]);
+            if (restored) releaseMemory(buffers.first(restored));
             throw;
         }
     });

@@ -1049,11 +1049,10 @@ uint64_t ExpertStore::Impl::shrink(uint32_t index, uint32_t live, const char *wh
   requireBelow(index, boundary);
   forgetRepack();
   size.chunks.keep(live);
+  const auto releasing = std::span<const metal::MetalBuffer>(size.buffers).subspan(live, chunks - live);
   uint64_t bytes = 0;
-  for (uint32_t chunk = chunks; chunk-- > live;) {
-    backend.releaseMemory(size.buffers[chunk]);
-    bytes += size.buffers[chunk].sizeBytes();
-  }
+  for (const auto &buffer : releasing) bytes += buffer.sizeBytes();
+  backend.releaseMemory(releasing);
   counters.shrinks += chunks - live;
   countLive();
   const double took = millisecondsSince(started);
@@ -1658,14 +1657,21 @@ void ExpertStore::release(WeightRelease) {
   }
   std::fill_n(static_cast<uint32_t *>(impl.tables.contents()), impl.tables.sizeBytes() / sizeof(uint32_t),
               MOE_SLOT_ABSENT);
+  std::vector<metal::MetalBuffer> releasing;
+  releasing.reserve(impl.counters.chunks + 1);
+  for (const Impl::Size &size : impl.sizes) {
+    const uint32_t live = size.chunks.liveChunks();
+    releasing.insert(releasing.end(), size.buffers.begin(),
+                     size.buffers.begin() + static_cast<std::ptrdiff_t>(live));
+  }
+  releasing.push_back(impl.staging);
+  impl.backend.releaseMemory(releasing);
   for (Impl::Size &size : impl.sizes) {
-    for (uint32_t chunk = 0; chunk < size.chunks.liveChunks(); ++chunk) impl.backend.releaseMemory(size.buffers[chunk]);
     std::ranges::fill(size.ownerBlock, kNoSlot);
     std::ranges::fill(size.ownerExpert, kNoSlot);
     size.recycling.reset();
     size.chunkLayout = size.withLoan;
   }
-  impl.backend.releaseMemory(impl.staging);
   impl.forgetRepack();
   impl.counters.resident = 0;
   impl.released = true;
@@ -1732,6 +1738,53 @@ bool ExpertStore::returnLoan(const metal::AllocationAdmission &admit) {
     if (live[index] < impl.sizes[index].chunks.liveChunks())
       static_cast<void>(impl.shrink(index, live[index], "on loan"));
   impl.publish();
+  return true;
+}
+
+bool ExpertStore::loanReturned() const {
+  const std::lock_guard lock(impl_->mutex);
+  if (impl_->released || !impl_->failure.empty()) return false;
+  return std::ranges::any_of(impl_->sizes, [](const Impl::Size &size) {
+    return size.chunkLayout.loanChunks < size.withLoan.loanChunks;
+  });
+}
+
+bool ExpertStore::reclaimLoan(const metal::AllocationAdmission &admit) {
+  std::lock_guard lock(impl_->mutex);
+  Impl &impl = *impl_;
+  if (!impl.mayShrink()) return false;
+  if (std::ranges::none_of(impl.sizes, [](const Impl::Size &size) {
+        return size.chunkLayout.loanChunks < size.withLoan.loanChunks;
+      }))
+    return true;
+  std::vector<metal::MetalBuffer> missing;
+  uint64_t restoredBytes = 0;
+  for (const Impl::Size &size : impl.sizes)
+    for (uint32_t chunk = size.chunks.liveChunks(); chunk < size.withLoan.floorChunks; ++chunk) {
+      missing.push_back(size.buffers[chunk]);
+      restoredBytes += size.buffers[chunk].sizeBytes();
+    }
+  // Restore every missing chunk before mutating any layout, so a refusal keeps the store valid without the loan.
+  if (!missing.empty()) {
+    try {
+      impl.backend.restoreMemory(missing, admit, "the expert loan");
+    } catch (const metal::MetalAllocationError &) {
+      return false;
+    }
+  }
+  for (Impl::Size &size : impl.sizes) {
+    size.chunkLayout = size.withLoan;
+    if (size.chunks.liveChunks() < size.chunkLayout.floorChunks) {
+      size.recycling.resize(size.chunkLayout.first(size.chunkLayout.floorChunks));
+      size.chunks.keep(size.chunkLayout.floorChunks);
+    }
+  }
+  impl.countBounds();
+  impl.countLive();
+  impl.publish();
+  logLine("Expert store reclaimed its loan of ", impl.counters.loanBytes >> 20, " MiB (", restoredBytes >> 20,
+          " MiB restored); ", impl.counters.chunks, " of ", impl.counters.capChunks, " chunks hold ",
+          impl.counters.slots, " slots.");
   return true;
 }
 

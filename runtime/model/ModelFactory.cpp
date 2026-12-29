@@ -83,13 +83,13 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         case TargetSource::Safetensors: {
           const auto plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
           SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights,
-                                         descriptor.oqh);
+                                        descriptor.oqh, options.tokenWeights);
           if (splitHead) loader.splitHead();
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         case TargetSource::Gguf: {
           GgufTargetLoader loader(backend, images, findTargetGgufs(directory, layout.edge0Latent != 0),
-                                  ggufTargetPlan(layout), table, experts, options.weights);
+                                  ggufTargetPlan(layout), table, experts, options.weights, options.tokenWeights);
           if (splitHead) loader.splitHead();
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }

@@ -185,6 +185,10 @@ void testServerCommandLines(const char *path) {
       {"cached_states_exact", [](NativeArguments &read) { read.resources.exactCachedStates = true; }},
       {"cached_states_default", [](NativeArguments &read) { read.resources.exactCachedStates = false; }},
       {"weights_auto", [](NativeArguments &read) { read.resources.weights = model::gguf::Float16Weights::Q8_0; }},
+      {"token_weights_q8_0",
+       [](NativeArguments &read) { read.resources.tokenWeights = model::gguf::TokenWeights::Q8_0; }},
+      {"token_weights_default",
+       [](NativeArguments &read) { read.resources.tokenWeights = model::gguf::TokenWeights::AsStored; }},
       {"weights_default",
        [](NativeArguments &read) { read.resources.weights = model::gguf::Float16Weights::Published; }},
       // A relaunch asks for the first engine's context beside that engine's
@@ -224,6 +228,12 @@ void testServerCommandLines(const char *path) {
       {"expert_file_cache_off", [](NativeArguments &) {}},
       {"expert_cache_bias", [](NativeArguments &read) { read.resources.expertCacheBias = 0.3; }},
       {"expert_cache_bias_off", [](NativeArguments &) {}},
+      {"expert_top_p", [](NativeArguments &read) { read.resources.expertPruning.topP = 0.85F; }},
+      {"expert_top_p_default", [](NativeArguments &) {}},
+      {"expert_min_k", [](NativeArguments &read) { read.resources.expertPruning.minK = 4; }},
+      {"expert_min_k_default", [](NativeArguments &) {}},
+      {"loop_pass_top_k", [](NativeArguments &read) { read.resources.expertPruning.loopPassTopK = 4; }},
+      {"loop_pass_top_k_default", [](NativeArguments &) {}},
       {"sparse_kv_memory", [](NativeArguments &read) { read.resources.sparseKvMemory = 1200 * (kGiB >> 10); }},
   };
   // Every field but the model inspected from the directory, whose RoPE
@@ -249,8 +259,9 @@ void testServerCommandLines(const char *path) {
            a.expertMemory == b.expertMemory && a.expertFileCache == b.expertFileCache &&
            a.expertCacheBias == b.expertCacheBias &&
            a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
-           a.verifyRows == b.verifyRows && a.int8Activations == b.int8Activations &&
-           a.weights == b.weights && a.lanes == b.lanes;
+           a.verifyRows == b.verifyRows && a.expertPruning == b.expertPruning &&
+           a.int8Activations == b.int8Activations &&
+           a.weights == b.weights && a.tokenWeights == b.tokenWeights && a.lanes == b.lanes;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -395,6 +406,22 @@ void testRefusals() {
             "--max-concurrent-requests requires an integer in [1, 64]");
   for (const char *rows : {"budget", "every", "ALL", ""})
     refuses({"auto", "auto", "--verify-rows", rows}, "--verify-rows requires auto or all");
+  for (const char *value : {"q8", "auto", "Q8_0", "bf16", "original", ""})
+    refuses({"auto", "auto", "--token-weights", value}, "--token-weights requires as-stored or q8_0");
+  for (const char *topP : {"0", "-0.1", "1.01", "2", "nan", "inf", "1e-300", "half", ""})
+    refuses({"auto", "auto", "--expert-top-p", topP}, "--expert-top-p requires a number in (0, 1]");
+  require(parse(model, {"auto", "auto", "--expert-top-p", "1"}).resources.expertPruning.topP == 1.0F &&
+              parse(model, {"auto", "auto", "--expert-top-p", "0.85"}).resources.expertPruning.topP == 0.85F,
+          "--expert-top-p did not parse valid thresholds");
+  for (const char *count : {"-1", "1.5", "4294967296", "four", ""}) {
+    refuses({"auto", "auto", "--expert-min-k", count}, "--expert-min-k requires a nonnegative integer");
+    refuses({"auto", "auto", "--loop-pass-top-k", count}, "--loop-pass-top-k requires a nonnegative integer");
+  }
+  require(parse(model, {"auto", "auto", "--expert-min-k", "4", "--expert-min-k", "0"})
+                  .resources.expertPruning.minK == 0 &&
+              parse(model, {"auto", "auto", "--loop-pass-top-k", "4", "--loop-pass-top-k", "0"})
+                  .resources.expertPruning.loopPassTopK == 0,
+          "--expert-min-k / --loop-pass-top-k 0 did not reset to default");
   // The server passes bytes, auto or off.
   for (const char *size : {"0", "2G", "OFF", ""})
     refuses({"auto", "auto", "--ple-memory", size}, "--ple-memory requires a positive byte count, auto or off");

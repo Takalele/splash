@@ -14,13 +14,24 @@ using namespace metal;
 // and one element accessor, by Kind, where e0 and e1 are a pair's elements:
 //   QuantLinear    codes(Chunk) -> uint4, pair p in component p, e0 at bit 0, e1 at bit 16; s * (code - Zero) + m
 //   QuantCodebook  indices(Chunk) -> uint, byte p the pair table's index for pair p; s * table value
+//   QuantFP4       indices(Chunk) -> uint, byte p holds two E2M1 nibbles; s * 2^-14 * E2M1
 //   QuantInt8      values(Chunk) -> uint2, int8 values of pairs 0, 1 (x) and 2, 3 (y); s * int8
 //   QuantGrid      words(Chunk) -> uint2, grid words of pairs 0, 1 (x) and 2, 3 (y); s * signed magnitude;
 //                  negated(Chunk, p) -> bool2, the signs of pair p
 //   QuantFloat8    values(Chunk) -> uint2, E4M3 bytes as QuantInt8's; s * 2^-8 * value, so s carries 2^8
 //   QuantFloat16   values(Chunk) -> uint4, laid out as QuantLinear's codes, each a Value (bfloat or half); s * value
 // Codebook and int8 formats also have Scale, the narrowest type that holds s exactly.
-enum QuantKind : ushort { QuantLinear, QuantCodebook, QuantInt8, QuantGrid, QuantFloat8, QuantFloat16 };
+enum QuantKind : ushort { QuantLinear, QuantCodebook, QuantFP4, QuantInt8, QuantGrid, QuantFloat8, QuantFloat16 };
+
+// Decode twice E2M1 directly in registers. Keeping the original group scale
+// avoids overflowing FP32 for large MXFP4 exponents, even on zero codes.
+inline half2 quant_fp4_pair(uint pair) {
+  const ushort2 code = as_type<ushort2>(pair);
+  const ushort2 magnitude = code & 7u;
+  const ushort2 normal = (magnitude << 9) + 0x3c00u;
+  const ushort2 bits = select(magnitude * 0x3c00u, normal, magnitude >= 2u);
+  return as_type<half2>(select(ushort2(0), bits | ((code & 8u) << 12), magnitude != 0u));
+}
 
 // The E4M3 bytes at bits 0..7 and 16..23 as halves, exactly 2^-8 times their values, subnormals included. NaN
 // encodings come out finite; no weight holds one.
@@ -83,7 +94,7 @@ template <class F> constexpr QuantInt8Pairs quant_int8_pairs() {
 template <class F> constant constexpr QuantInt8Pairs kQuantInt8Pairs = quant_int8_pairs<F>();
 // Int8 codes to be multiplied by s: elements 4c..4c+3 in x, 16+4c..16+4c+3 in y.
 template <class F> inline uint2 quant_int8_codes(typename F::Chunk q) {
-  static_assert(F::Kind == QuantCodebook || F::Kind == QuantGrid || F::Kind == QuantInt8 ||
+  static_assert(F::Kind == QuantCodebook || F::Id == GGUF_FMT_NVFP4 || F::Kind == QuantGrid || F::Kind == QuantInt8 ||
                     (F::Kind == QuantLinear && F::Zero == 0),
                 "codes of a codebook or a grid, or stored as they are");
   if constexpr (F::Kind == QuantInt8) {
@@ -91,7 +102,8 @@ template <class F> inline uint2 quant_int8_codes(typename F::Chunk q) {
   } else if constexpr (F::Kind == QuantLinear) {
     const uint4 pairs = F::codes(q), bytes = (pairs | (pairs >> 8)) & 0xFFFFu;
     return bytes.xz | (bytes.yw << 16);
-  } else if constexpr (F::Kind == QuantCodebook) {
+  } else if constexpr (F::Kind == QuantCodebook || F::Id == GGUF_FMT_NVFP4) {
+    // Int8 prefill uses twice E2M1 as integer codes and takes the E4M3 scales directly, not F::coef.
     const uchar4 p = as_type<uchar4>(F::indices(q));
     constant const ushort *pairs = kQuantInt8Pairs<F>.entries;
     return uint2(as_type<uint>(ushort2(pairs[p.x], pairs[p.y])), as_type<uint>(ushort2(pairs[p.z], pairs[p.w])));
@@ -524,12 +536,10 @@ template <uint F, class Scales> struct FmtQ5 {
 };
 typedef FmtQ5<GGUF_FMT_Q50, FmtQ40> FmtQ50;
 typedef FmtQ5<GGUF_FMT_Q51, FmtQ41> FmtQ51;
-// MXFP4: plane0 codebook indices; meta the E8M0 exponent e per group. value = 2^(e - 128) * kFP4Values, which are
-// twice the E2M1 values; for e < 2 the scale is subnormal.
+// MXFP4: E8M0 exponent e per group. value = 2^(e - 128) * quant_fp4_pair.
 struct FmtMXFP4 {
-  QUANT_FORMAT(GGUF_FMT_MXFP4, QuantCodebook, 0, 32, false);
-  struct Payload { uint4 a; }; typedef uint Chunk; typedef uchar Meta; typedef float Scale;
-  static half value(uint i) { return half(kFP4Values[i]); }
+  QUANT_FORMAT(GGUF_FMT_MXFP4, QuantFP4, 0, 32, false);
+  struct Payload { uint4 a; }; typedef uint Chunk; typedef uchar Meta;
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0)}; }
   static Meta loadMeta(device uchar *m) { return *m; }
   static Chunk chunk(Payload w, ushort c) { return w.a[c]; }
@@ -537,11 +547,11 @@ struct FmtMXFP4 {
   static uint indices(Chunk q) { return q; }
   static QuantCoef coef(Meta e, ushort) { return {float2(as_type<float>(e < 2 ? 0x00200000u << e : uint(e - 1) << 23))}; }
 };
-// NVFP4: plane0 codebook indices; meta 16 E4M3 scales, bytes 2j, 2j + 1 of group j, then the tensor's fp32 scale g.
-// value = g * e4m3 * E2M1, with the scale rounded only once.
+// NVFP4: E2M1 codes; meta 16 E4M3 scales, bytes 2j, 2j + 1 of group j, then the tensor's fp32 scale g.
+// value = g * e4m3 * E2M1 = (128 g) * quant_e4m3_pair * quant_fp4_pair.
 struct FmtNVFP4 {
-  QUANT_FORMAT(GGUF_FMT_NVFP4, QuantCodebook, 0, 16, false);
-  struct Payload { uint4 a; }; typedef uint Chunk; struct Meta { packed_uint4 sc; float g; }; typedef float Scale;
+  QUANT_FORMAT(GGUF_FMT_NVFP4, QuantFP4, 0, 16, false);
+  struct Payload { uint4 a; }; typedef uint Chunk; struct Meta { packed_uint4 sc; float g; };
   static constexpr half value(uint i) { return half(kFP4Values[i]); }
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0)}; }
   static Meta loadMeta(device uchar *m) { Meta r; r.sc = *((device packed_uint4 *)m); r.g = *((device float *)(m + 16)); return r; }
@@ -555,9 +565,8 @@ struct FmtNVFP4 {
 };
 // NVFP4_64: the same in 64-element blocks; meta 4 E4M3 scales, then g.
 struct FmtNVFP464 {
-  QUANT_FORMAT(GGUF_FMT_NVFP464, QuantCodebook, 0, 16, false);
-  struct Payload { uint4 a; }; typedef uint Chunk; struct Meta { uint sc; float g; }; typedef float Scale;
-  static half value(uint i) { return half(kFP4Values[i]); }
+  QUANT_FORMAT(GGUF_FMT_NVFP464, QuantFP4, 0, 16, false);
+  struct Payload { uint4 a; }; typedef uint Chunk; struct Meta { uint sc; float g; };
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0)}; }
   static Meta loadMeta(device uchar *m) { Meta r; r.sc = *((device uint *)m); r.g = *((device float *)(m + 4)); return r; }
   static Chunk chunk(Payload w, ushort c) { return w.a[c]; }

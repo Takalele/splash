@@ -328,6 +328,7 @@ void check(metal::MetalBackend &backend, uint32_t latent, bool nv, uint32_t rows
       uint32_t r = t * routes + k;
       if (!dense) selected[r] = ids[t == 1 ? 0 : (t == 2 ? k % 2 : rng() % top)];
       bool zero = !dense && (!t || (t > 2 && rng() % 5 == 0));
+      if (zero) selected[r] = ~0u;
       originalWeights[r] = zero ? 0.0f : float(1 + rng() % 255) / 1280;
     }
     originalWeights[t * routes + top] = float(1 + rng() % 127) / 128;
@@ -353,7 +354,8 @@ void check(metal::MetalBackend &backend, uint32_t latent, bool nv, uint32_t rows
     error[i] = 6e-5 + 0.51 * test::ulpBf16(test::bf16ToFloat(old[i]));
     for (uint32_t k = 0; k < top; ++k) {
       const uint32_t r = i / hidden * routes + k;
-      error[i] += 0.51 * weights[r] * test::ulpBf16(test::bf16ToFloat(output[r * hidden + i % hidden]));
+      if (weights[r])
+        error[i] += 0.51 * weights[r] * test::ulpBf16(test::bf16ToFloat(output[r * hidden + i % hidden]));
     }
   }
   b.lanes = 0;

@@ -10,6 +10,7 @@
 #include "VisionLoader.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/ExecutionPlans.hpp"
+#include "ops/MoE.hpp"
 
 #include <array>
 #include <filesystem>
@@ -58,6 +59,7 @@ struct ModelLoadOptions final {
   double expertCacheBias = 0;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
+  gguf::TokenWeights tokenWeights = gguf::TokenWeights::AsStored;
   VerifyRows verifyRows = VerifyRows::Auto;
   uint32_t lanes = ExecutionLimits::defaultLanes;
 };
@@ -105,7 +107,8 @@ struct LoadedModel final {
   }
   [[nodiscard]] uint64_t unheldVisionBytes() const {
     if (!images || !images->deferredBytes()) return 0;
-    return images->deferredBytes() - expertStore()->stats().loanBytes;
+    const ExpertStore *store = expertStore();
+    return images->deferredBytes() - (store ? store->stats().loanBytes : 0);
   }
   // Null unless a table streams.
   [[nodiscard]] SparseRowStore *streamedTable() const noexcept {
@@ -144,6 +147,7 @@ struct RuntimeContext final {
   bool overlapsChunks = false;
   // For the deferred weights, which the memory budget counts from the start; empty takes the state storage's.
   metal::AllocationAdmission admitDeferred{};
+  ops::MoeRoutePruning expertPruning{};
 };
 
 // The key measured step costs are kept under: all they depend on.

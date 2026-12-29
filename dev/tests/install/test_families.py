@@ -147,6 +147,10 @@ UNUSABLE = {
     },
 }
 for name, flags in UNUSABLE.items():
+    if "--expert-cache-bias" in flags:
+        flags.update({"--expert-top-p", "--expert-min-k", "--loop-pass-top-k"})
+    if name in ("PaddleOCR-VL-1.8", "NemoChonk-Nano-95B-A7B-Resident"):
+        flags.add("--token-weights")
     if name != "PaddleOCR-VL-1.8":
         flags.add("--doc-layout")
 
