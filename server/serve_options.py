@@ -162,7 +162,7 @@ def parse_sparse_kv_memory(value):
     return _size(value, "use auto, or a size such as 1200M", {"AUTO": None})
 
 
-def parse_cache_dir(value):
+def parse_directory(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a directory")
     return Path(os.path.expanduser(value)).absolute()
@@ -842,7 +842,7 @@ SERVE_OPTIONS = (
         "--cache-dir",
         "cache",
         dict(
-            type=parse_cache_dir,
+            type=parse_directory,
             default=None,
             metavar="DIRECTORY",
             help="where --persistent-cache keeps its files; needs "
@@ -998,6 +998,17 @@ SERVE_OPTIONS = (
             help="maximum HTTP request body size, e.g. 128M (default: 128M); "
             "shared input budget is max(512M, twice this limit)",
         ),
+    ),
+    ServeOption(
+        "--doc-layout",
+        "model",
+        dict(
+            type=parse_directory,
+            metavar="DIR",
+            help="folder with PP-DocLayoutV4 inference.onnx for PaddleOCR-VL "
+            "Document: and Layout: requests",
+        ),
+        needs="paddleocr",
     ),
     ServeOption(
         "--max-image-pixels",
@@ -1320,6 +1331,25 @@ RESIDENT_OPTIONS: dict[str, int | str | None] = {
 }
 
 
+PADDLEOCR_OPTIONS = {
+    **RESIDENT_OPTIONS,
+    "--edge0-draft": None,
+    "--expert-memory": None,
+    "--expert-file-cache": None,
+    "--disable-ane": None,
+    "--ane-weights": None,
+    "--weights": "original",
+    "--kv-format": "bf16",
+    "--max-concurrent-requests": 1,
+    "--reasoning-effort": None,
+    "--default-reasoning-effort": None,
+    "--cache-preserving-reasoning": None,
+    "--thinking-token-budget": None,
+    "--strict-thinking": None,
+    "--thinking-end-text": None,
+}
+
+
 def serve_argv(args):
     """The server's command line for the options that `args` changes."""
     argv = []
@@ -1342,6 +1372,9 @@ def engine_argv(args):
     for option in SERVE_OPTIONS:
         engine = option.engine
         value = getattr(args, option.dest)
+        if option.flag == "--max-image-pixels" and hasattr(args, "max_image_patches"):
+            flags.extend((engine.at, str(args.max_image_patches)))
+            continue
         if engine is None or (value == option.default() and not engine.required):
             continue
         if isinstance(engine.at, int):

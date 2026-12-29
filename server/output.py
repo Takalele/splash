@@ -275,7 +275,7 @@ class OutputReader:
         # The tags that text may meet in the reasoning, in the answer and, where the answer
         # is messages, between and in those that are no calls.
         call_open = (syntax.call_open,) if offers else ()
-        close = (chat_format.think_close,)
+        close = (chat_format.think_close,) if chat_format.think_close else ()
         self.reasoning_tags = close + (
             call_open if chat_format.calls_in_reasoning else ()
         )
@@ -960,6 +960,7 @@ class OutputReader:
             cut
             and self.state == "text"
             and not (self.reasoning or self.message_tags)
+            and self.syntax is not None
             and self.pending.startswith(self.syntax.call_tag)
         ):
             # Where no message opens with the call's tag, the tag alone opens the call.

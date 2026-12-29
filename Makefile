@@ -260,6 +260,8 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/InklingVision.cpp \
 	runtime/ops/MuseGlimmerVision.cpp \
 	runtime/ops/PixtralVision.cpp \
+	runtime/ops/PaddleVision.cpp \
+	runtime/ops/PaddleText.cpp \
 	runtime/ops/Linear.cpp \
 	runtime/ops/LinearGguf.cpp \
 	runtime/ops/Trellis.cpp \
@@ -374,6 +376,8 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/QwenTargetLoader.cpp \
 	runtime/model/DFlashDraft.cpp \
 	runtime/model/ResidentDecoder.cpp \
+	runtime/model/PaddleDecoder.cpp \
+	runtime/model/PaddleWeights.cpp \
 	runtime/model/LatentExpertStore.cpp \
 	runtime/model/ModelFactory.cpp \
 	runtime/model/LoraAdapter.cpp \

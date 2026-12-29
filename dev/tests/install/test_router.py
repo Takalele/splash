@@ -216,6 +216,19 @@ class RouterTest(unittest.TestCase):
         self.assertEqual(by_id["c/config"]["context_length"], 262144)
         self.assertEqual(by_id["c/config"]["max_model_len"], 262144)
 
+    def test_unloaded_local_ocr_reports_the_effective_context_before_preparation(self):
+        folder = self.directory / "ocr"
+        folder.mkdir()
+        (folder / "config.json").write_text(json.dumps({
+            "model_type": "paddleocr_vl", "max_position_embeddings": 131072,
+        }))
+        installed = router.Installed("local/ocr", folder, local_source=True)
+        self.assertEqual(self.models.context_for(installed), 8192)
+        self.models.max_context = 16384
+        self.assertEqual(self.models.context_for(installed), 16384)
+        self.models.max_context = 524288
+        self.assertEqual(self.models.context_for(installed), 131072)
+
     def test_scoped_aliases_list_and_route_to_their_model(self):
         self.models.aliases = router.ModelAliases.parse(
             ["alias-one", "alias-two=b/two"], "a/one"

@@ -8,6 +8,7 @@ charset-normalizer==3.5.3
 click==8.4.2
 cryptography==50.0.1
 filelock==4.3.0
+flatbuffers==26.12.11
 fsspec==2026.7.0
 h11==0.16.0
 hf-xet==1.6.0
@@ -24,9 +25,11 @@ MarkupSafe==3.0.3
 mdurl==0.1.2
 mistral-common==2.0.0rc1
 numpy==2.5.2
+onnxruntime==1.32.0
 packaging==26.3
 Pillow==13.0.0
 pip==26.2.1
+protobuf==7.37.1
 pycountry==26.2.16
 pycparser==3.0
 pydantic-core==2.50.5

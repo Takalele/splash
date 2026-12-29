@@ -20,6 +20,7 @@ from server.chat_format import (
     INKLING2,
     MUSE_GLIMMER,
     NEMOCHONK,
+    PADDLEOCR,
     QWEN,
     TEKKEN,
     ChatFormat,
@@ -27,6 +28,7 @@ from server.chat_format import (
 from server.images import (
     INKLING_IMAGES,
     MUSE_IMAGES,
+    PADDLEOCR_IMAGES,
     PIXTRAL_IMAGES,
     QWEN_IMAGES,
     ImageFormat,
@@ -114,7 +116,7 @@ class ModelFamily:
     # As the engine names it.
     name: str
     # Installations follow its default branch, as they follow the target's.
-    # None for a target that carries its own predictor.
+    # None for a target that carries its own predictor or runs without one.
     draft_repo: str | None
     # How the family's model reasons and calls tools, and the tokens it
     # shares with the engine (server/chat_format.py).
@@ -153,6 +155,7 @@ TOWER_SOURCES = 2
 # Consolidated Mistral, Trellis and resident GGUF checkpoints use Tekken directly
 # and need no separate draft. Other Mistral 5 Nano checkpoints use DFlash2.
 RESIDENT_NANO = "NemoChonk-Nano-95B-A7B-Resident"
+PADDLEOCR_VL = "PaddleOCR-VL-1.8"
 
 FAMILIES = (
     ModelFamily("Qwen3.8-27B", "incoai/Qwen3.8-27B-DFlash2", QWEN, QWEN_SAMPLING),
@@ -225,6 +228,13 @@ FAMILIES = (
         projector_type=gguf.PIXTRAL_PROJECTOR,
         text_fallback=True,
     ),
+    ModelFamily(
+        PADDLEOCR_VL,
+        None,
+        PADDLEOCR,
+        SamplingDefaults(temperature=0.0, top_p=1.0, top_k=0),
+        image_format=PADDLEOCR_IMAGES,
+    ),
 )
 
 
@@ -262,6 +272,7 @@ def option_report(engine_facts):
         engine = engine_facts[family.name]
         facts = engine | {
             "vision": family.vision,
+            "paddleocr": family.chat_format == PADDLEOCR,
             "reasoning_switch": family.chat_format.reasoning_switch,
             "prompt_switches_reasoning": family.chat_format.prompt_switches_reasoning,
             "loops": family.loops,
@@ -269,6 +280,9 @@ def option_report(engine_facts):
         unusable = {flag for flag, fact in needs.items() if not facts[fact]}
         if family.chat_format == TEKKEN:
             unusable.update(serve_options.RESIDENT_OPTIONS)
+        elif family.chat_format == PADDLEOCR:
+            unusable.update(serve_options.PADDLEOCR_OPTIONS)
+            unusable.add("--language-only")
         report[family.name] = {
             "unusable": sorted(unusable),
             "former_drafts": list(family.former_drafts),

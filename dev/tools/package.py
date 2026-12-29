@@ -31,7 +31,7 @@ OPTIONAL_ENGINE_FILES = ("host-step.metallib",)
 SMOKE_IMPORTS = (
     "import sys; sys.path.insert(0, '.'); "
     "import tokenizers, llguidance, numpy, PIL, transformers, huggingface_hub, pypdfium2; "
-    "import server.server, install.launcher"
+    "import onnxruntime, server.server, server.doclayout, server.document_regions, install.launcher"
 )
 
 

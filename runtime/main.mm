@@ -33,6 +33,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -248,17 +249,76 @@ int refuseStart(engine::FdTransport &transport, std::string_view executable) {
   return exit;
 }
 
+template <class Target>
+int runResident(engine::RuntimeBootstrapConfig &config, engine::FdTransport &transport,
+                metal::MetalBackend &backend, engine::MemoryGovernor &governor, Target &target) {
+  using namespace engine;
+  auto &resources = config.resources;
+  auto &core = config.nativeLoop.engine;
+  for (model::ElasticPool *elastic : target.pools()) governor.ledger().addPool(*elastic);
+  KvPool pool(target, target.pageCount());
+  Cache cache(pool, nullptr, {});
+  cache.setPlainDeleted(removeStaleCaches(resources));
+  core.prefillCheckpointTokens = 0;
+  core.vocabularySize = Target::vocabulary;
+  core.weights = WeightResidencyConfig{&target.weightMemory(), governor.allocationAdmission(),
+                                        resources.idleReleaseSeconds * 1000};
+  connectToGovernor(core, governor);
+  protocol::ProtocolLimits limits;
+  limits.imagePatchPixels = core.imagePatchPixels;
+  limits.imageRowSeparators = Target::imageRowSeparators;
+  limits.maxPromptTokens = limits.maxLogicalOutputTokens = core.maxContext;
+  NativeRuntime loop(config.nativeLoop, cache, target, transport.outputSink(), limits);
+  MemoryControl control(governor, backend, loop);
+  loop.serveStatus([&] {
+    AneFfnSnapshot aneSnap{};
+    std::optional<model::ExpertStoreStats> experts;
+    if constexpr (std::is_same_v<Target, ResidentModel>) {
+      const model::NemoAneStatus ns = target.aneStatus();
+      aneSnap = {ns.active ? (ns.stopped ? AneFfnSnapshot::State::Stopped : AneFfnSnapshot::State::Split)
+                           : AneFfnSnapshot::State::Off,
+                 ns.reason, 0.0, ns.minimumRows, ns.commands, ns.evaluations, ns.milliseconds};
+      experts = target.expertStoreStats();
+    }
+    return runtimeStatusJson({.engine = loop.statusSnapshot(),
+                              .resourceWait = loop.resourceWaitSnapshot(),
+                              .weights = loop.weightsSnapshot(),
+                              .metrics = loop.metricsSnapshot(),
+                              .telemetry = target.telemetry(),
+                              .metalMemory = backend.memoryStats(),
+                              .metalHealthy = backend.healthy(),
+                              .metalFailureReason = backend.unhealthyReason(),
+                              .pipelinesCreatedWhileServing = backend.pipelinesCreatedWhileServing(),
+                              .memoryGovernor = governor.snapshot(),
+                              .aneFfn = aneSnap,
+                              .thermalState = queryThermalState(),
+                              .loopMaxTickMilliseconds = transport.maxTickMilliseconds(),
+                              .streamedExperts = experts});
+  });
+  backend.beginServing();
+  transport.setControlHandler([&] { return control.run(resources.memoryPressure()); });
+  loop.announceReady({.maxConcurrentRequests = resources.lanes, .maxContextTokens = core.maxContext,
+                      .vision = core.maxImagePatches != 0, .vocabularySize = core.vocabularySize,
+                      .stopTokens = {2}, .maskRows = 1});
+  const auto exit = transport.run(loop);
+  if (!loop.engineHealthy()) writeStderrLine("error: " + loop.engineFailure());
+  if (!backend.healthy()) _exit(static_cast<int>(exit));
+  backend.stop();
+  return static_cast<int>(exit);
+}
+
 // Single-sequence targets own their KV extent and state. They share the
 // native scheduler, framing, command control and memory admission with
 // targets whose external draft and paged state need a full resource plan.
-int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &transport) {
+int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &transport, bool paddleOcr) {
   using namespace engine;
   auto &resources = config.resources;
   auto &core = config.nativeLoop.engine;
   const auto context = core.maxContext;
   const auto lanes = resources.lanes;
-  core.maxImagePatches = std::filesystem::is_directory(resources.modelRoot / "vision") ? resources.maximumImagePatches : 0;
-  core.imagePatchPixels = ResidentModel::imagePatchPixels;
+  core.maxImagePatches = paddleOcr || std::filesystem::is_directory(resources.modelRoot / "vision")
+                             ? resources.maximumImagePatches : 0;
+  core.imagePatchPixels = paddleOcr ? PaddleModel::imagePatchPixels : ResidentModel::imagePatchPixels;
   metal::MetalBackend backend(resources.metallibPath);
   const auto &device = backend.capabilities();
   const auto physical = device.physicalMemoryBytes;
@@ -268,6 +328,24 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                           EngineMemoryPolicy::hostSpareReserveBytes(physical), resources.hostMemory, 0);
   governor.setPressure(resources.memoryPressure());
   auto admit = governor.allocationAdmission();
+  if (paddleOcr) {
+    // OCR's contiguous KV belongs to one active sequence, never to the prefix cache.
+    config.nativeLoop.prefixCache = false;
+    const uint64_t bytes = PaddleModel::requiredBytes(context, core.maxImagePatches);
+    if (bytes > limit) throw UsageError("PaddleOCR-VL exceeds the memory budget; lower --max-context");
+    std::unique_ptr<PaddleModel> ocr;
+    const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
+    {
+      MemoryGovernor::Scope start(governor, claim);
+      const auto result = admit(bytes, [&] {
+        ocr = std::make_unique<PaddleModel>(backend, resources.modelRoot, context, core.maxImagePatches);
+      });
+      if (!result) throw UsageError("PaddleOCR-VL needs " + std::to_string(bytes >> 20) + " MiB: " +
+                                    metal::allocationFailureName(result.failure));
+    }
+    governor.ledger().close(claim);
+    return runResident(config, transport, backend, governor, *ocr);
+  }
   std::unique_ptr<ResidentModel> target;
   const bool quantizeTrunk = resources.weights == model::gguf::Float16Weights::Q8_0;
   const bool q8Trunk = quantizeTrunk || ResidentModel::trunkIsQ8(resources.modelRoot / "target");
@@ -361,51 +439,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
     logLine("Routed experts stream from SSD: ", stats->slots, " slots (", stats->liveBytes >> 20, " MiB live, ",
             stats->floorBytes >> 20, " MiB floor, ", stats->capBytes >> 20, " MiB cap)");
   }
-  for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
-  KvPool pool(*target, target->pageCount());
-  Cache cache(pool, nullptr, {});
-  cache.setPlainDeleted(removeStaleCaches(resources));
-  core.prefillCheckpointTokens = 0;
-  core.vocabularySize = ResidentModel::vocabulary;
-  core.weights = WeightResidencyConfig{&target->weightMemory(), admit, resources.idleReleaseSeconds * 1000};
-  connectToGovernor(core, governor);
-  protocol::ProtocolLimits limits;
-  limits.imagePatchPixels = core.imagePatchPixels;
-  limits.imageRowSeparators = ResidentModel::imageRowSeparators;
-  limits.maxPromptTokens = limits.maxLogicalOutputTokens = context;
-  NativeRuntime loop(config.nativeLoop, cache, *target, transport.outputSink(), limits);
-  MemoryControl control(governor, backend, loop);
-  loop.serveStatus([&] {
-    const bool healthy = backend.healthy();
-    const model::NemoAneStatus ns = target->aneStatus();
-    const AneFfnSnapshot aneSnap{
-        ns.active ? (ns.stopped ? AneFfnSnapshot::State::Stopped : AneFfnSnapshot::State::Split)
-                  : AneFfnSnapshot::State::Off,
-        ns.reason, 0.0, ns.minimumRows, ns.commands, ns.evaluations, ns.milliseconds};
-    return runtimeStatusJson({.engine = loop.statusSnapshot(),
-                              .resourceWait = loop.resourceWaitSnapshot(),
-                              .weights = loop.weightsSnapshot(),
-                              .metrics = loop.metricsSnapshot(),
-                              .telemetry = target->telemetry(),
-                              .metalMemory = backend.memoryStats(),
-                              .metalHealthy = healthy,
-                              .metalFailureReason = healthy ? std::string{} : backend.unhealthyReason(),
-                              .pipelinesCreatedWhileServing = backend.pipelinesCreatedWhileServing(),
-                              .memoryGovernor = governor.snapshot(),
-                              .aneFfn = aneSnap,
-                              .thermalState = queryThermalState(),
-                              .loopMaxTickMilliseconds = transport.maxTickMilliseconds(),
-                              .streamedExperts = target->expertStoreStats()});
-  });
-  backend.beginServing();
-  transport.setControlHandler([&] { return control.run(resources.memoryPressure()); });
-  loop.announceReady({.maxConcurrentRequests = lanes, .maxContextTokens = context, .vision = core.maxImagePatches != 0,
-                      .vocabularySize = core.vocabularySize, .stopTokens = {2}, .maskRows = 1});
-  const auto exit = transport.run(loop);
-  if (!loop.engineHealthy()) writeStderrLine("error: " + loop.engineFailure());
-  if (!backend.healthy()) _exit(static_cast<int>(exit));
-  backend.stop();
-  return static_cast<int>(exit);
+  return runResident(config, transport, backend, governor, *target);
 }
 
 // The transport opens before the command line is read, so that every failure before Ready reaches the server.
@@ -431,7 +465,8 @@ int serveNative(int argc, char **argv) {
       config.resources.cancelled = [&] { return transport.shutdownRequested(); };
       if (arguments.preventIdleSleep)
         config.nativeLoop.holdingRequests = [&](bool held) { idleSleep.hold(held); };
-      if (arguments.residentTarget) return serveResident(std::move(config), transport);
+      if (arguments.residentTarget || arguments.paddleOcr)
+        return serveResident(std::move(config), transport, arguments.paddleOcr);
       try {
         runtime = engine::ServingRuntime::start(std::move(config), transport.outputSink(),
                                                 [&transport] { return transport.maxTickMilliseconds(); });

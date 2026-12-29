@@ -24,6 +24,7 @@ struct NativeArguments final {
   // ~/Library/Caches/Splash/prefix-cache.
   RuntimeResourcesConfig resources{.cacheDisk = {.automatic = true}};
   bool residentTarget = false;
+  bool paddleOcr = false;
   // Zero for auto.
   uint32_t maxContext = 0;
   SchedulerConfig scheduling;

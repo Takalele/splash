@@ -1,8 +1,6 @@
 """Prepare PDF pages as text and images for the existing vision prompt path."""
 
-import base64
 import hashlib
-import io
 import math
 import threading
 from collections import deque
@@ -11,7 +9,7 @@ from contextlib import closing, nullcontext
 from dataclasses import dataclass
 
 from .errors import APIError, remaining_request_time
-from .images import base64_limit, decode_base64
+from .images import base64_limit, decode_base64, png_url
 from .lru import LRUCache
 
 MAX_REQUEST_DOCUMENT_BYTES = 64 * 1024 * 1024
@@ -114,10 +112,7 @@ def _drawn(document, budget):
 
 
 def _encoded(text, image):
-    buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
-    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-    return Page(text, "data:image/png;base64," + encoded)
+    return Page(text, png_url(image))
 
 
 def _encoded_pages(document, budget):
@@ -244,17 +239,18 @@ def document_parts(block):
     return parts
 
 
-def pdf_content(encoded, *, budget):
+def pdf_content(encoded, *, budget, include_text=True):
     parts = []
     for page in _pages(encoded, budget):
-        parts.append({"type": "text", "text": page.text})
+        if include_text:
+            parts.append({"type": "text", "text": page.text})
         parts.append({"type": "image_url", "image_url": {"url": page.image_url}})
     return parts
 
 
-def render_files(messages, *, deadline, without_slot):
-    """Canonical `messages`, each file part replaced by its PDF's pages as text and
-    image parts, all under one request budget."""
+def render_files(messages, *, deadline, without_slot, include_text=True):
+    """Each PDF's page images and, unless the model itself is reading the page,
+    extracted text. All files share one request budget."""
     budget = DocumentBudget(deadline=deadline, without_slot=without_slot)
     rendered = []
     for message in messages:
@@ -265,7 +261,13 @@ def render_files(messages, *, deadline, without_slot):
             parts = []
             for part in content:
                 if part["type"] == "file":
-                    parts.extend(pdf_content(part["file"]["file_data"], budget=budget))
+                    parts.extend(
+                        pdf_content(
+                            part["file"]["file_data"],
+                            budget=budget,
+                            include_text=include_text,
+                        )
+                    )
                 else:
                     parts.append(part)
             message = {**message, "content": parts}

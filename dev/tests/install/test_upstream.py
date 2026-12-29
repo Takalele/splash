@@ -60,6 +60,7 @@ from dev.tests.installer_fixtures import (
     missing_revision,
     mlx_shards,
     mlx_target,
+    paddleocr_target,
     pin_owners,
     pins,
     prepared_towers,
@@ -364,7 +365,7 @@ class UpstreamTest(unittest.TestCase):
         ]
         self.assertEqual(
             [f.name for f in families.FAMILIES if f.draft_repo is None],
-            ["NemoChonk-Nano-95B-A7B-Resident"],
+            ["NemoChonk-Nano-95B-A7B-Resident", "PaddleOCR-VL-1.8"],
         )
         # The drafts a family named before are no family's now.
         repos += [repo for family in families.FAMILIES for repo in family.former_drafts]
@@ -504,6 +505,41 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(set(draft_record["sources"]), {"target", "draft"})
         self.assertTrue((with_draft.link / "draft/model.safetensors").is_file())
 
+    def test_paddleocr_installs_only_its_data_and_reuses_the_snapshot(self):
+        repo = "PaddlePaddle/PaddleOCR-VL-1.8"
+        fake = FakeHub(self, self.cache)
+        fake.publish(repo, "a" * 40, paddleocr_target)
+        chosen = selection(self.root, repo, language_only=False)
+        self.prepare(chosen)
+        record = assembly.verify(chosen.link, full=True)
+        self.assertEqual(record["family"], "PaddleOCR-VL-1.8")
+        self.assertEqual(record["sources"], {"target": {"repo": repo, "revision": "a" * 40}})
+        self.assertEqual(fake.requests, [(repo, None)])
+        self.assertEqual(fake.range_reads, [f"{repo}/model.safetensors"])
+        self.assertCountEqual(fake.downloads, [f"{repo}/{name}" for name in (
+            "config.json", "model.safetensors", "preprocessor_config.json",
+            "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
+        )])
+        fake.downloads.clear()
+        fake.range_reads.clear()
+        self.assertIn("already installed", self.prepare(chosen)[0])
+        self.assertEqual((fake.downloads, fake.range_reads), ([], []))
+        self.refuses(
+            "does not accept a draft",
+            selection(self.root, repo, language_only=False, draft_model="other/draft"),
+        )
+        self.assertNotIn(("other/draft", None), fake.requests)
+
+    def test_paddleocr_checks_vision_weights_before_download(self):
+        repo = "someone/local-name"
+        fake = FakeHub(self, self.cache)
+        missing = "mlp_AR.linear_2.weight"
+        fake.publish(repo, "a" * 40, lambda p: paddleocr_target(p, omit=missing))
+        chosen = selection(self.root, repo, language_only=False)
+        self.refuses(re.escape(missing), chosen)
+        self.assertNotIn(f"{repo}/model.safetensors", fake.downloads)
+        self.assertFalse(chosen.link.exists())
+
     def test_a_former_draft_stands_in_until_a_start_reaches_the_hub(self):
         """A start pinned to a target commit never asks for the draft again."""
         fake = FakeHub(self, self.cache)
@@ -626,7 +662,16 @@ class UpstreamTest(unittest.TestCase):
     def test_family_is_identified_by_architecture_not_name(self):
         # The engine's model-check, with and without the draft.
         for family in families.FAMILIES:
-            if family.draft_repo is None:
+            if family.name == families.PADDLEOCR_VL:
+                target = paddleocr_target(self.root / "ocr")
+                self.assertIs(
+                    upstream.check_model(
+                        "mlx-affine", "safetensors", target / "config.json", headers=target
+                    ),
+                    family,
+                )
+                continue
+            if family.name == families.RESIDENT_NANO:
                 target = self.root / family.name
                 target.mkdir()
                 config = target / "params.json"

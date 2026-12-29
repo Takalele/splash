@@ -18,7 +18,13 @@ from . import protocol as wire
 from . import request_fields
 from . import videos as video_input
 from .backend import Job, ReasoningRequest
-from .chat_format import REASONING_EFFORTS, TEKKEN, known_effort, named_effort
+from .chat_format import (
+    PADDLEOCR,
+    REASONING_EFFORTS,
+    TEKKEN,
+    known_effort,
+    named_effort,
+)
 from .chat_messages import (
     media_urls,
     normalize_messages,
@@ -34,7 +40,8 @@ from .chat_templates import (
     template_options,
 )
 from .diagnostics import print_status
-from .documents import render_files
+from .document_parsing import DocumentParser
+from .documents import MAX_PAGES, render_files
 from .errors import (
     APIError,
     ContextLengthError,
@@ -169,6 +176,23 @@ def _head_tokens(messages, tools, tokens, openings):
     return 0 if end >= len(tokens) else end
 
 
+def _spotting_images(messages):
+    """Image indices whose user turn requests PaddleOCR's higher resolution."""
+    spotting = set()
+    index = 0
+    for message in messages:
+        parts = message["content"]
+        if message["role"] != "user" or not isinstance(parts, list):
+            continue
+        start = index
+        index += sum(part["type"] == "image_url" for part in parts)
+        if index != start and "".join(
+            part["text"] for part in parts if part["type"] == "text"
+        ) == "Spotting:":
+            spotting.update(range(start, index))
+    return spotting
+
+
 @dataclass(kw_only=True)
 class RenderedPrompt:
     text: str
@@ -185,6 +209,7 @@ class RenderedPrompt:
     video_positions: list[int]
     # None without a generation prompt.
     turn: OpenTurn | None
+    spotting: set[int] | tuple = ()
 
 
 @dataclass(frozen=True)
@@ -216,6 +241,7 @@ class Frontend:
         response_store,
         max_image_pixels=image_input.MAX_PIXELS,
         image_format=image_input.QWEN_IMAGES,
+        doc_layout=None,
         video_format=None,
         engine_binary=None,
         served_model_names=(),
@@ -296,6 +322,7 @@ class Frontend:
         self.request_timeout = request_timeout
         self.constraint_factory = constraint_factory
         self.images = image_input.ImageCache(image_format.prepare, max_image_pixels)
+        self.document_parser = DocumentParser(doc_layout) if doc_layout else None
         # None where the model takes no video.
         if video_format is not None and chat_format.video_pad is None:
             raise ValueError("a format that takes video has a video placeholder")
@@ -389,7 +416,7 @@ class Frontend:
         status["latency"] = self.latencies.snapshot()
         return status
 
-    def _prepare_images(self, messages, deadline, *, check_context=True):
+    def _prepare_images(self, messages, deadline, *, check_context=True, spotting=()):
         """Describe the images in the order the template renders them; their pixels are fetched later, on demand."""
         urls = media_urls(messages, "image_url")
         if len(urls) > wire.MAX_IMAGE_SPANS:
@@ -400,7 +427,11 @@ class Frontend:
             # Decoding an image is slow, so check the deadline before each.
             remaining_request_time(deadline)
             try:
-                image = self.images.describe(url)
+                image = (
+                    self.images.describe(url, spotting=True)
+                    if len(described) in spotting
+                    else self.images.describe(url)
+                )
             except image_input.ImageError as error:
                 raise APIError(400, str(error)) from error
             tokens += image.tokens
@@ -442,10 +473,10 @@ class Frontend:
             prepared.append(video)
         return prepared
 
-    def _image_pixels(self, urls, index):
+    def _image_pixels(self, urls, index, spotting):
         """An image's pixels, which the engine asks for; decoded again if the cache dropped them."""
         try:
-            return self.images.prepare(urls[index]).pixels
+            return self.images.prepare(urls[index], spotting=index in spotting).pixels
         except image_input.ImageError as error:
             raise APIError(400, str(error)) from error
 
@@ -549,10 +580,10 @@ class Frontend:
         expanded.extend(prompt_tokens[cursor:])
         return expanded, tuple(spans), tuple(sources)
 
-    def _span_pixels(self, urls, videos, sources, span):
+    def _span_pixels(self, urls, videos, sources, spotting, span):
         source = sources[span]
         if len(source) == 1:
-            return self._image_pixels(urls, source[0])
+            return self._image_pixels(urls, source[0], spotting)
         try:
             return videos.pixels(*source)
         except video_input.VideoError as error:
@@ -811,6 +842,30 @@ class Frontend:
                 video=self.videos is not None,
             )
         )
+        if self.chat_format == PADDLEOCR:
+            if (
+                body.get("tools")
+                or leading
+                or later
+                or any(
+                    message["role"] == "tool" or message.get("tool_calls")
+                    for message in messages
+                )
+            ):
+                raise APIError(400, "PaddleOCR-VL does not support tools")
+            if (
+                enable_thinking
+                or preserve_thinking
+                or reasoning_effort not in (None, "none")
+                or template_effort not in (None, "none", "off")
+                or body.get("thinking_token_budget") not in (None, -1, 0)
+                or any(message.get("reasoning_content") for message in messages)
+            ):
+                raise APIError(400, "PaddleOCR-VL does not support thinking")
+            if template_kwargs.keys() - {"reasoning_effort"}:
+                raise APIError(
+                    400, "PaddleOCR-VL does not accept custom template variables"
+                )
         # All declarations share one name space; a later tool replaces an earlier one of the same name.
         lists, tool_policy = normalize_tools(
             body.get("tools"),
@@ -856,12 +911,20 @@ class Frontend:
             body.get("response_format")
         )
         # Render PDFs only after every check: a render can hold the only PDF worker for a long time.
-        messages = render_files(messages, deadline=deadline, without_slot=without_slot)
+        messages = render_files(
+            messages,
+            deadline=deadline,
+            without_slot=without_slot,
+            include_text=self.chat_format != PADDLEOCR,
+        )
         if self.chat_format == TEKKEN:
             # The resident encoder merges declarations at the head and orders
             # results by call. Prepare their pixels in that same order.
             messages = results_by_call([m for m in messages if "tools" not in m])
-        elif self.chat_format.call_syntax.arguments != "object":
+        elif (
+            self.chat_format.call_syntax
+            and self.chat_format.call_syntax.arguments != "object"
+        ):
             messages = template_messages(messages)
         return Prompt(
             messages=messages,
@@ -1034,8 +1097,9 @@ class Frontend:
         if preserve_effort:
             options["reasoning_effort"] = effective_effort
         with self.latencies.measure("images"):
+            spotting = _spotting_images(messages) if self.chat_format == PADDLEOCR else ()
             images = self._prepare_images(
-                messages, deadline, check_context=check_context
+                messages, deadline, check_context=check_context, spotting=spotting
             )
             videos = self._prepare_videos(
                 messages,
@@ -1112,6 +1176,7 @@ class Frontend:
             tokens=tokens,
             images=images,
             image_urls=media_urls(messages, "image_url"),
+            spotting=spotting,
             image_positions=positions,
             thinking=thinking,
             generation_prompt_tokens=generation_prompt_tokens,
@@ -1122,6 +1187,49 @@ class Frontend:
             video_positions=video_positions if decode_videos else [],
             turn=turn,
         )
+
+    def document_pages(self, body, deadline):
+        """Validate the Chat request once and render only the current user turn."""
+        self._chat_options(body, "stop")
+        if body.get("stop") or body.get("ignore_eos") or body.get("return_progress"):
+            raise APIError(
+                400, "document tasks do not support stop, ignore_eos or return_progress"
+            )
+        field = (
+            "max_completion_tokens" if "max_completion_tokens" in body else "max_tokens"
+        )
+        budget = self._output_budget(body.get(field), (), field)
+        with self.preparation(deadline) as without_slot:
+            prompt = self._prepare_prompt(
+                {**body, "messages": body["messages"][-1:]},
+                None,
+                deadline=deadline,
+                without_slot=without_slot,
+            )
+        if prompt.constrained:
+            raise APIError(400, "document tasks do not support constrained output")
+        urls = media_urls(prompt.messages, "image_url")
+        if not 1 <= len(urls) <= MAX_PAGES:
+            raise APIError(
+                400, f"document tasks require 1 to {MAX_PAGES} images or PDF pages"
+            )
+        return urls, budget
+
+    def _chat_options(self, body, stop_field):
+        options = self._generation_options(body, stop_field)
+        n = body.get("n", 1)
+        logprobs = body.get("logprobs")
+        if (
+            not isinstance(n, int)
+            or isinstance(n, bool)
+            or n != 1
+            or (logprobs is not None and (not isinstance(logprobs, bool) or logprobs))
+            or body.get("top_logprobs") is not None
+        ):
+            raise APIError(
+                400, "n, logprobs and top_logprobs are not currently supported"
+            )
+        return options
 
     def chat_job(
         self,
@@ -1136,19 +1244,7 @@ class Frontend:
     ):
         """The generation job of a Chat body, prepared under the caller's preparation slot."""
         # Check cheap fields before the prompt, which may render documents.
-        options = self._generation_options(body, stop_field)
-        n = body.get("n", 1)
-        logprobs = body.get("logprobs")
-        if (
-            not isinstance(n, int)
-            or isinstance(n, bool)
-            or n != 1
-            or (logprobs is not None and (not isinstance(logprobs, bool) or logprobs))
-            or body.get("top_logprobs") is not None
-        ):
-            raise APIError(
-                400, "n, logprobs and top_logprobs are not currently supported"
-            )
+        options = self._chat_options(body, stop_field)
         prompt = self._prepare_prompt(
             body, responses_tools, deadline=deadline, without_slot=without_slot
         )
@@ -1282,6 +1378,7 @@ class Frontend:
                         self.videos, rendered.video_urls, rendered.videos, deadline
                     ),
                     sources,
+                    rendered.spotting,
                 )
                 if image_spans
                 else None

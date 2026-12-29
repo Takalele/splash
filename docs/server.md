@@ -154,6 +154,7 @@ Completion suggests commands, installed and suggested models
 | `--model-option` | None | Override a setting under `--switch-models` with `MODEL:OPTION=VALUE`; repeatable. |
 | `--model-dir` | None | Serve a local GGUF file, or a folder with a GGUF or MLX model, without the Hub. See [local model files](models.md#local-model-files). |
 | `--mmproj` | None | A local GGUF's vision projector; needs `--model-dir`. |
+| `--doc-layout` | None | Directory containing the official PP-DocLayoutV4 `inference.onnx` for [PaddleOCR-VL document parsing](models.md#paddleocr-vl-18). |
 | `--lora` | None | A folder with a PEFT LoRA adapter to apply to the model. See [LoRA adapters](models.md#lora-adapters). |
 | `--revision` | Default branch | The model's branch, tag or commit; a full commit stays fixed. See [revisions](#revisions). |
 | `--draft-model` | The family's own DFlash2 draft or resident NemoChonk's MTP | Another draft, a repository or a local folder. See [drafts](models.md#drafts). |
@@ -901,6 +902,10 @@ for a local GGUF/MLX model) in `--switch-config`, or pass `--models-dir PATH`
 on the command line. When downloading into a custom `--models-dir` (or a model's
 configured `"models-dir"`), Splash keeps the Hugging Face weight blobs inside
 `<models-dir>/.hub-cache` unless `HF_HUB_CACHE` or `HF_HOME` is already set.
+
+For a local GGUF with images, set `"mmproj": "/models/mmproj-BF16.gguf"`
+beside `"model-dir"` in that model's settings. Use absolute paths. Each model
+uses its own projector, including when switching to it after startup.
 
 A switch takes as long as a start of that model. While one is under way,
 `/status` answers `503` with `{"status": "switching", "model": ID}`, and the

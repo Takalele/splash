@@ -18,6 +18,7 @@ from dev.tests.installer_fixtures import (
     draft_dir,
     fixture,
     mlx_target,
+    paddleocr_target,
     tensor_table,
     vision_fixture,
     write_gguf,
@@ -147,6 +148,69 @@ class LocalServeTests(unittest.TestCase):
         self.assertEqual(record["sources"]["draft"]["repo"], str(draft))
         self.assertEqual(record["vision_format"], "none")
 
+    def test_switch_to_local_paddleocr_clears_inherited_text_options(self):
+        target = paddleocr_target(self.root / "OCR checkpoint")
+        config = self.root / "models.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "models": {
+                        "PaddlePaddle/PaddleOCR-VL-1.8": {
+                            "model-dir": str(target),
+                            "doc-layout": str(self.root / "Layout model"),
+                        }
+                    }
+                }
+            )
+        )
+        os.environ["SPLASH_THINKING_TOKEN_BUDGET"] = "2048"
+        args = launcher.parse_args(
+            [
+                "serve", "--model", "local/first", "--switch-models",
+                "--switch-config", str(config), "--kv-format", "nvfp4",
+                "--activations", "auto", "--weights", "auto", "--max-context", "512K",
+                "--max-concurrent-requests", "8", "--reasoning-effort", "high",
+                "--persistent-cache", "--cache-dir", str(self.root / "cache"),
+                "--expert-memory", "1G", "--disable-ane",
+            ]
+        )
+        overrides = router.ModelOverrides.load(args.model, config_path=config)
+        (installed,) = router.installed_models_in([], local_models=overrides.per_model_local_dir)
+        run = subprocess.Popen
+        started = []
+
+        def start(command, **options):
+            if "server.server" in command:
+                started.append((command, options["env"]))
+                return
+            return run(command, **options)
+
+        spawn = router._spawner(
+            args, overrides=overrides, family_report=router._family_report(),
+            cache_slots=lambda _: 2,
+        )
+        with mock.patch.object(subprocess, "Popen", start):
+            spawn(installed, "/tmp/model.sock", self.root / "record")
+        ((command, environment),) = started
+        self.assertNotIn("SPLASH_THINKING_TOKEN_BUDGET", environment)
+        with mock.patch.dict(os.environ, environment, clear=True):
+            served = api.parse_args(server_arguments(command))
+        self.assertEqual(assembly.verify(Path(served.model_root))["family"], "PaddleOCR-VL-1.8")
+        self.assertEqual(served.doc_layout, self.root / "Layout model")
+        self.assertEqual(served.max_concurrent_requests, 1)
+        self.assertEqual(served.max_context, 131072)
+        self.assertEqual(served.kv_format, "bf16")
+        self.assertEqual(served.activations, "bf16")
+        self.assertEqual(served.weights, "original")
+        self.assertIsNone(served.reasoning_effort)
+        self.assertIsNone(served.thinking_token_budget)
+        self.assertFalse(served.persistent_cache)
+        self.assertIsNone(served.cache_dir)
+        self.assertEqual(served.max_cache_disk, 0)
+        self.assertNotIn("--cache-model-slots", command)
+        self.assertNotIn("--disable-ane", command)
+        self.assertFalse(any(arg.startswith("--expert-memory=") for arg in command))
+
     def test_switch_config_prepares_the_first_local_edge0_without_dflash(self):
         target = mtp_pack(self.root / "edge0", native=True)
         config = self.root / "switch.json"
@@ -196,6 +260,37 @@ class LocalServeTests(unittest.TestCase):
         self.assertEqual(
             (prepared / "draft/dense.bin").readlink(), target / "mtp/dense.bin"
         )
+
+    def test_switch_uses_each_local_models_projector(self):
+        target = self.gguf()
+        first, second = [
+            write_gguf(self.root / f"{name} projector.gguf", vision_fixture(), [("v.patch_embd.weight", GGML["F32"])])
+            for name in ("first", "second")
+        ]
+        config = self.root / "models.json"
+        config.write_text(json.dumps({"models": {
+            "local/my-model": {"model-dir": str(target), "mmproj": str(first)},
+            "local/second": {"model-dir": str(target), "mmproj": str(second)},
+        }}))
+        options = ["--switch-models", "--switch-config", str(config)]
+        draft = draft_dir(self.root / "draft", MOE)
+        with self.prepared_towers():
+            result, execute = self.serve(target, "--draft-model", str(draft), *options)
+        self.assertIsNone(result)
+        prepared = Path(execute.call_args.args[2]["SPLASH_ROUTER_MODEL_DIR"])
+        self.assertEqual((prepared / assembly.GGUF_VISION).readlink(), first)
+        args = launcher.parse_args(["serve", "--model", "local/my-model", *options])
+        installed = router.Installed("local/second", target, local_source=True)
+        with mock.patch.object(launcher, "_prepare_local_model", return_value=prepared) as prepare, \
+             mock.patch.object(subprocess, "Popen"):
+            router._spawner(args)(installed, "/tmp/model.sock", self.root / "record")
+        self.assertEqual(Path(prepare.call_args.args[0].mmproj), second)
+
+    def test_switch_projector_requires_absolute_path_and_local_model(self):
+        with self.assertRaisesRegex(ValueError, "absolute"):
+            router.ModelOverrides.load("local/first", cli_options=["local/first:mmproj=relative.gguf"])
+        with self.assertRaisesRegex(ValueError, "requires model-dir"):
+            router.ModelOverrides.load("local/first", cli_options=["local/second:mmproj=/tmp/vision.gguf"])
 
     def test_local_gguf_filename_symlink_and_projector_are_preserved(self):
         blob = self.gguf().rename(self.root / "blob-digest")

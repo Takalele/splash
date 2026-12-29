@@ -14,6 +14,40 @@ ROOT = Path(__file__).resolve().parents[3]
 
 # The options of `splash serve` the models of each family cannot use.
 UNUSABLE = {
+    "PaddleOCR-VL-1.8": {
+        "--language-only",
+        "--edge0-draft",
+        "--expert-memory",
+        "--expert-file-cache",
+        "--expert-cache-bias",
+        "--max-cache-disk",
+        "--activations",
+        "--verify-rows",
+        "--chat-template-file",
+        "--persistent-cache",
+        "--cache-dir",
+        "--max-cache-disk-writes",
+        "--cache-history-spacing",
+        "--sparse-kv-memory",
+        "--state-format",
+        "--cached-states",
+        "--disable-ane",
+        "--ane-weights",
+        "--recalibrate-ane",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--loop-adapter",
+        "--moe-topk",
+        "--weights",
+        "--kv-format",
+        "--max-concurrent-requests",
+        "--reasoning-effort",
+        "--default-reasoning-effort",
+        "--cache-preserving-reasoning",
+        "--thinking-token-budget",
+        "--strict-thinking",
+        "--thinking-end-text",
+    },
     "NemoChonk-Nano-95B-A7B-Resident": {
         "--expert-cache-bias",
         "--max-cache-disk",
@@ -113,8 +147,13 @@ UNUSABLE = {
         "--moe-topk",
     },
 }
+for name, flags in UNUSABLE.items():
+    if name != "PaddleOCR-VL-1.8":
+        flags.add("--doc-layout")
+
 # The native window, and the most past it, with YaRN or as validated.
 CONTEXT = {
+    "PaddleOCR-VL-1.8": (131072, 131072),
     "NemoChonk-Nano-95B-A7B-Resident": (1048576, 1048576),
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
@@ -159,13 +198,18 @@ class OptionReportTests(unittest.TestCase):
             {name: family["activations"] for name, family in report.items()},
             {
                 name: "bf16"
-                if name in {"Inkling-2-Mini", "NemoChonk-Nano-95B-A7B-Resident"}
+                if name in {
+                    "Inkling-2-Mini",
+                    "NemoChonk-Nano-95B-A7B-Resident",
+                    "PaddleOCR-VL-1.8",
+                }
                 else "auto"
                 for name in UNUSABLE
             },
         )
         # The app offers each 4-bit KV format only to its own family.
         formats = {name: ["int8", "bf16"] for name in UNUSABLE}
+        formats["PaddleOCR-VL-1.8"] = ["bf16"]
         formats["Qwen4-35B-A3B"].append("nvfp4")
         formats["Muse-Glimmer-1.5-30B"].append("q4_gs32_zpf16")
         formats["NemoChonk-Nano-95B-A7B-Resident"].append("q4_gs32_zpf16")
@@ -174,6 +218,10 @@ class OptionReportTests(unittest.TestCase):
             formats,
         )
         # The sampling a request gets, which the app's fields show.
+        self.assertEqual(
+            report["PaddleOCR-VL-1.8"]["sampling"],
+            {"temperature": 0.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0},
+        )
         self.assertEqual(
             report["Inkling-2-Mini"]["sampling"],
             {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0},

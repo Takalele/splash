@@ -340,6 +340,11 @@ OPTIONS = {
         {"256M": 256 * 1024**2, "1G": 1024**3},
         ("auto", "0", "-1G", "bad", str(2**64)),
     ),
+    "--doc-layout": values(
+        "--doc-layout",
+        {"/models/layout": Path("/models/layout"), "~/layout": Path.home() / "layout"},
+        ("", " "),
+    ),
     "--max-image-pixels": values(
         "--max-image-pixels",
         {str(images.MIN_PIXELS): images.MIN_PIXELS, "1048576": 1048576},

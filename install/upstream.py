@@ -16,7 +16,13 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from server.images import PIXTRAL_MEAN, PIXTRAL_SIDE, PIXTRAL_STD
+from server.images import (
+    PADDLEOCR_MAX_PIXELS,
+    PADDLEOCR_MIN_PIXELS,
+    PIXTRAL_MEAN,
+    PIXTRAL_SIDE,
+    PIXTRAL_STD,
+)
 
 from . import assembly, edge0, families, gguf, hub, models
 
@@ -612,7 +618,7 @@ def prepared_tower(target, paths, scratch, text):
         or target.format == "mistral"
         or (
             target.format == "mlx-affine"
-            and target.family.name == families.RESIDENT_NANO
+            and target.family.name in (families.RESIDENT_NANO, families.PADDLEOCR_VL)
         )
     ):
         return target
@@ -930,6 +936,22 @@ def mlx_target(repo, language_only, scratch):
             missing.append(" or ".join(PROCESSOR_FILES))
         refuse(models.ModelError, missing)
     config = repo.file("config.json")
+    if models.read_json(config).get("model_type") == "paddleocr_vl":
+        if language_only:
+            raise models.ModelError(
+                f"{families.PADDLEOCR_VL} requires vision; omit --language-only"
+            )
+        if missing := sorted(set(assembly.PADDLEOCR_FILES.values()) - repo.files):
+            refuse(models.ModelError, missing)
+        # One header describes both the decoder and the vision tower. No separate
+        # projector, text-only inspection, or draft is needed.
+        headers = safetensors_headers(repo, ["model.safetensors"], scratch)
+        family = check_model("mlx-affine", "safetensors", config, headers=headers)
+        _validate_processor(_image_processor(repo, family), family)
+        files = assembly.PADDLEOCR_FILES | {
+            "tokenizer/" + n: n for n in TOKENIZER_FILES if n in repo.files
+        }
+        return Target("mlx-affine", "safetensors", config, headers, family, files)
     checked = _model_check("mlx-affine", "none", config, None, None)
     family = families.named(checked["family"])
     if tiktoken and family.tokenizer_release is None:
@@ -1205,7 +1227,19 @@ def _validate_processor(config, family):
         "image_mean": [0.5, 0.5, 0.5],
         "image_std": [0.5, 0.5, 0.5],
     }
-    if family.image_format.temporal_patch > 1:
+    if family.image_format.name == "paddleocr":
+        expected.update(
+            temporal_patch_size=family.image_format.temporal_patch,
+            min_pixels=PADDLEOCR_MIN_PIXELS,
+            max_pixels=PADDLEOCR_MAX_PIXELS,
+            resample=3,
+            rescale_factor=1 / 255,
+            do_convert_rgb=True,
+            do_resize=True,
+            do_rescale=True,
+            do_normalize=True,
+        )
+    elif family.image_format.temporal_patch > 1:
         expected["temporal_patch_size"] = family.image_format.temporal_patch
     elif "temporal_patch_size" in config:
         raise models.ModelError("unsupported vision preprocessing configuration")
@@ -1589,9 +1623,12 @@ def _install(
         vision = "disabled" if target.vision_format == "none" else "enabled"
         if target.vision_note:
             vision += f" ({target.vision_note})"
+        predictor = draft.name if draft else "built in"
+        if target.family.name == families.PADDLEOCR_VL:
+            predictor = "disabled"
         print(
             f"Installing {selection.model} as {target.family.name} ({target.format}); "
-            f"draft {draft.name if draft else 'built in'}; vision {vision}.",
+            f"draft {predictor}; vision {vision}.",
             flush=True,
         )
         downloaded = repo.download(names)
@@ -1735,6 +1772,19 @@ def _reasoning(family, files):
 OPTION_KEYS = {"quantizable_weights", "reasoning"}
 
 
+def _record_options(record, files):
+    # PaddleOCR has fixed BF16 weights. Its single model-check includes vision;
+    # the text-only check for the --weights menu does not apply.
+    if record["family"] == families.PADDLEOCR_VL:
+        from server.chat_templates import NO_REASONING
+
+        return {"quantizable_weights": False, "reasoning": dict(NO_REASONING)}
+    return {
+        "quantizable_weights": _weights_auto_changes(record["target_format"], files),
+        "reasoning": _reasoning(record["family"], files),
+    }
+
+
 def _lacks_options(record):
     """Whether record lacks OPTION_KEYS or, as 1.9.2's, its reasoning's `off`. Every
     caller asks here: a record written again starts the persistent cache empty."""
@@ -1758,12 +1808,7 @@ def bring_records_current(models_root, first=None):
 
     def options(installed):
         files = {name: Path(e["path"]) for name, e in installed["files"].items()}
-        return {
-            "quantizable_weights": _weights_auto_changes(
-                installed["target_format"], files
-            ),
-            "reasoning": _reasoning(installed["family"], files),
-        }
+        return _record_options(installed, files)
 
     for link, installed in stale:
         with suppress(models.ModelError, OSError):
@@ -1848,10 +1893,7 @@ def publish(
             )
             files = files | derived
             records |= _file_records(previous, derived.values())
-        record["quantizable_weights"] = _weights_auto_changes(
-            record["target_format"], files
-        )
-        record["reasoning"] = _reasoning(record["family"], files)
+        record.update(_record_options(record, files))
         record["files"] = {name: records[path] for name, path in sorted(files.items())}
         # Pinned before it is published. A server that holds the replaced assembly keeps
         # that one's snapshots pinned in its own name until it goes.
@@ -1941,6 +1983,8 @@ def _resolve_draft(family, selection, installed, target):
         selection.draft_model or selection.draft_revision
     ):
         return None
+    if family.name == families.PADDLEOCR_VL:
+        raise models.ModelError(f"{family.name} does not accept a draft")
     if family.draft_repo is None and not selection.draft_model:
         raise models.ModelError(
             "--draft-revision requires --draft-model for a model with its own predictor"

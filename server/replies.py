@@ -59,7 +59,8 @@ class GeneratedTurns:
         # The last use of the file failed, so it lacks turns that it should hold.
         self.failed = False
         self.lock = threading.Lock()
-        if chat_format is None:
+        self.call_id = None
+        if chat_format is None or chat_format.call_syntax is None:
             return
         self.backend = tokenizer.backend_tokenizer
         self.names = {token_id: text for text, token_id in added.items()}

@@ -36,7 +36,15 @@ from dev.tests.server.test_partial_tool_output import (
 from install import assembly, paths
 from install.models import ModelError
 from server import chat_templates, images, serve_options
-from server.chat_format import FLINT, INKLING2, NEMOCHONK, QWEN, TEKKEN, ChatFormat
+from server.chat_format import (
+    FLINT,
+    INKLING2,
+    NEMOCHONK,
+    PADDLEOCR,
+    QWEN,
+    TEKKEN,
+    ChatFormat,
+)
 from server.chat_templates import template_options
 from server.dialects import scoring
 from server.errors import APIError
@@ -358,7 +366,8 @@ def served():
             bos_token="<s>",
             eos_token="</s>",
         ),
-        *installations()[0],
+        # Only formats that support the tool-call and reasoning histories below.
+        *(f for f in installations()[0] if f.chat_format.call_syntax is not None),
     )
 
 
@@ -450,6 +459,22 @@ def texts(before="", after=""):
 
 
 class QuotedTokenTests(unittest.TestCase):
+    def test_paddleocr_controls_are_quoted(self):
+        for family in installations()[0]:
+            if family.chat_format != PADDLEOCR:
+                continue
+            with self.subTest(family.name):
+                # Digits are both ordinary pieces and added tokens. Every other
+                # added token a user spells must remain ordinary text.
+                controls = {t: i for t, i in family.added.items() if not t.isdecimal()}
+                text = "123 " + " ".join(controls)
+                tokens = family.tokens({"messages": [{"role": "user", "content": text}]})
+                self.assertEqual(
+                    set(tokens).intersection(controls.values()),
+                    {controls["<|begin_of_sentence|>"]},
+                )
+                self.assertIn(text, family.decode(tokens))
+
     def test_tekken_controls_are_quoted(self):
         from server.tekken import Tekken
 

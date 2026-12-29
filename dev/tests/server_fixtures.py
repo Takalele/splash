@@ -41,7 +41,7 @@ from server import frontend as request_frontend
 from server import protocol as wire
 from server import runtime as engine_runtime
 from server import server as api
-from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN
+from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, PADDLEOCR, QWEN
 from server.chat_templates import ChatTemplates
 from server.dialects import responses as responses_dialect
 from server.lru import LRUCache
@@ -60,6 +60,7 @@ ENGINE_TOKENS = {
     FLINT: (150_144, (150_001, 150_003, 150_005, 150_018)),
     INKLING2: (201_024, (200_006,)),
     MUSE_GLIMMER: (202_048, (200_001, 200_008)),
+    PADDLEOCR: (103_424, (2,)),
 }
 
 
@@ -1034,6 +1035,7 @@ def main_args(**overrides):
         **{
             "model_root": "model",
             "model": "test-model",
+            "edge0_draft": serve_options.EDGE0_DRAFT.default(),
             "served_model_name": [],
             "announce_served_name": False,
             "reasoning_effort": None,
@@ -1066,6 +1068,7 @@ def main_args(**overrides):
             "loop_adapter": None,
             "verify_rows": "auto",
             "max_image_pixels": images.MAX_PIXELS,
+            "doc_layout": None,
             "request_timeout": None,
             "shutdown_timeout": serve_options.DEFAULT_SHUTDOWN_TIMEOUT,
             # The fewest a start admits beside the default lanes.

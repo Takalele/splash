@@ -48,6 +48,9 @@ POLL_SECONDS = 0.2
 # How long a server that was asked to stop has before it is killed: its
 # engine flushes the SSD cache as it stops.
 STOP_SECONDS = 60
+# The resident OCR decoder allocates its whole context at startup.
+PADDLEOCR_DEFAULT_CONTEXT = 8192
+PADDLEOCR_MAX_CONTEXT = 131072
 # The headers a proxy answers for itself rather than passing on (RFC 9110,
 # 7.6.1), and the length, which the router sets for the body it read.
 HOP_HEADERS = {
@@ -183,15 +186,19 @@ def _positive_int(value):
     return value if type(value) is int and value > 0 else None
 
 
-def _config_context(link):
-    """The native context window declared in an installed model's config.json,
-    if readable; else None."""
+def _config_context(link, configured=None):
+    """The requested or default window before a model's first start, including
+    local checkpoints for which the router has no family record yet."""
     try:
         config = json.loads((Path(link) / "config.json").read_text())
     except (OSError, ValueError, TypeError):
-        return None
+        return configured
     if not isinstance(config, dict):
-        return None
+        return configured
+    if config.get("model_type") == "paddleocr_vl":
+        return min(configured or PADDLEOCR_DEFAULT_CONTEXT, PADDLEOCR_MAX_CONTEXT)
+    if configured is not None:
+        return configured
     text = config.get("text_config")
     sources = (text, config) if isinstance(text, dict) else (config,)
     for source in sources:
@@ -288,7 +295,10 @@ _PER_MODEL_OPTIONS = {
 }
 
 
-_SPECIAL_MODEL_KEYS = frozenset({"models-dir", "model-dir"})
+# Projectors are consumed by local preparation, never forwarded to the native server.
+_PER_MODEL_OPTIONS["--mmproj"] = serve_options.ServeOption(
+    "--mmproj", "model", {"type": lambda path: str(_parse_path_value(path, "mmproj"))}
+)
 
 
 def _parse_path_value(value, key):
@@ -532,6 +542,13 @@ class ModelOverrides:
             per_model_local_dir[aliases.resolve(model_key) or model_key] = path
         for model_key, path in raw_cli_local_dir:
             per_model_local_dir[aliases.resolve(model_key) or model_key] = path
+        for model_id, values in merged.items():
+            if values.get("mmproj") is None:
+                continue
+            if model_id not in per_model_local_dir and model_id != default_model:
+                raise ValueError(f"{model_id}: mmproj requires model-dir")
+            if values.get("language_only"):
+                raise ValueError(f"{model_id}: mmproj cannot be used with language-only")
         all_dirs = tuple(
             dict.fromkeys((*top_models_dirs, *per_model_models_dir.values()))
         )
@@ -576,57 +593,36 @@ def _adapt_served_args(served, installed, family_info, overrides, family_name=No
     served.served_model_name = list(model_aliases)
     if not model_aliases:
         served.announce_served_name = False
-    # Resident targets enforce a fixed layout
-    # (server.serve_options.RESIDENT_OPTIONS) and at most 4 concurrent lanes;
-    # adapt inherited router flags automatically so switching works smoothly.
-    fam = families.named(family_name) if family_name else None
-    if fam is not None and fam.chat_format == families.TEKKEN:
-        adjusted = []
-        for flag, required in serve_options.RESIDENT_OPTIONS.items():
-            option = _OPTION_BY_FLAG.get(flag)
-            if option is None or not hasattr(served, option.dest):
-                continue
-            default = option.default()
-            current = getattr(served, option.dest)
-            if current not in (default, required):
-                target_val = default if required is None else required
-                setattr(served, option.dest, copy.copy(target_val))
-                adjusted.append(flag)
-        if adjusted:
-            diagnostics.print_line(
-                f"Note · {installed.model} is a resident target; "
-                f"adapted {', '.join(adjusted)}"
-            )
-        if getattr(served, "max_concurrent_requests", 1) > 4:
+    # Fixed layouts apply even if the native family report was unavailable.
+    family_info = family_info or {}
+    supported_kv = family_info.get("kv_formats") or ()
+    max_tokens = _positive_int(family_info.get("max_context_tokens"))
+    fixed = {}
+    if family_name == families.PADDLEOCR_VL:
+        fixed = serve_options.PADDLEOCR_OPTIONS
+        max_tokens = max_tokens or PADDLEOCR_MAX_CONTEXT
+    elif family_name == families.RESIDENT_NANO:
+        fixed = serve_options.RESIDENT_OPTIONS
+        supported_kv = supported_kv or ("int8", "bf16", "q4_gs32_zpf16")
+        if served.max_concurrent_requests > 4:
             diagnostics.print_line(
                 f"Note · {installed.model} caps --max-concurrent-requests to 4"
             )
             served.max_concurrent_requests = 4
-        supported_kv = (family_info or {}).get("kv_formats") or ("int8", "bf16", "q4_gs32_zpf16")
-        if (
-            getattr(served, "kv_format", None) is not None
-            and served.kv_format not in supported_kv
-        ):
-            fallback = "int8" if "int8" in supported_kv else supported_kv[0]
-            diagnostics.print_line(
-                f"Note · {installed.model} does not support --kv-format "
-                f"{served.kv_format}; using {fallback}"
-            )
-            served.kv_format = fallback
-        max_tokens = _positive_int(family_info.get("max_context_tokens")) if family_info else None
-        if (
-            max_tokens is not None
-            and getattr(served, "max_context", None) is not None
-            and served.max_context > max_tokens
-        ):
-            diagnostics.print_line(
-                f"Note · {installed.model} caps --max-context to {max_tokens}"
-            )
-            served.max_context = max_tokens
-        return
-    if not family_info:
-        return
-    supported_kv = family_info.get("kv_formats") or ()
+    adjusted = []
+    for flag, required in fixed.items():
+        option = _OPTION_BY_FLAG[flag]
+        default = option.default()
+        current = getattr(served, option.dest)
+        wanted = default if required is None else required
+        if current == wanted or (family_name == families.RESIDENT_NANO and current == default):
+            continue
+        setattr(served, option.dest, copy.copy(wanted))
+        adjusted.append(flag)
+    if adjusted:
+        diagnostics.print_line(
+            f"Note · {installed.model} is a resident target; adapted {', '.join(adjusted)}"
+        )
     if (
         supported_kv
         and getattr(served, "kv_format", None) is not None
@@ -639,6 +635,8 @@ def _adapt_served_args(served, installed, family_info, overrides, family_name=No
         )
         served.kv_format = fallback
     for flag in family_info.get("unusable") or ():
+        if flag in fixed:
+            continue
         option = _OPTION_BY_FLAG.get(flag)
         if option is None or not hasattr(served, option.dest):
             continue
@@ -648,7 +646,6 @@ def _adapt_served_args(served, installed, family_info, overrides, family_name=No
                 f"Note · {installed.model} does not use {flag}; using default"
             )
             setattr(served, option.dest, copy.copy(default))
-    max_tokens = _positive_int(family_info.get("max_context_tokens"))
     if (
         max_tokens is not None
         and getattr(served, "max_context", None) is not None
@@ -752,11 +749,11 @@ class Models:
             if "max_context" in per_model
             else self.max_context
         )
-        if configured is not None:
+        if configured is not None and not installed.local_source:
             info = self.family_info(installed) or {}
             cap = _positive_int(info.get("max_context_tokens"))
             return min(configured, cap) if cap is not None else configured
-        return _config_context(installed.link)
+        return _config_context(installed.link, configured)
 
     def announces_alias(self, installed):
         per_model = self.overrides.for_model(installed.model)
@@ -1435,6 +1432,8 @@ def _spawner(
                 served.edge0_draft = "dflash2"
         change_draft = installed.edge0_draft and served.edge0_draft != installed.edge0_draft
         if installed.local_source or (first and args.model_dir and change_draft):
+            if first:
+                served.mmproj = args.global_mmproj
             for prep_dest in ("draft_model", "mmproj", "lora", "language_only"):
                 if prep_dest in per_model:
                     setattr(served, prep_dest, copy.copy(per_model[prep_dest]))
@@ -1475,6 +1474,11 @@ def _spawner(
             family_name=family,
         )
         command, environment = launcher._server(served, link, record)
+        if family == families.PADDLEOCR_VL:
+            # The server also reads thinking options directly from its environment.
+            for flag in serve_options.PADDLEOCR_OPTIONS:
+                if key := _OPTION_BY_FLAG[flag].environment:
+                    environment.pop(key, None)
         if getattr(served, "persistent_cache", False) and cache_slots is not None:
             slots = cache_slots(installed)
             if slots > 1:
@@ -1622,6 +1626,7 @@ def route(args, first_link, record, *, spawn=None, catalog=None):
             if (
                 active.local_dir_for(first.model) == overrides.local_dir_for(first.model)
                 and active.models_dir_for(first.model) == overrides.models_dir_for(first.model)
+                and active.for_model(first.model).get("mmproj") == overrides.for_model(first.model).get("mmproj")
                 and (first.edge0_draft == desired or keep_source)
             ):
                 found[index] = first

@@ -241,7 +241,7 @@ class ChatFormat:
     stop_tokens: tuple[str, ...]
     think_open: str = THINK_START
     think_close: str = THINK_END
-    think_end_id: int
+    think_end_id: int | None
     # The tokens of think_open where the model opens its reasoning itself; none where
     # the generation prompt opens it, or where think_open holds text between its tags.
     think_start_ids: tuple[int, ...]
@@ -267,8 +267,8 @@ class ChatFormat:
     prompt_opens: str = ""
     # Whether a message closes only where another follows, as the stop token closes the last.
     stop_closes: bool = False
-    call_open_id: int
-    call_syntax: ToolCallSyntax
+    call_open_id: int | None
+    call_syntax: ToolCallSyntax | None
     # Whether clients keep only nine letters and digits of its calls' ids, which then begin
     # with the call's number in the turn.
     short_call_ids: bool = False
@@ -366,6 +366,8 @@ class ChatFormat:
         """The tags the server reads the model's output by. One that is a token of the tokenizer
         counts only where the model wrote that token: text that spells it is text."""
         syntax = self.call_syntax
+        if syntax is None:
+            return self.visible_tags
         tags = [
             self.think_open,
             self.think_close,
@@ -406,6 +408,48 @@ class ChatFormat:
     def budget_start_ids(self):
         """The tokens by which a thinking budget finds reasoning that the model opens itself."""
         return self.think_start_ids or self.think_header_ids
+
+
+# The processor writes the image's two delimiters. Its answer is plain text,
+# including the location and layout markers that transformers calls special.
+PADDLEOCR = ChatFormat(
+    stop_tokens=("</s>",),
+    think_open="",
+    think_close="",
+    think_end_id=None,
+    think_start_ids=(),
+    call_open_id=None,
+    call_syntax=None,
+    reasoning_switch=False,
+    calls_in_reasoning=False,
+    # The reference decodes with skip_special_tokens=False after removing EOS.
+    visible_tags=(
+        "<unk>",
+        "<s>",
+        "<|end_of_sentence|>",
+        "<|begin_of_sentence|>",
+        "<mask:1>",
+        "<mask:4>",
+        "<mask:5>",
+        "<mask:6>",
+        "<mask:7>",
+        "<|IMAGE_PLACEHOLDER|>",
+        "<|AUDIO_PLACEHOLDER|>",
+        "<|LOC_BEGIN|>",
+        "<|LOC_END|>",
+        "<|LOC_SEP|>",
+        "<|CROP_COL_SEP|>",
+        "<|CROP_ROW_SEP|>",
+        "<|IMAGE_SEP|>",
+        "<|image_pad|>",
+        "<|IMAGE_START|>",
+        "<|IMAGE_END|>",
+        "<|video_pad|>",
+    ),
+    message_boundary="</s>",
+    turn_openings=("User: ", "Assistant:\n"),
+    image_pad="<|IMAGE_PLACEHOLDER|>",
+)
 
 
 # The Qwen families'. The generation prompt opens the think block when the request thinks.

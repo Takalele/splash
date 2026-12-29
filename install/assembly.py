@@ -62,6 +62,16 @@ from . import edge0, families, gguf, hub, models
 COMPONENTS = "components-"
 GGUF_VISION = "vision/mmproj.gguf"
 GGUF_PREDICTOR = "predictor/mtp.gguf"
+# The image encoder, projector and decoder share one checkpoint, checked together.
+PADDLEOCR_FILES = {
+    "config.json": "config.json",
+    "target/model.safetensors": "model.safetensors",
+    "vision/preprocessor_config.json": "preprocessor_config.json",
+    "tokenizer/config.json": "config.json",
+    "tokenizer/tokenizer.json": "tokenizer.json",
+    "tokenizer/tokenizer_config.json": "tokenizer_config.json",
+    "tokenizer/chat_template.jinja": "chat_template.jinja",
+}
 LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
 TARGET_FORMATS = ("mlx-affine", "gguf", "mistral", "fv51")
 VISION_FORMATS = ("none", "safetensors", "gguf")
@@ -238,9 +248,18 @@ def current_file_record(entry):
 def _well_formed(record):
     gguf_target = record.get("target_format") == "gguf"
     family = families.named(families.recorded_name(record))
-    embedded_predictor = family is not None and family.draft_repo is None
+    draft_optional = family is not None and family.draft_repo is None
     sources = record.get("sources")
     files = record.get("files")
+    if family and family.name == families.PADDLEOCR_VL and not (
+        record.get("target_format") == "mlx-affine"
+        and record.get("vision_format") == "safetensors"
+        and isinstance(sources, dict)
+        and set(sources) == {"target"}
+        and isinstance(files, dict)
+        and PADDLEOCR_FILES.keys() <= files.keys()
+    ):
+        return False
     derived_tekken = (
         record.get("target_format") == "mlx-affine"
         and families.recorded_name(record) == families.RESIDENT_NANO
@@ -260,7 +279,7 @@ def _well_formed(record):
             and set(sources) == {"target"}
         ):
             return False
-        embedded_predictor = True
+        draft_optional = True
     return (
         set(record) - OPTIONAL_RECORD_KEYS
         == RECORD_KEYS | ({"metadata"} if has_metadata else set())
@@ -286,7 +305,7 @@ def _well_formed(record):
         and isinstance(sources, dict)
         and (
             set(sources) in ({"target"}, {"target", "draft"})
-            if embedded_predictor
+            if draft_optional
             else set(sources) - {"tokenizer"} == {"target", "draft"}
         )
         and all(

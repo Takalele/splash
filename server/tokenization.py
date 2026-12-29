@@ -32,10 +32,17 @@ def load_tokenizer(directory):
     must be off: it would replace the folder's own split pattern."""
     # Imported here because it is slow and the engine loads meanwhile.
     path = Path(directory)
-    if (
-        not (path / "tokenizer_config.json").exists()
-        and (path / "tokenizer.json").exists()
-    ):
+    config_path = path / "tokenizer_config.json"
+    if config_path.exists():
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        if config.get("processor_class") == "PaddleOCRVLProcessor":
+            # LlamaTokenizer would rewrite the serialized SentencePiece pipeline.
+            from transformers import PreTrainedTokenizerFast
+
+            return PreTrainedTokenizerFast.from_pretrained(
+                path, local_files_only=True, fix_mistral_regex=False
+            )
+    elif (path / "tokenizer.json").exists():
         from transformers import PreTrainedTokenizerFast
 
         kwargs = {}
@@ -101,6 +108,16 @@ def added_tokens(tokenizer):
             raise ValueError(
                 f"tokenizer must find the added token {text!r} as its literal text"
             )
+        # Paddle's ten decimal characters are ordinary pieces, also registered
+        # as non-special tokens to split numbers. A client must still write them.
+        if (
+            len(text) == 1
+            and backend.pre_tokenizer is None
+            and "0" <= text <= "9"
+            and not token.special
+            and backend.model.token_to_id(text) == token_id
+        ):
+            continue
         # The token's own text must not complete a token with the mark around it.
         if (
             len(text) < 2
@@ -125,7 +142,15 @@ def _encodes_segments_alone(backend):
     if type(backend.model).__name__ != "BPE" or backend.model.dropout:
         return False
     if backend.pre_tokenizer is None:
-        return False
+        # Paddle's SentencePiece BPE replaces each space, with no dummy prefix.
+        return backend.normalizer is not None and json.loads(
+            backend.normalizer.__getstate__()
+        ) == {
+            "type": "Sequence",
+            "normalizers": [
+                {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}
+            ],
+        }
     pre = json.loads(backend.pre_tokenizer.__getstate__())
     parts = pre["pretokenizers"] if pre.get("type") == "Sequence" else [pre]
     if [part.get("type") for part in parts] != ["Split"] * (len(parts) - 1) + [
@@ -171,7 +196,9 @@ _SEGMENT_END = re.compile(r"\w(?= )|\n(?=\w)")
 def _segmentable(backend, added):
     """Whether _SEGMENT_END cuts a text only where its tokens split anyway."""
     # added_tokens has checked the pipeline; a literal could still span a cut.
-    if not added or any(" " in t or "\n" in t for t in added):
+    if backend.pre_tokenizer is None or not added:
+        return False
+    if any(" " in t or "\n" in t for t in added):
         return False
     pre = json.loads(backend.pre_tokenizer.__getstate__())
     parts = pre.get("pretokenizers", ())
@@ -286,7 +313,17 @@ class PromptTokenizer:
             self._plain = Tokenizer(backend.model)
             if backend.normalizer is not None:
                 self._plain.normalizer = backend.normalizer
-            self._plain.pre_tokenizer = backend.pre_tokenizer
+            if backend.pre_tokenizer is not None:
+                self._plain.pre_tokenizer = backend.pre_tokenizer
+            else:
+                # Preserve the numeric splits even beside quoted control tokens.
+                self._plain.add_tokens(
+                    [
+                        token
+                        for token in backend.get_added_tokens_decoder().values()
+                        if token.content not in self.added
+                    ]
+                )
         self.entries = LRUCache(
             self.BUDGET_PROMPTS * max_context * self.BYTES_PER_TOKEN,
             self.LANE_PROMPTS * lanes,

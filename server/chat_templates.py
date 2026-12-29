@@ -14,7 +14,7 @@ from jinja2 import Environment, TemplateError, TemplateSyntaxError, meta, nodes
 from jinja2.ext import Extension
 from jinja2.lexer import Token
 
-from .chat_format import REASONING_EFFORTS, THINK_END, known_effort
+from .chat_format import PADDLEOCR, REASONING_EFFORTS, THINK_END, known_effort
 from .lru import LRUCache, memoized
 from .tokenization import load_tokenizer
 
@@ -146,10 +146,26 @@ def _least_effort(tokenizer, source):
     return _LEAST_EFFORTS.get(source)
 
 
+def _paddleocr_message(message):
+    """The processor gives the checkpoint's template lists of image and text parts."""
+    content = message.get("content", "")
+    if isinstance(content, str):
+        parts = [{"type": "text", "text": content}]
+    else:
+        parts = [
+            {"type": "image"} if part["type"] == "image_url" else part
+            for part in content
+        ]
+    return {"role": message["role"], "content": parts}
+
+
 def render_chat_template(tokenizer, messages, options, efforts=()):
     """Render as requests and the startup probe do, returning the prompt and
     the alias rendered in place of the effort, if any: the one of the model's own
     `efforts` (ChatFormat), or where it states none, what the template takes."""
+    if getattr(tokenizer, "image_token", None) == PADDLEOCR.image_pad:
+        parts = [_paddleocr_message(message) for message in messages]
+        return tokenizer.apply_chat_template(parts, **options), None
     effort = options.get("reasoning_effort")
     if (own := known_effort(effort, efforts)) != effort:
         options = {**options, "reasoning_effort": own}
@@ -214,10 +230,13 @@ class ChatTemplate:
     frames_text_parts: bool
     reads_response_format: bool
     needs_tool_call_id: bool
+    supports_tools: bool = True
 
     @property
     def later_tools(self):
         """IN_PLACE or TOP_LEVEL: where a later system message's tools render."""
+        if not self.supports_tools:
+            return UNSUPPORTED
         return TOP_LEVEL if self.declaring_source is None else IN_PLACE
 
     def accepts(self, messages):
@@ -287,7 +306,14 @@ class ChatTemplates:
         for source in named.values():
             if source not in prepared:
                 prepared[source] = _prepare(
-                    render, encode, source, opens_own_message, efforts
+                    render,
+                    encode,
+                    source,
+                    opens_own_message,
+                    efforts,
+                    supports_tools=(
+                        getattr(tokenizer, "image_token", None) != PADDLEOCR.image_pad
+                    ),
                 )
         self.templates = {name: prepared[source] for name, source in named.items()}
         if override is not None:
@@ -348,6 +374,7 @@ _DESCRIPTIONS = {
 _DECLARATIONS = {
     IN_PLACE: "declares later tools in place",
     TOP_LEVEL: "declares later tools with the top-level tools",
+    UNSUPPORTED: "does not support tools",
 }
 
 
@@ -399,7 +426,7 @@ def _require_generation_prompt(render, template):
     raise ChatTemplateError(f"the custom chat template serves no request: {reason}")
 
 
-def _prepare(render, encode, source, opens_own_message, efforts):
+def _prepare(render, encode, source, opens_own_message, efforts, *, supports_tools=True):
     original = _original(render, source)
     later_system = UNSUPPORTED
     if original == RENDERS:
@@ -431,10 +458,11 @@ def _prepare(render, encode, source, opens_own_message, efforts):
         *_reasoning(render, source, efforts),
         _thinking_end(render, source),
         _template_reads(source, "reasoning_effort"),
-        _declaring(render, source),
+        _declaring(render, source) if supports_tools else None,
         _frames_text_parts(render, source),
         _template_reads(source, "response_format"),
-        _needs_tool_call_id(render, source),
+        supports_tools and _needs_tool_call_id(render, source),
+        supports_tools,
     )
 
 

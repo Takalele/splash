@@ -36,7 +36,7 @@ from .backend import (
     ThinkingEndError,
     thinking_end_tokens,
 )
-from .chat_format import TEKKEN
+from .chat_format import PADDLEOCR, TEKKEN
 from .chat_templates import ChatTemplateError, ChatTemplates, read_template_file
 from .connections import ConnectionSlots, HttpAdmission, RequestBodyReservation
 from .constraints import (
@@ -68,6 +68,7 @@ from .images import (
     MAX_ASPECT,
     MAX_IMAGE_BYTES,
     MAX_SOURCE_PIXELS,
+    paddleocr_max_patches,
 )
 from .latency import RequestLatency
 from .metrics import prometheus_metrics
@@ -677,9 +678,12 @@ class FrontendHandler(BaseHTTPRequestHandler):
         """Reserve body budget for input that preparation adds, like stored history."""
         self._body_reservation.grow(size)
 
-    def _cancel_submitted(self):
-        if self._submitted is not None:
-            self.app.backend.cancel(self._submitted)
+    def _cancel_submitted(self, job=None):
+        # A document stream has no single job: cancel its current region.
+        if job is None:
+            job = self._submitted
+        if job is not None:
+            self.app.backend.cancel(job)
 
     def _post_tokenize(self, body, deadline):
         self.send_json(200, {"tokens": self.app.tokenize(body, deadline=deadline)})
@@ -915,9 +919,9 @@ class FrontendHandler(BaseHTTPRequestHandler):
         try:
             run()
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
-            self.app.backend.cancel(job)
+            self._cancel_submitted(job)
         except APIError as error:
-            self.app.backend.cancel(job)
+            self._cancel_submitted(job)
             if not self.response_started:
                 raise
             if error.status >= 500 and not error.logged:
@@ -928,7 +932,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 pass
             error.__traceback__ = None
         except BaseException as error:
-            self.app.backend.cancel(job)
+            self._cancel_submitted(job)
             if not self.response_started:
                 raise
             log_unexpected(error)
@@ -1332,19 +1336,24 @@ class OptionError(Exception):
     """An option the served model's family cannot follow."""
 
 
-def _resident_options(args):
+def _resident_options(args, *, paddleocr=False):
     """Match the fixed layout of the resident target before spawning it."""
-    if args.kv_format not in ("int8", "bf16", "q4_gs32_zpf16"):
+    if paddleocr:
+        options = serve_options.PADDLEOCR_OPTIONS
+        args.max_image_patches = paddleocr_max_patches(args.max_image_pixels)
+    else:
+        options = serve_options.RESIDENT_OPTIONS
+    if not paddleocr and args.kv_format not in ("int8", "bf16", "q4_gs32_zpf16"):
         raise OptionError(
             f"This model does not support --kv-format {args.kv_format} "
             "(use int8, bf16 or q4_gs32_zpf16)"
         )
     for option in serve_options.SERVE_OPTIONS:
-        if option.flag not in serve_options.RESIDENT_OPTIONS:
+        if option.flag not in options:
             continue
-        required = serve_options.RESIDENT_OPTIONS[option.flag]
+        required = options[option.flag]
         value = getattr(args, option.dest)
-        if value not in (option.default(), required):
+        if value not in (option.options.get("default"), required):
             if required is None:
                 raise OptionError(f"This model does not support {option.flag}")
             raise OptionError(f"This model requires {option.flag} {required}")
@@ -1433,8 +1442,15 @@ def main():
             )
         vocabulary = assembly.vocabulary(model_root)
         native_mistral = family.chat_format == TEKKEN
-        if native_mistral:
-            _resident_options(args)
+        if args.doc_layout is not None:
+            if family.chat_format != PADDLEOCR:
+                raise OptionError("--doc-layout requires PaddleOCR-VL-1.8")
+            if not (args.doc_layout / "inference.onnx").is_file():
+                raise OptionError(
+                    "--doc-layout must contain PP-DocLayoutV4 inference.onnx"
+                )
+        if native_mistral or family.chat_format == PADDLEOCR:
+            _resident_options(args, paddleocr=family.chat_format == PADDLEOCR)
         if args.loop_adapter is not None:
             named = args.loop_adapter
             args.loop_adapter = hub.loop_adapter_folder(named)
@@ -1553,6 +1569,7 @@ def main():
             sampling_defaults=_sampling_defaults(family, args),
             max_image_pixels=args.max_image_pixels,
             image_format=family.image_format,
+            doc_layout=args.doc_layout,
             video_format=video_format,
             engine_binary=args.binary,
             thinking_codec=ThinkingCodec(thinking_key),

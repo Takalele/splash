@@ -1,6 +1,7 @@
 #include "engine/NativeArguments.hpp"
 #include "Supervision.hpp"
 #include "model/ResidentNemoChonk.hpp"
+#include "model/PaddleDecoder.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -96,8 +97,16 @@ void requireModelRoot(std::string_view argument, NativeArguments &result) {
   if (error || !std::filesystem::is_directory(root, error))
     throw ModelRootError("MODEL_DIRECTORY must name an existing directory");
   result.residentTarget = model::NemoChonk::isResidentRoot(root);
+  const bool hasDraft = std::filesystem::is_directory(root / "draft", error);
+  if (!result.residentTarget && !hasDraft) {
+    try {
+      result.paddleOcr = model::isPaddleRoot(root);
+    } catch (const std::exception &exception) {
+      throw ModelRootError(exception.what());
+    }
+  }
   if (!std::filesystem::is_directory(root / "target", error) ||
-      (!result.residentTarget && !std::filesystem::is_directory(root / "draft", error)))
+      (!result.residentTarget && !result.paddleOcr && !hasDraft))
     throw ModelRootError("MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
 }
 
@@ -121,6 +130,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
   std::optional<bool> edge0Mtp;
+  bool explicitLanes = false, explicitKv = false;
   std::optional<std::filesystem::path> loopAdapter;
   uint32_t moeTopK = 0;
   int next = 5;
@@ -144,6 +154,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       const std::optional<kv::Format> format = kv::parseFormat(value);
       if (!format) throw UsageError("--kv-format requires " + kv::formatChoices());
       resources.kvFormat = *format;
+      explicitKv = true;
     } else if (option == "--edge0-draft") {
       edge0Mtp = isFirst("mtp", "dflash2");
     } else if (option == "--state-format") {
@@ -226,6 +237,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
           result.gpuSharePercent > 100)
         throw UsageError("--gpu-share requires a percent in [" + std::to_string(kLeastGpuSharePercent) + ", 100]");
     } else if (option == "--max-concurrent-requests") {
+      explicitLanes = true;
       if (!parsePositive(value, resources.lanes) || resources.lanes > model::ExecutionLimits::maximumBatchWidth)
         throw UsageError("--max-concurrent-requests requires an integer in [1, " +
                          std::to_string(model::ExecutionLimits::maximumBatchWidth) + "]");
@@ -252,7 +264,20 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-model-slots requires --persistent-cache");
   requireModelRoot(argv[2], result);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);
-  if (result.residentTarget) {
+  if (result.paddleOcr) {
+    using Ocr = model::PaddleDecoder;
+    if (loopAdapter || edge0Mtp || moeTopK || resources.expertCacheBias || !resources.persistentCacheKey.empty())
+      throw UsageError("PaddleOCR-VL runs without MoE, adapters, a draft or persistent cache");
+    if (explicitLanes && resources.lanes > Ocr::maximumLanes)
+      throw UsageError("PaddleOCR-VL requires --max-concurrent-requests 1");
+    if (explicitKv && resources.kvFormat != kv::Format::BFloat16)
+      throw UsageError("PaddleOCR-VL requires --kv-format bf16");
+    resources.lanes = Ocr::maximumLanes;
+    resources.kvFormat = kv::Format::BFloat16;
+    resources.maximumImagePatches = std::min(resources.maximumImagePatches, Ocr::maximumImagePatches);
+    if (result.maxContext > Ocr::maximumContext) throw UsageError("MAX_CONTEXT exceeds the target's native context");
+    if (!result.maxContext) result.maxContext = 8192;
+  } else if (result.residentTarget) {
     if (edge0Mtp) throw UsageError("--edge0-draft requires an Edge0 model");
     if (resources.expertCacheBias > 0) throw UsageError("this target does not support --expert-cache-bias");
     if (loopAdapter || !resources.persistentCacheKey.empty())

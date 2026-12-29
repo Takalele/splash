@@ -149,6 +149,8 @@ inspectSourceConfiguration(std::string_view targetFormat, std::string_view visio
                            const std::optional<std::filesystem::path> &draft,
                            std::optional<gguf::WeightModes> *weights = nullptr);
 
+[[nodiscard]] bool isPaddleRoot(const std::filesystem::path &root);
+
 // The vision-check command. Only whole files, not headers, show a weight that is not exactly a BF16.
 void checkVisionSource(std::string_view targetFormat, std::string_view visionFormat,
                        const std::filesystem::path &config, const std::filesystem::path &root,

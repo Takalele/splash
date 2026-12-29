@@ -796,12 +796,13 @@ def parse_args(argv=None):
     server = commands.add_parser(
         "serve",
         help="run the local server; Ctrl+C stops it",
-        description="Load an upstream or local model and its predictor, and serve in the foreground.",
+        description="Load an upstream or local model and serve in the foreground.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
             "  splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M\n"
-            "  splash serve --model unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M --max-context 128K\n\n"
+            "  splash serve --model unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M --max-context 128K\n"
+            "  splash serve --model PaddlePaddle/PaddleOCR-VL-1.8\n\n"
             "SIZE is bytes, or a number with K, M or G (1024-based), such as 28G.\n"
             "DURATION is seconds, or a number with s, m or h, such as 30m.\n\n"
             "After Ready, open http://127.0.0.1:PORT in a browser on this Mac, or\n"
@@ -826,7 +827,8 @@ def parse_args(argv=None):
         "--model-dir",
         type=_local_path,
         metavar="PATH",
-        help="prepare a local GGUF file or GGUF/MLX model directory without Hub access",
+        help="prepare a local GGUF file or GGUF, MLX or PaddleOCR-VL-1.8 model "
+        "directory without Hub access",
     )
     model.add_argument(
         "--mmproj",
@@ -977,6 +979,7 @@ def parse_args(argv=None):
         checked = args
         args.initial_models_dir = None
         args.global_edge0_draft = args.edge0_draft
+        args.global_mmproj = args.mmproj
         if args.switch_models:
             from . import router
 
@@ -995,9 +998,9 @@ def parse_args(argv=None):
             # A local path from the switch config has the same constraints as
             # --model-dir. A per-model root must not replace the global one.
             args.initial_models_dir = overrides.models_dir_for(args.model)
-            args.edge0_draft = overrides.for_model(args.model).get(
-                "edge0_draft", args.global_edge0_draft
-            )
+            initial = overrides.for_model(args.model)
+            args.edge0_draft = initial.get("edge0_draft", args.global_edge0_draft)
+            args.mmproj = initial.get("mmproj", args.global_mmproj)
             if args.model_dir is None:
                 args.model_dir = overrides.local_dir_for(args.model)
             if (

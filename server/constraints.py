@@ -6,7 +6,7 @@ from concurrent.futures import Future, wait
 from llguidance import LLMatcher, LLParserLimits, LLTokenizer
 from llguidance.numpy import allocate_token_bitmask, fill_next_token_bitmask
 
-from .chat_format import TEKKEN
+from .chat_format import PADDLEOCR, TEKKEN
 from .errors import APIError, ConstraintError
 from .lru import LRUCache
 from .protocol import NO_PARENT
@@ -144,12 +144,20 @@ def validate_tokenizer(tokenizer, chat_format):
     except ValueError as error:
         raise TokenizerContractError(str(error)) from None
     vocabulary = tokenizer.get_vocab()
-    expected = {
-        chat_format.think_close: (chat_format.think_end_id,),
-        chat_format.call_syntax.call_tag: (chat_format.call_open_id,),
-    }
-    if (name_close_id := chat_format.call_syntax.name_close_id) is not None:
-        expected[chat_format.call_syntax.name_close] = (name_close_id,)
+    if chat_format == PADDLEOCR:
+        expected = {
+            "<|begin_of_sentence|>": (100273,),
+            "<|IMAGE_START|>": (101305,),
+            chat_format.image_pad: (100295,),
+            "<|IMAGE_END|>": (101306,),
+        }
+    else:
+        expected = {
+            chat_format.think_close: (chat_format.think_end_id,),
+            chat_format.call_syntax.call_tag: (chat_format.call_open_id,),
+        }
+        if (name_close_id := chat_format.call_syntax.name_close_id) is not None:
+            expected[chat_format.call_syntax.name_close] = (name_close_id,)
     if chat_format.budget_start_ids:
         expected[chat_format.think_open] = chat_format.budget_start_ids
     for text, token_ids in expected.items():

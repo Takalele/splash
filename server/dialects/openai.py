@@ -1,15 +1,77 @@
 """OpenAI's Chat and text completions: their routes, answers and builders."""
 
+import secrets
+import time
 from functools import partial
 
 from .. import request_fields
+from ..chat_format import PADDLEOCR
+from ..document_parsing import document_task
 from ..errors import APIError, oldest_image_named
 from ..metrics import timings_dict, usage_dict
 
 
 def post_chat(exchange, body, deadline):
     with oldest_image_named(_image_paths(body)):
+        if exchange.app.chat_format == PADDLEOCR and (task := document_task(body)):
+            return _document(exchange, body, deadline, task)
         return _post(exchange, body, deadline, exchange.app.prepare, chat=True)
+
+
+def _document(exchange, body, deadline, task):
+    parser = exchange.app.document_parser
+    if parser is None:
+        raise APIError(400, f"{task} requires --doc-layout with PP-DocLayoutV4")
+    streamed, flags = request_fields.generation(body)
+    include_usage = _include_usage(body)
+    model = exchange.app.response_model
+    request_id, created = secrets.token_hex(16), int(time.time())
+    parse = partial(parser.parse, exchange, body, deadline, flags, task)
+    if not streamed:
+        parts = []
+        result = parse(parts.append, None)
+        message = {"role": "assistant", "content": "".join(parts)}
+        exchange.send_json(
+            200,
+            {
+                "id": f"chatcmpl-{request_id}",
+                "object": "chat.completion",
+                "created": created,
+                "model": model,
+                "usage": result.usage(),
+                "choices": [
+                    {"index": 0, "message": message, "finish_reason": result.reason}
+                ],
+            },
+        )
+        return
+
+    chunk = partial(stream_chunk, model, request_id, created)
+    started = False
+
+    def write(text):
+        nonlocal started
+        if not started:
+            exchange.start_event_stream()
+            exchange.sse(chunk({"role": "assistant", "content": ""}))
+            started = True
+        if text:
+            exchange.sse(chunk({"content": text}))
+
+    def run():
+        result = parse(write, exchange.sse_keepalive)
+        if not started:
+            write("")
+        exchange.sse(chunk({}, result.reason))
+        if include_usage:
+            exchange.sse(chunk({}, usage=result.usage()))
+        exchange.sse("[DONE]")
+
+    def send_error(error):
+        exchange.sse(exchange.errors.payload(error))
+        exchange.sse("[DONE]")
+
+    exchange.guarded_stream(None, run, send_error)
 
 
 def post_completion(exchange, body, deadline):

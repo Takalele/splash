@@ -46,6 +46,26 @@ from pathlib import Path
 # wrote; (handed over) or (fenced) where a kernel fences for the device.
 OWN: tuple[tuple[str, str, str], ...] = (
     (
+        "paddle_vision_residual",
+        "hidden",
+        "each group adds to its own patch, one vector per thread and iteration",
+    ),
+    (
+        "paddle_text_norm",
+        "hidden, projection",
+        "one group per token, each lane reads and replaces its own four channels",
+    ),
+    (
+        "paddle_text_up",
+        "gate",
+        "the first lane of each SIMD group updates one distinct gate column",
+    ),
+    (
+        "paddle_text_rope",
+        "qkv",
+        "each lane rotates its own query pair; the other groups only read the keys and values",
+    ),
+    (
         "edge0_pool",
         "down",
         "each token's groups partition its routes; each thread reduces one float4 into its first route",

@@ -515,6 +515,36 @@ void testARelaunchKeepsItsFirstEnginesMaxContext() {
           "a relaunch of a --max-context within the native window lost it, or was served with YaRN");
 }
 
+void testPaddleOcr() {
+  test::TemporaryDirectory root("splash-ocr-config");
+  std::filesystem::create_directory(root.path() / "target");
+  const std::string config = R"({
+    "model_type":"paddleocr_vl", "vocab_size":103424, "num_hidden_layers":18, "hidden_size":1024,
+    "num_attention_heads":16, "num_key_value_heads":2, "head_dim":128, "intermediate_size":3072,
+    "max_position_embeddings":131072, "image_token_id":100295, "vision_start_token_id":101305,
+    "vision_end_token_id":101306, "rope_theta":500000, "rms_norm_eps":1e-5, "tie_word_embeddings":false,
+    "use_bias":false, "rope_is_neox_style":true, "use_3d_rope":true, "hidden_act":"silu",
+    "rope_scaling":{"mrope_section":[16,24,24]}, "vision_config":{"num_hidden_layers":27, "hidden_size":1152,
+    "num_attention_heads":16, "intermediate_size":4304, "patch_size":14, "spatial_merge_size":2,
+    "num_channels":3, "image_size":384, "layer_norm_eps":1e-6, "hidden_act":"gelu_pytorch_tanh"}})";
+  const auto file = root.path() / "config.json";
+  test::writeFile(file, config);
+  const auto read = [&](std::vector<std::string> flags) {
+    flags.insert(flags.begin(), {"serve-native", root.path().string()});
+    return parseCommand(flags);
+  };
+  const auto ocr = read({"131072", "auto"});
+  require(ocr.paddleOcr && ocr.resources.kvFormat == kv::Format::BFloat16 && ocr.resources.lanes == 1,
+          "PaddleOCR without a draft must use the single-lane BF16 decoder");
+  rejects([&] { read({"131073", "auto"}); }, "native context", "oversized PaddleOCR context accepted");
+  rejects([&] { read({"auto", "auto", "--kv-format", "int8"}); }, "bf16", "unsupported KV format accepted");
+  rejects([&] { read({"auto", "auto", "--max-concurrent-requests", "2"}); }, "requires", "two OCR lanes accepted");
+  auto wrong = config;
+  wrong.replace(wrong.find("16,24,24"), 8, "24,16,24");
+  test::writeFile(file, wrong);
+  rejects([&] { read({"auto", "auto"}); }, "rotary sections", "a different OCR rotary layout was accepted");
+}
+
 int main(int argc, char **argv) {
   if (argc != 3) {
     std::cerr << "usage: " << argv[0] << " native_command_golden.txt MODEL_CONFIGS\n";
@@ -523,6 +553,7 @@ int main(int argc, char **argv) {
   modelConfigs = argv[2];
   try {
     testServerCommandLines(argv[1]);
+    testPaddleOcr();
     testNeuralEngine();
     testInt8Activations();
     testVerifyRows();

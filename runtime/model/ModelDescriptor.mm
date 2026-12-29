@@ -1,6 +1,8 @@
 #include "ModelDescriptor.hpp"
 #include "Fv51File.hpp"
 #include "ResidentNemoChonk.hpp"
+#include "PaddleDecoder.hpp"
+#include "PaddleWeights.hpp"
 #include "GgufImage.hpp"
 #include "GgufTarget.hpp"
 #include "SafetensorsImage.hpp"
@@ -1577,6 +1579,9 @@ std::vector<FamilyFacts> familyFacts() {
                      .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16",
                      .kvFormats = layout.kvFormats});
   });
+  facts.push_back({.family = PaddleDecoder::family, .contextTokens = PaddleDecoder::maximumContext,
+                   .maximumContextTokens = PaddleDecoder::maximumContext, .activations = "bf16",
+                   .kvFormats = kv::formatBit(kv::Format::BFloat16)});
   facts.push_back({.family = NemoChonk::family, .experts = true, .recurrentState = true,
                    .sparseKv = true, .denseFfn = true, .aneSplit = true, .contextTokens = NemoChonk::maximumContext,
                    .maximumContextTokens = NemoChonk::maximumContext, .activations = "bf16",
@@ -1720,7 +1725,38 @@ void validateNemochonkVisionConfig(NSDictionary *config) {
     throw std::invalid_argument("unsupported Pixtral vision_config");
 }
 
+void validatePaddle(NSDictionary *config) {
+  requireNumbers(config, "config", "PaddleOCR text",
+                 {{"vocab_size", PaddleDecoder::vocabulary}, {"num_hidden_layers", 18}, {"hidden_size", 1024},
+                  {"num_attention_heads", 16}, {"num_key_value_heads", 2}, {"head_dim", 128},
+                  {"intermediate_size", 3072}, {"max_position_embeddings", PaddleDecoder::maximumContext},
+                  {"image_token_id", PaddleDecoder::imageToken}, {"vision_start_token_id", 101305},
+                  {"vision_end_token_id", 101306}, {"rope_theta", 500000}, {"rms_norm_eps", 1e-5}});
+  requireBooleans(config, "PaddleOCR text", {{"tie_word_embeddings", false}, {"use_bias", false},
+                                             {"rope_is_neox_style", true}, {"use_3d_rope", true}});
+  NSDictionary *rope = requireObject(config, @"rope_scaling", "PaddleOCR rope_scaling");
+  if (![rope[@"mrope_section"] isEqual:@[@16, @24, @24]] || ![config[@"hidden_act"] isEqual:@"silu"])
+    throw std::invalid_argument("unsupported PaddleOCR rotary sections or text activation");
+  NSDictionary *vision = requireObject(config, @"vision_config", "PaddleOCR vision_config");
+  requireNumbers(vision, "config", "PaddleOCR vision",
+                 {{"num_hidden_layers", 27}, {"hidden_size", 1152}, {"num_attention_heads", 16},
+                  {"intermediate_size", 4304}, {"patch_size", PaddleDecoder::imagePatchPixels},
+                  {"spatial_merge_size", 2}, {"num_channels", 3}, {"image_size", 384}, {"layer_norm_eps", 1e-6}});
+  if (![vision[@"hidden_act"] isEqual:@"gelu_pytorch_tanh"])
+    throw std::invalid_argument("unsupported PaddleOCR vision activation");
+}
+
 } // namespace
+
+bool isPaddleRoot(const std::filesystem::path &root) {
+  @autoreleasepool {
+    if (!std::filesystem::is_regular_file(root / "config.json")) return false;
+    NSDictionary *config = readObject(root / "config.json", "upstream model config");
+    if (![config[@"model_type"] isEqual:@"paddleocr_vl"]) return false;
+    validatePaddle(config);
+    return true;
+  }
+}
 
 ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
   @autoreleasepool {
@@ -1771,6 +1807,13 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
       return NemoChonk::family;
     }
     NSDictionary *target = readObject(config, "upstream model config");
+    if ([target[@"model_type"] isEqual:@"paddleocr_vl"]) {
+      if (targetFormat != "mlx-affine" || visionFormat != "safetensors" || draft)
+        throw std::invalid_argument("PaddleOCR-VL requires a safetensors model with vision and no draft");
+      validatePaddle(target);
+      if (targetHeaders) PaddleWeights::inspect(*targetHeaders, SourceContents::Headers);
+      return PaddleDecoder::family;
+    }
     if (targetFormat == "gguf" && isNemochonkConfig(target)) {
       if (visionFormat != "none" && visionFormat != "gguf")
         throw std::invalid_argument("unsupported vision format for NemoChonk GGUF");
@@ -1832,6 +1875,13 @@ void checkVisionSource(std::string_view targetFormat, std::string_view visionFor
                        SourceContents contents) {
   @autoreleasepool {
     NSDictionary *parsed = readObject(config, "upstream model config");
+    if ([parsed[@"model_type"] isEqual:@"paddleocr_vl"]) {
+      if (targetFormat != "mlx-affine" || visionFormat != "safetensors")
+        throw std::invalid_argument("PaddleOCR-VL vision is part of the safetensors checkpoint");
+      validatePaddle(parsed);
+      PaddleWeights::inspect(root / "target", contents);
+      return;
+    }
     if (targetFormat == "gguf" && isNemochonkConfig(parsed)) {
       if (visionFormat != "gguf") throw std::invalid_argument("a vision check needs a GGUF vision source");
       validateNemochonkVisionConfig(parsed);

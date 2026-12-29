@@ -22,6 +22,11 @@ INKLING_PATCH = 20
 INKLING_FACTOR = INKLING_PATCH * MERGE
 MUSE_PATCH = 14
 MUSE_FACTOR = MUSE_PATCH * MERGE
+PADDLEOCR_PATCH = 14
+PADDLEOCR_FACTOR = PADDLEOCR_PATCH * MERGE
+PADDLEOCR_MIN_PIXELS = 112_896
+PADDLEOCR_MAX_PIXELS = 1_003_520
+PADDLEOCR_SPOTTING_PIXELS = 2048 * PADDLEOCR_FACTOR**2
 PIXTRAL_PATCH = 14
 PIXTRAL_FACTOR = PIXTRAL_PATCH * MERGE
 # The longer side of the largest image, a larger one's once it is resized.
@@ -139,27 +144,52 @@ def max_patches(max_pixels: int) -> int:
     return max_pixels // (PATCH * PATCH) // 4 * 4
 
 
-def smart_resize(height: int, width: int, max_pixels: int) -> tuple[int, int]:
+def smart_resize(
+    height: int, width: int, max_pixels: int, *, factor=FACTOR, min_pixels=MIN_PIXELS
+) -> tuple[int, int]:
     """Qwen2-VL's smart resize: merge-aligned sides within the pixel budget."""
     if max(height, width) / min(height, width) > MAX_ASPECT:
         raise ImageError(f"absolute aspect ratio must be at most {MAX_ASPECT}")
-    h_bar = round(height / FACTOR) * FACTOR
-    w_bar = round(width / FACTOR) * FACTOR
+    h_bar = round(height / factor) * factor
+    w_bar = round(width / factor) * factor
     if h_bar * w_bar > max_pixels:
         beta = math.sqrt((height * width) / max_pixels)
-        h_bar = max(FACTOR, math.floor(height / beta / FACTOR) * FACTOR)
-        w_bar = max(FACTOR, math.floor(width / beta / FACTOR) * FACTOR)
-    elif h_bar * w_bar < MIN_PIXELS:
-        beta = math.sqrt(MIN_PIXELS / (height * width))
-        h_bar = math.ceil(height * beta / FACTOR) * FACTOR
-        w_bar = math.ceil(width * beta / FACTOR) * FACTOR
+        h_bar = max(factor, math.floor(height / beta / factor) * factor)
+        w_bar = max(factor, math.floor(width / beta / factor) * factor)
+    elif h_bar * w_bar < min_pixels:
+        beta = math.sqrt(min_pixels / (height * width))
+        h_bar = math.ceil(height * beta / factor) * factor
+        w_bar = math.ceil(width * beta / factor) * factor
     # Upscaling to the minimum can overshoot a small cap, which takes precedence.
     while h_bar * w_bar > max_pixels:
-        if h_bar >= w_bar and h_bar > FACTOR:
-            h_bar -= FACTOR
+        if h_bar >= w_bar and h_bar > factor:
+            h_bar -= factor
         else:
-            w_bar -= FACTOR
+            w_bar -= factor
     return h_bar, w_bar
+
+
+def paddleocr_max_patches(max_pixels: int) -> int:
+    """The native allocation must also fit a Spotting: request."""
+    pixels = min(max_pixels, PADDLEOCR_SPOTTING_PIXELS)
+    return pixels // PADDLEOCR_FACTOR**2 * MERGE**2
+
+
+def paddleocr_size(height: int, width: int, max_pixels: int) -> tuple[int, int]:
+    """PaddleOCR scales a short side up to a token before smart resize."""
+    if height < PADDLEOCR_FACTOR:
+        width = round(width * PADDLEOCR_FACTOR / height)
+        height = PADDLEOCR_FACTOR
+    if width < PADDLEOCR_FACTOR:
+        height = round(height * PADDLEOCR_FACTOR / width)
+        width = PADDLEOCR_FACTOR
+    return smart_resize(
+        height,
+        width,
+        max_pixels,
+        factor=PADDLEOCR_FACTOR,
+        min_pixels=min(PADDLEOCR_MIN_PIXELS, max_pixels),
+    )
 
 
 # A marker that a length follows, or EOI; TEM, RSTn, SOI and reserved ones have none.
@@ -262,6 +292,26 @@ def _on_white(decoded):
     return image
 
 
+def document_image(url):
+    """Keep the upright page raster for region crops, before any tower resize."""
+    payload = decode_data_url(url)
+    try:
+        decoded, _ = _open(payload, lambda h, w: (h, w))
+        _upright(decoded)
+        return _on_white(decoded)
+    except ImageError:
+        raise
+    except Exception as error:
+        raise ImageError(UNPROCESSABLE) from error
+
+
+def png_url(image):
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    encoded = base64.b64encode(buffer.getbuffer()).decode("ascii")
+    return "data:image/png;base64," + encoded
+
+
 def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
     """Decode, convert to RGB, resize into the grid, and digest the pixels."""
     from PIL import Image
@@ -275,6 +325,34 @@ def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
     grid_height, grid_width = height // PATCH, width // PATCH
     digest_lo, digest_hi = digest(grid_height, grid_width, pixels)
     return PreparedImage(grid_height, grid_width, pixels, digest_lo, digest_hi)
+
+
+def prepare_paddleocr(
+    payload: bytes, max_pixels: int = MAX_PIXELS, *, spotting=False
+) -> PreparedImage:
+    """Full RGB raster; Spotting: doubles small images first, even before a downscale."""
+    from PIL import Image
+
+    limit = PADDLEOCR_SPOTTING_PIXELS if spotting else PADDLEOCR_MAX_PIXELS
+
+    def size(height, width):
+        if spotting and max(height, width) < 1500:
+            height, width = height * 2, width * 2
+        return paddleocr_size(height, width, min(limit, max_pixels))
+
+    with _decoding(payload, size) as (decoded, height, width, _):
+        image = decoded if decoded.mode == "RGB" else decoded.convert("RGB")
+        if spotting and max(image.size) < 1500:
+            image = image.resize(
+                (image.width * 2, image.height * 2), Image.Resampling.LANCZOS
+            )
+        if image.size != (width, height):
+            image = image.resize((width, height), Image.Resampling.BICUBIC)
+        pixels = image.tobytes()
+    rows, columns = height // PADDLEOCR_PATCH, width // PADDLEOCR_PATCH
+    return PreparedImage(
+        rows, columns, pixels, *digest(rows, columns, pixels), PADDLEOCR_PATCH
+    )
 
 
 def inkling_size(height: int, width: int, max_pixels: int) -> tuple[int, int]:
@@ -507,6 +585,7 @@ QWEN_IMAGES = ImageFormat("qwen", PATCH, prepare, temporal_patch=2)
 INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulted=True)
 MUSE_IMAGES = ImageFormat("muse", MUSE_PATCH, prepare_muse, temporal_patch=2)
 PIXTRAL_IMAGES = ImageFormat("pixtral", PIXTRAL_PATCH, prepare_pixtral)
+PADDLEOCR_IMAGES = ImageFormat("paddleocr", PADDLEOCR_PATCH, prepare_paddleocr)
 
 
 class ImageCache:
@@ -527,22 +606,29 @@ class ImageCache:
     def key(url: str) -> bytes:
         return hashlib.sha256(url.encode("utf-8", "surrogatepass")).digest()
 
-    def prepare(self, url: str, key=None) -> PreparedImage:
+    def prepare(self, url: str, key=None, *, spotting=False) -> PreparedImage:
         key = key or self.key(url)
+        if spotting:
+            key = (key, "spotting")
         with self._lock:
             prepared = self._entries.get(key)
-        prepared = prepared or self._prepare(decode_data_url(url), self._max_pixels)
+        if prepared is None:
+            payload = decode_data_url(url)
+            if spotting:
+                prepared = prepare_paddleocr(payload, self._max_pixels, spotting=True)
+            else:
+                prepared = self._prepare(payload, self._max_pixels)
         with self._lock:
             self._entries.put(key, prepared, len(prepared.pixels))
             self._descriptions.put(key, replace(prepared, pixels=b""), 1)
         return prepared
 
-    def describe(self, url: str) -> PreparedImage:
+    def describe(self, url: str, *, spotting=False) -> PreparedImage:
         """The prepared image without its pixels, which the cache remembers longer."""
         key = self.key(url)
         with self._lock:
-            described = self._descriptions.get(key)
-        return described or replace(self.prepare(url, key), pixels=b"")
+            described = self._descriptions.get((key, "spotting") if spotting else key)
+        return described or replace(self.prepare(url, key, spotting=spotting), pixels=b"")
 
     def stats(self) -> dict:
         with self._lock:

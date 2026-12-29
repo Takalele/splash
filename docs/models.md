@@ -11,6 +11,7 @@ the formats below:
 | Qwen3.8-27B | 256K, to 1,010,000 [with YaRN](server.md#memory-and-context) | Text, images |
 | Qwen3.8-Flash-Next | as Qwen3.8-27B | Text, images |
 | [Edge0 120B and 145B](#edge0) | 256K | Text, images |
+| [PaddleOCR-VL-1.8](#paddleocr-vl-18) | 128K | Document images |
 | Qwen3.6-35B-A3B | as Qwen3.8-27B | Text, images |
 | Qwen3.5-122B-A10B | as Qwen3.8-27B | Text, images |
 | Muse Glimmer 1.5 | 1,048,576 tokens | Text, images, video |
@@ -128,6 +129,49 @@ precision](server.md#activation-precision)) where Mistral serves 8-bit inputs to
 attention, the FFNs and the experts, of these in the IQ1 formats, IQ2_XXS, IQ3_XXS and
 IQ3_S. The delta products and the projections around the experts stay in BF16, as
 Mistral's.
+
+### PaddleOCR-VL-1.8
+
+Splash runs the [0.9B recognition model](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8)
+on Metal from its original BF16 checkpoint. It needs no draft, separate image
+projector, remote Python code or external OCR service.
+
+```bash
+splash serve --model PaddlePaddle/PaddleOCR-VL-1.8 \
+  --model-dir /models/PaddleOCR-VL-1.8 --kv-format bf16 --max-concurrent-requests 1
+```
+
+Attach the image to a user message and use `OCR:` as the text. For an isolated
+table, formula, chart or seal, use `Table Recognition:`, `Formula Recognition:`,
+`Chart Recognition:` or `Seal Recognition:`. `Spotting:` requests text locations.
+Each recognition starts a fresh sequence; the engine does not reuse cached prefixes.
+
+For full pages, add the official [PP-DocLayoutV4 ONNX export](https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_onnx):
+
+```bash
+hf download PaddlePaddle/PP-DocLayoutV4_onnx inference.onnx \
+  --revision beb3488e0d7f3a3610d5dc9c2277de8fbdf40d1c --local-dir /models/PP-DocLayoutV4
+```
+
+Add `--doc-layout /models/PP-DocLayoutV4` to the serve command or set
+`"doc-layout": "/models/PP-DocLayoutV4"` on the router's PaddleOCR profile.
+Splash verifies this export on first use and runs it locally on the CPU with
+ONNX Runtime. No layout weights are downloaded by the server.
+
+In Chat Completions, attach images or PDFs and send one text part:
+
+- `Document:` returns Markdown in predicted reading order, with headings,
+  tables, formulas and `---` between pages. Splash rectifies detected regions
+  and recognizes each on Metal with the corresponding task. Photos are skipped.
+- `Layout:` returns a JSON string containing `pages`. Each page has `page`,
+  `width`, `height` and `regions` in reading order. Each region has `order`,
+  `label`, `score` and `quad` (four pixel pairs on the upright page). Page and
+  order numbers start at one. This task does not run text recognition.
+
+Both modes read only the last user turn, up to 64 pages, without PDF text layers.
+`max_tokens` or `max_completion_tokens` limits generated OCR tokens across all
+regions, not layout metadata or Markdown formatting. Streaming emits completed
+blocks. The individual recognition prompts above bypass layout detection.
 
 ### Edge0
 

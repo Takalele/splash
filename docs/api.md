@@ -530,7 +530,9 @@ a GGUF without a projector, or a source whose tower Splash does not load
 
 - An image is resized to at most `--max-image-pixels`; what a model makes of it is
   under [vision](models.md#vision). A PDF page becomes its text and an image of at
-  most 1,048,576 pixels. A video is read at two frames a second, at most 600.
+  most 1,048,576 pixels. [PaddleOCR-VL](models.md#paddleocr-vl-18) reads only the
+  page image; `Document:` and `Layout:` in Chat Completions use PP-DocLayoutV4
+  when configured. A video is read at two frames a second, at most 600.
 - A damaged or unknown image, or a JPEG past its scans, returns 400 `Could not
   process image`; one past its pixels, `source image exceeds the pixel limit`; a
   video Splash cannot take, `video could not be decoded:` and the reason. A

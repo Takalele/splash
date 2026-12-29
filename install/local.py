@@ -59,12 +59,12 @@ def prepare_local_model(
     edge0_draft="dflash2",
     models_dir=paths.MODELS,
 ):
-    """Prepare the target and its predictor for the server, and return
+    """Prepare the target and its predictor, if any, for the server, and return
     the directory the server loads, an absolute pathlib.Path.
 
     target: a GGUF file, any part of a split GGUF naming all of them, which
-    lie beside it; or a directory whose root holds an MLX model (config.json,
-    tokenizer files and a safetensors checkpoint) or else GGUF targets of
+    lie beside it; or a directory whose root holds an MLX or PaddleOCR-VL-1.8
+    model (config.json, tokenizer files and a safetensors checkpoint) or GGUF targets of
     one name, the name's whole file before its split parts, beside any
     vision projector named mmproj. An Edge0 directory holds model.json,
     model-skeleton.gguf and its embedding and expert files.
@@ -75,7 +75,7 @@ def prepare_local_model(
     branch, as `hf download REPO` and `splash serve` record it; where the
     cache lacks it, a draft the family named before that the cache holds
     (Qwen4-35B-A3B's RadixArk/Qwen4-35B-A3B-Dflash2), which a printed line
-    names.
+    names. PaddleOCR-VL-1.8 requires its image processor and takes no draft.
     mmproj: a GGUF target's vision projector, a GGUF file, with which it
     serves images; a GGUF target serves text only without one, as one of a
     family without a vision tower (Flint) always does. An MLX target's
@@ -157,6 +157,10 @@ def _prepare_paths(target, draft, mmproj, lora, language_only, models_dir, edge0
                 source, inspected.tokenizer, lambda: _release(inspected.tokenizer)
             )
         repo = None
+        if inspected.family.name == families.PADDLEOCR_VL and (draft or lora):
+            raise ModelError(
+                f"{inspected.family.name} does not accept a draft or LoRA adapter"
+            )
         if inspected.family.draft_repo is None:
             if lora:
                 raise ModelError("a model with its own predictor takes no LoRA adapter")
@@ -237,6 +241,8 @@ def _from_installation(args):
     if (args.edge0_draft == "mtp") != edge0.uses_mtp(record["files"]):
         raise ModelError(f"installed draft does not match --edge0-draft {args.edge0_draft}")
     family = families.named(record["family"])
+    if record["family"] == families.PADDLEOCR_VL:
+        raise ModelError(f"{record['family']} does not accept a draft or LoRA adapter")
     if (
         record["target_format"] == "mistral"
         or (family is not None and family.draft_repo is None)

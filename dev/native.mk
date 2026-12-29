@@ -14,7 +14,7 @@ CONTROL_PLANE_TESTS := kv-slot-format moe-formats ane-ffn-breaker engine-memory-
 CPU_TESTS := vision-preparation attention-sweep backend-benchmark decode-profile teacher-logits \
 	expert-chunk-layout expert-routing verify-budget lookup-proposals thinking legacy-weight-cache \
 	video-frames safetensors-checkpoint model-configuration family-values weight-source edge0-mtp-weights edge0-cache \
-	edge0-stream gguf-file gguf-reference \
+	edge0-stream ane-layer-queue paddle-weights paddle-positions gguf-file gguf-reference \
 	gguf-planner linear-plan operator-workspace ane-ffn-startup execution-plans kernel-selection \
 	model-execution-plans draft-vocabulary command-limits kv-page-cache draft-context-plan weight-residency \
 	runtime-bootstrap native-arguments runtime-metrics memory-governor q8-paged-kv $(CONTROL_PLANE_TESTS) \
@@ -134,6 +134,8 @@ $T/dense-linear $(LIB) unjudged
 $(METAL_TEST_ENV) $T/inkling-vision-metal $(LIB)
 $(METAL_TEST_ENV) $T/muse-glimmer-vision-metal $(LIB)
 $(METAL_TEST_ENV) $T/pixtral-vision-metal $(LIB)
+$(METAL_TEST_ENV) $T/paddle-vision-metal $(LIB)
+$(METAL_TEST_ENV) $T/paddle-text $(LIB)
 $(METAL_TEST_ENV) $T/muse-glimmer-image-rows $(LIB)
 $(METAL_TEST_ENV) $T/metal-backend $T/metal-backend.metallib
 $(METAL_TEST_ENV) $T/handoff $T/metal-backend.metallib
@@ -330,6 +332,10 @@ $T/dense-linear: dev/tests/engine/dense_linear_metal_test.mm $(LIB)
 $T/inkling-vision-metal: dev/tests/engine/inkling_vision_metal_test.mm $(LIB)
 $T/muse-glimmer-vision-metal: dev/tests/engine/muse_glimmer_vision_metal_test.mm $(LIB)
 $T/pixtral-vision-metal: dev/tests/engine/pixtral_vision_metal_test.mm $(LIB)
+$T/paddle-weights: dev/tests/engine/paddle_weights_test.cpp
+$T/paddle-positions: dev/tests/engine/paddle_positions_test.cpp
+$T/paddle-vision-metal: dev/tests/engine/paddle_vision_metal_test.mm $(LIB)
+$T/paddle-text: dev/tests/engine/paddle_text_metal_test.mm $(LIB)
 $T/metal-backend: dev/tests/engine/metal_backend_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT)
 $T/handoff: dev/tests/engine/handoff_test.mm
 $T/pressure-serving: dev/tests/engine/pressure_serving_test.mm dev/tests/engine/ProtocolPeer.cpp $(LIB)

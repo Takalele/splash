@@ -28,6 +28,7 @@ from dev.tests.installer_fixtures import (
     fixture,
     mlx_shards,
     mlx_target,
+    paddleocr_target,
     pins,
     prepared_towers,
     selection,
@@ -338,6 +339,48 @@ class LocalModelTest(unittest.TestCase):
             {"repo": own, "revision": DRAFT_COMMIT},
         )
         self.assertEqual(pins(self.cache), [DRAFT_COMMIT])
+
+    def test_paddleocr_links_the_shared_checkpoint_once_without_a_draft(self):
+        target = paddleocr_target(self.root / "local OCR")
+        prepared = self.prepare(target)
+        record = assembly.verify(prepared, full=True)
+        self.assertEqual(record["family"], "PaddleOCR-VL-1.8")
+        self.assertEqual(record["target_format"], "mlx-affine")
+        self.assertEqual(record["vision_format"], "safetensors")
+        self.assertEqual(set(record["sources"]), {"target"})
+        self.assertFalse(record["quantizable_weights"])
+        self.assertEqual(record["reasoning"]["efforts"], [])
+        self.assertEqual(assembly.vocabulary(prepared), 103424)
+        self.assertEqual(
+            [p for p in record["files"] if p.endswith(".safetensors")],
+            ["target/model.safetensors"],
+        )
+        for path in (
+            "target/model.safetensors", "vision/preprocessor_config.json",
+            "tokenizer/tokenizer_config.json", "tokenizer/tokenizer.json",
+            "tokenizer/chat_template.jinja",
+        ):
+            self.assertEqual((prepared / path).readlink(), target / Path(path).name)
+        with mock.patch.object(assembly, "_digest", side_effect=AssertionError("rehash")):
+            self.assertEqual(self.prepare(target), prepared)
+        del record["files"]["vision/preprocessor_config.json"]
+        (prepared / "model.json").write_bytes(models.json_bytes(record))
+        with self.assertRaisesRegex(models.ModelError, "invalid resolved model record"):
+            assembly.verify(prepared)
+
+    def test_paddleocr_requires_its_own_processor_and_no_draft(self):
+        target = paddleocr_target(self.root / "ocr")
+        with self.assertRaisesRegex(models.ModelError, "requires vision"):
+            self.prepare(target, language_only=True)
+        with self.assertRaisesRegex(models.ModelError, "does not accept a draft"):
+            self.prepare(target, draft=target)
+        processor = target / "preprocessor_config.json"
+        processor.write_bytes(models.json_bytes(models.read_json(processor) | {"patch_size": 16}))
+        with self.assertRaisesRegex(models.ModelError, "unsupported vision preprocessing"):
+            self.prepare(target)
+        processor.unlink()
+        with self.assertRaisesRegex(models.ModelError, "missing: preprocessor_config.json"):
+            self.prepare(target)
 
     def test_inkling_s_checkpoint_serves_its_tower_without_a_processor(self):
         # Its conversions save no processor, whose class then takes its defaults.

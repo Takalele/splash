@@ -159,6 +159,122 @@ def mlx_target(root, family, *, changes=None):
     return root
 
 
+def paddleocr_target(root, *, omit=None):
+    """The PaddleOCR-VL-1.8 release with header-only weights, no custom code needed."""
+    root.mkdir(parents=True, exist_ok=True)
+    config = {
+        "model_type": "paddleocr_vl",
+        "architectures": ["PaddleOCRVLForConditionalGeneration"],
+        "auto_map": {"AutoConfig": "configuration_paddleocr_vl.PaddleOCRVLConfig"},
+        "vocab_size": 103424,
+        "num_hidden_layers": 18,
+        "hidden_size": 1024,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+        "intermediate_size": 3072,
+        "max_position_embeddings": 131072,
+        "image_token_id": 100295,
+        "vision_start_token_id": 101305,
+        "vision_end_token_id": 101306,
+        "rope_theta": 500000,
+        "rms_norm_eps": 1e-5,
+        "tie_word_embeddings": False,
+        "use_bias": False,
+        "rope_is_neox_style": True,
+        "use_3d_rope": True,
+        "rope_scaling": {"mrope_section": [16, 24, 24], "rope_type": "default"},
+        "hidden_act": "silu",
+        "torch_dtype": "bfloat16",
+        "vision_config": {
+            "model_type": "paddleocr_vl",
+            "num_hidden_layers": 27,
+            "hidden_size": 1152,
+            "num_attention_heads": 16,
+            "intermediate_size": 4304,
+            "patch_size": 14,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+            "num_channels": 3,
+            "image_size": 384,
+            "layer_norm_eps": 1e-6,
+            "hidden_act": "gelu_pytorch_tanh",
+        },
+    }
+    processor = PROCESSOR | {
+        "patch_size": 14,
+        "temporal_patch_size": 1,
+        "min_pixels": 112896,
+        "max_pixels": 1003520,
+        "resample": 3,
+        "rescale_factor": 1 / 255,
+        "do_convert_rgb": True,
+        "do_resize": True,
+        "do_rescale": True,
+        "do_normalize": True,
+    }
+    (root / "config.json").write_text(json.dumps(config))
+    (root / "preprocessor_config.json").write_text(json.dumps(processor))
+    (root / "tokenizer.json").write_text("{}")
+    (root / "tokenizer_config.json").write_text('{"eos_token":"</s>"}')
+    (root / "chat_template.jinja").write_text("{{ messages }}")
+    (root / "configuration_paddleocr_vl.py").write_text("raise RuntimeError()")
+    shapes = {
+        "model.embed_tokens.weight": [103424, 1024],
+        "lm_head.weight": [103424, 1024],
+        "model.norm.weight": [1024],
+    }
+    for layer in range(18):
+        prefix = f"model.layers.{layer}."
+        for name, shape in {
+            "input_layernorm": [1024],
+            "post_attention_layernorm": [1024],
+            "self_attn.q_proj": [2048, 1024],
+            "self_attn.k_proj": [256, 1024],
+            "self_attn.v_proj": [256, 1024],
+            "self_attn.o_proj": [1024, 2048],
+            "mlp.gate_proj": [3072, 1024],
+            "mlp.up_proj": [3072, 1024],
+            "mlp.down_proj": [1024, 3072],
+        }.items():
+            shapes[prefix + name + ".weight"] = shape
+
+    def affine(name, *shape):
+        shapes[name + ".weight"] = list(shape)
+        shapes[name + ".bias"] = [shape[0]]
+
+    affine("mlp_AR.pre_norm", 1152)
+    affine("mlp_AR.linear_1", 4608, 4608)
+    affine("mlp_AR.linear_2", 1024, 4608)
+    tower = "visual.vision_model."
+    shapes[tower + "embeddings.packing_position_embedding.weight"] = [32768, 1152]
+    shapes[tower + "embeddings.position_embedding.weight"] = [729, 1152]
+    affine(tower + "embeddings.patch_embedding", 1152, 3, 14, 14)
+    for layer in range(27):
+        prefix = tower + f"encoder.layers.{layer}."
+        affine(prefix + "layer_norm1", 1152)
+        affine(prefix + "layer_norm2", 1152)
+        for projection in ("q", "k", "v", "out"):
+            affine(prefix + f"self_attn.{projection}_proj", 1152, 1152)
+        affine(prefix + "mlp.fc1", 4304, 1152)
+        affine(prefix + "mlp.fc2", 1152, 4304)
+    affine(tower + "post_layernorm", 1152)
+    shapes[tower + "head.probe"] = [1, 1, 1152]
+    shapes[tower + "head.attention.in_proj_bias"] = [3456]
+    shapes[tower + "head.attention.in_proj_weight"] = [3456, 1152]
+    affine(tower + "head.attention.out_proj", 1152, 1152)
+    affine(tower + "head.layernorm", 1152)
+    affine(tower + "head.mlp.fc1", 4304, 1152)
+    affine(tower + "head.mlp.fc2", 1152, 4304)
+    if omit:
+        del shapes[omit]
+    fixture_files.write_safetensors_header(
+        root / "model.safetensors",
+        {name: ("BF16", shape) for name, shape in shapes.items()},
+    )
+    return root
+
+
 def mlx_shards(root, family, shards, rest, tower=None):
     """family's MLX target split into `shards`, the other tensors in `rest`."""
     (root / "model.safetensors").unlink()
