@@ -1,3 +1,4 @@
+# Modified for activation steering. See NOTICE.
 XCRUN := xcrun
 CXX := $(XCRUN) -sdk macosx clang++
 METAL := $(XCRUN) -sdk macosx metal
@@ -291,6 +292,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/KvSlotFormat.cpp \
 	runtime/ops/RoPE.cpp \
 	runtime/ops/RowCopy.cpp \
+	runtime/ops/Steering.cpp \
 	runtime/ops/Sampling.cpp \
 	runtime/ops/SparseSelect.cpp \
 	runtime/ops/StateCodec.cpp \

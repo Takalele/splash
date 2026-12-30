@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 #include "Supervision.hpp"
@@ -134,6 +135,20 @@ struct AddressTable {
   bool writes = false;
 };
 
+// A kernel that owns one row per group may implement two physical widths
+// for the same reduction. The pipeline, not the device name, sets the limit.
+struct RowWidths {
+  uint16_t simd = 0;
+  uint16_t narrow = 0;
+  uint16_t wide = 0;
+
+  [[nodiscard]] constexpr uint32_t resolve(uint64_t requested, uint64_t executionWidth, uint64_t limit) const {
+    if (!simd || executionWidth != simd || (requested != narrow && requested != wide)) return 0;
+    if (requested <= limit) return static_cast<uint32_t>(requested);
+    return narrow <= limit ? narrow : 0;
+  }
+};
+
 struct ComputeDispatch {
   std::string pipelineName;
   InlineVector<BufferBinding, kInlineBufferBindings> buffers;
@@ -149,6 +164,7 @@ struct ComputeDispatch {
   bool beside = false;
   // In an encoder of its own kind (CommandGraph::apart).
   bool apart = false;
+  RowWidths rowWidths = {};
 };
 
 // On the host clock: from the end of the GPU work before the step to its start, its work, and to the next GPU start.
