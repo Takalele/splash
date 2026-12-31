@@ -11,6 +11,7 @@
 #include "ops/PageStorage.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/MoE.hpp"
+#include "ops/Steering.hpp"
 
 #include <array>
 #include <filesystem>
@@ -148,6 +149,7 @@ struct RuntimeContext final {
   // For the deferred weights, which the memory budget counts from the start; empty takes the state storage's.
   metal::AllocationAdmission admitDeferred{};
   ops::MoeRoutePruning expertPruning{};
+  ops::SteeringVector steering{};
 };
 
 // The key measured step costs are kept under: all they depend on.

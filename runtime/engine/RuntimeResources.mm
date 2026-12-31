@@ -463,6 +463,8 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
     canonical << "expert-pruning " << std::hexfloat << identity.expertPruning.topP << ' '
               << identity.expertPruning.minK << ' ' << identity.expertPruning.loopPassTopK << '\n';
   if (identity.moeTopK) canonical << "moe topk " << identity.moeTopK << '\n';
+  if (!identity.steeringSha256.empty() && identity.steeringScale != 0.0f)
+    canonical << "steering " << identity.steeringSha256 << ' ' << std::hexfloat << identity.steeringScale << '\n';
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
 
@@ -522,6 +524,16 @@ RuntimeResources::RuntimeResources(const RuntimeResourcesConfig &config, std::un
       kvFormat_(config.kvFormat), buildId_(config.buildId),
       cancelled_(config.cancelled), spillAlways_(config.kvSpillAlways), verifyRows_(config.verifyRows),
       expertPruning_(config.expertPruning) {
+  if (!config.steeringVector.empty()) {
+    steering_ = ops::Steering::loadVector(*backend_, config.steeringVector, model::targetGeometry(model_).hiddenSize,
+                                          config.steeringScale);
+    cacheIdentity_.steeringSha256 = steering_.sha256;
+    cacheIdentity_.steeringScale = steering_.scale;
+    logLine("Activation steering vector loaded: ", config.steeringVector.string(),
+            " (hidden ", steering_.hidden, ", layer ",
+            steering_.layer >= 0 ? std::to_string(steering_.layer) : "middle-third",
+            ", scale ", steering_.scale, ").");
+  }
   const EngineMemoryBreakdown &budget = memoryPlan_.breakdown();
   const KvSpillPlan &spill = budget.kvSpill;
   const kv::Layout &kvLayout = cacheIdentity_.kvLayout;
@@ -1147,6 +1159,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
               ", --expert-min-k ", config.expertPruning.minK,
               ", --loop-pass-top-k ", config.expertPruning.loopPassTopK, ".");
     }
+    if (!config.steeringVector.empty() && config.steeringScale != 0.0f) {
+      const auto loaded = ops::Steering::loadVector(*backend, config.steeringVector, files.geometry.hiddenSize,
+                                                    config.steeringScale);
+      cacheIdentity.steeringSha256 = loaded.sha256;
+      cacheIdentity.steeringScale = loaded.scale;
+    }
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }
@@ -1447,7 +1465,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           [key](std::string_view line) { ane::remember(key, line); },
           memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
           memoryPlan_.model().footprint.runtime.joinsExperts, memoryPlan_.model().footprint.runtime.overlapsChunks,
-          memoryGovernor_->unheldAdmission(), expertPruning_};
+          memoryGovernor_->unheldAdmission(), expertPruning_, steering_};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {

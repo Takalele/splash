@@ -5,6 +5,7 @@
 
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <optional>
@@ -249,6 +250,14 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--ane-weights") {
       resources.aneFfn.weights =
           isFirst("int8", "int4") ? ops::AneFfn::Precision::Int8 : ops::AneFfn::Precision::Int4;
+    } else if (option == "--steering-vector") {
+      resources.steeringVector = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--steering-scale") {
+      char *end = nullptr;
+      const float parsed = std::strtof(value.data(), &end);
+      if (!end || *end != '\0' || !std::isfinite(parsed))
+        throw UsageError("--steering-scale requires a finite number");
+      resources.steeringScale = parsed;
     } else if (option == "--activations") {
       resources.int8Activations = isFirst("auto", "bf16") ? ops::Int8Activations::On : ops::Int8Activations::Off;
     } else if (option == "--weights") {

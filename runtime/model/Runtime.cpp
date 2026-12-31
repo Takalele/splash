@@ -621,6 +621,7 @@ struct Runtime::Impl {
         aneFfn(value.aneFfn), aneMoe(value.aneMoe), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(limitsWith(aneFfn)) {
     targetModel->setExpertPruning(value.expertPruning);
+    if (value.steering.direction) targetModel->setSteering(value.steering);
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
       throw std::invalid_argument(

@@ -176,6 +176,12 @@ OPTIONS = {
     "--ane-weights": values(
         "--ane-weights", {"int8": "int8", "int4": "int4"}, ("", "fp16", "INT4", "q4")
     ),
+    "--steering-vector": values(
+        "--steering-vector", {"/tmp/refusal.bin": "/tmp/refusal.bin"}, ()
+    ),
+    "--steering-scale": values(
+        "--steering-scale", {"0.8": 0.8, "1.2": 1.2}, ("abc",)
+    ),
     "--activations": values(
         "--activations", {"auto": "auto", "bf16": "bf16"}, ("", "on", "off", "BF16")
     ),

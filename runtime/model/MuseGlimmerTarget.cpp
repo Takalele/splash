@@ -82,6 +82,10 @@ void MuseGlimmerTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const
 void MuseGlimmerTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t index) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   addReadRows(step, b.hidden[1], b.hidden[0]);
+  if (const ops::SteeringVector *v = steering();
+      v && ops::Steering::shouldSteerLayer(*v, index, geometry_.layers))
+    ops::Steering::apply(step.graph, b.hidden[0], *v, step.outputRows(),
+                         geometry_.residualElement() == ops::FloatOutput::Float32);
   addDraftCapture(step, index, b.hidden[0]);
 }
 

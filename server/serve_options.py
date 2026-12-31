@@ -1271,6 +1271,30 @@ SERVE_OPTIONS = (
         needs="ane_split",
     ),
     ServeOption(
+        "--steering-vector",
+        "requests",
+        dict(
+            default=None,
+            metavar="PATH",
+            help="path to a BF16 refusal/steering direction vector (raw BF16 "
+            "or SPLS-headered) applied in the residual stream on all model "
+            "formats including oQh v2 and Neutrino-2",
+        ),
+        engine=EngineArgument("--steering-vector"),
+    ),
+    ServeOption(
+        "--steering-scale",
+        "requests",
+        dict(
+            type=float,
+            default=1.0,
+            metavar="SCALE",
+            help="strength of --steering-vector orthogonal projection ablation "
+            "(default: 1.0)",
+        ),
+        engine=EngineArgument("--steering-scale"),
+    ),
+    ServeOption(
         "--activations",
         "requests",
         dict(

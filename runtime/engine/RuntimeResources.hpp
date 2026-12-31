@@ -74,6 +74,9 @@ struct RuntimeCacheIdentity {
   ops::MoeRoutePruning expertPruning{};
   // Zero for the trained route count.
   uint32_t moeTopK = 0;
+  // Non-empty when residual-stream steering/abliteration is active.
+  std::string steeringSha256;
+  float steeringScale = 0.0f;
 };
 
 [[nodiscard]] RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
@@ -154,6 +157,9 @@ struct RuntimeResourcesConfig {
   model::gguf::TokenWeights tokenWeights = model::gguf::TokenWeights::AsStored;
   // A benchmark reuses the first round's split, so that rounds repeat one another.
   AneFfnSetting aneFfn;
+  // Optional BF16 residual-stream steering/abliteration direction vector.
+  std::filesystem::path steeringVector;
+  float steeringScale = 1.0f;
   // The context the server's first engine served, which a relaunched engine should serve again; zero for a first start.
   uint32_t relaunchContext = 0;
   // Reads the current pressure level; Normal without it.
@@ -323,6 +329,7 @@ private:
   bool spillAlways_ = false;
   model::VerifyRows verifyRows_ = model::VerifyRows::Auto;
   ops::MoeRoutePruning expertPruning_{};
+  ops::SteeringVector steering_{};
   // Ends the persistent tier's probation after its time, unless the process stops first.
   std::thread probation_;
   std::mutex probationMutex_;

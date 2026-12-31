@@ -499,6 +499,10 @@ void Qwen4ExpTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t index) const
   if (!defersCombine(step, index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.ffnBranch, h.ffnWeights, hyperShape(geometry_),
                                      step.outputRows());
+  if (const ops::SteeringVector *v = steering();
+      v && ops::Steering::shouldSteerLayer(*v, index, static_cast<uint32_t>(applications_.size())))
+    ops::Steering::apply(step.graph, h.streams, *v, step.outputRows() * hyperShape(geometry_).streams,
+                         geometry_.hyperStreamElement == ops::FloatOutput::Float32);
   if (geometry_.edge0Mtp) {
     if (index + 1 != applications_.size()) return;
     const uint32_t width = geometry_.streamWidth();

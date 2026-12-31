@@ -716,8 +716,13 @@ private:
   }
   void addPrefillLayerEnd(PrefillStep &step, uint32_t index) const {
     const QwenTargetPrefillBuffers &b = step.buffers;
-    addReadRows(step, b.hidden[index & 1], b.hidden[(index & 1) ^ 1]);
-    addDraftCapture(step, index, b.hidden[(index & 1) ^ 1]);
+    const metal::MetalBuffer out = b.hidden[(index & 1) ^ 1];
+    addReadRows(step, b.hidden[index & 1], out);
+    if (const ops::SteeringVector *v = steering();
+        v && ops::Steering::shouldSteerLayer(*v, index, geometry_.layers))
+      ops::Steering::apply(step.graph, out, *v, step.outputRows(),
+                           geometry_.residualElement() == ops::FloatOutput::Float32);
+    addDraftCapture(step, index, out);
   }
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const {
     const metal::MetalBuffer hidden = step.buffers.hidden[geometry_.layers & 1];

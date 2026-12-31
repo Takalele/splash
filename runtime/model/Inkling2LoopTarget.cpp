@@ -411,6 +411,10 @@ void Inkling2LoopTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t applicat
   if (!step.decode)
     addPromptConvolution(step, application, Inkling2LoopConvolution::Ffn, ffnConvolution(step, application),
                          ops::ShortConvOutput::RoundedSum);
+  if (const ops::SteeringVector *v = steering();
+      v && ops::Steering::shouldSteerLayer(*v, application, schedule_.applications()))
+    ops::Steering::apply(step.graph, rows(step, schedule_.output(application)), *v, step.outputRows(),
+                         geometry_.residualElement() == ops::FloatOutput::Float32);
 }
 
 // Every row of a decode step, a prompt chunk's captured rows (forEachPrefillCapture).

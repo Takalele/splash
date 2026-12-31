@@ -1,14 +1,21 @@
 // Modified for activation steering. See NOTICE.
 #include "ops/Steering.hpp"
 
+#include "Bfloat16.hpp"
 #include "metal/abi/Steering.h"
 #include "metal/abi/VerifyTree.h"
 #include "ops/BufferExtent.hpp"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace splash::ops {
 namespace {
@@ -21,6 +28,96 @@ constexpr bool validWidth(uint32_t hidden) {
 bool active(const Steering::Direction &op) { return op.proj != 0 || op.add != 0; }
 
 } // namespace
+
+SteeringVector Steering::loadVector(metal::MetalBackend &backend,
+                                    const std::filesystem::path &path,
+                                    uint32_t expectedHidden,
+                                    float scale) {
+  if (!expectedHidden || !validWidth(expectedHidden))
+    throw std::invalid_argument("steering vector: invalid hidden size");
+  if (!std::isfinite(scale))
+    throw std::invalid_argument("steering vector: scale must be finite");
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  if (!file)
+    throw std::runtime_error("steering vector: cannot open " + path.string());
+  const std::streamsize fileSize = file.tellg();
+  if (fileSize <= 0)
+    throw std::runtime_error("steering vector: empty file " + path.string());
+  file.seekg(0, std::ios::beg);
+  std::vector<uint8_t> raw(static_cast<size_t>(fileSize));
+  if (!file.read(reinterpret_cast<char *>(raw.data()), fileSize))
+    throw std::runtime_error("steering vector: failed reading " + path.string());
+
+  const size_t expectedDataBytes = size_t{expectedHidden} * sizeof(uint16_t);
+  int32_t layer = -1;
+  size_t dataOffset = 0;
+  if (raw.size() >= 12 && std::memcmp(raw.data(), "SPLS", 4) == 0) {
+    uint32_t fileHidden = 0;
+    std::memcpy(&fileHidden, raw.data() + 4, sizeof(uint32_t));
+    std::memcpy(&layer, raw.data() + 8, sizeof(int32_t));
+    if (fileHidden != expectedHidden)
+      throw std::invalid_argument("steering vector: hidden size mismatch in " + path.string() +
+                                  " (file " + std::to_string(fileHidden) + ", model " +
+                                  std::to_string(expectedHidden) + ")");
+    dataOffset = 12;
+  }
+  if (raw.size() - dataOffset != expectedDataBytes)
+    throw std::invalid_argument("steering vector: expected " + std::to_string(expectedDataBytes) +
+                                " BF16 bytes for hidden=" + std::to_string(expectedHidden) +
+                                " in " + path.string());
+
+  std::vector<float> values(expectedHidden);
+  double normSq = 0.0;
+  for (uint32_t i = 0; i < expectedHidden; ++i) {
+    uint16_t bits = 0;
+    std::memcpy(&bits, raw.data() + dataOffset + size_t{i} * sizeof(uint16_t), sizeof(uint16_t));
+    const float v = widenBfloat16(bits);
+    if (!std::isfinite(v))
+      throw std::invalid_argument("steering vector: non-finite value in " + path.string());
+    values[i] = v;
+    normSq += double{v} * double{v};
+  }
+  if (!(normSq > 0.0))
+    throw std::invalid_argument("steering vector: zero-norm direction in " + path.string());
+  const double invNorm = 1.0 / std::sqrt(normSq);
+  std::vector<uint16_t> normalized(expectedHidden);
+  for (uint32_t i = 0; i < expectedHidden; ++i)
+    normalized[i] = roundBfloat16(static_cast<float>(double{values[i]} * invNorm));
+
+  metal::MetalBuffer buffer = backend.allocateBuffer(expectedDataBytes, metal::BufferStorage::Shared,
+                                                     "steering direction");
+  std::memcpy(buffer.contents(), normalized.data(), expectedDataBytes);
+  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256(raw.data(), static_cast<CC_LONG>(raw.size()), digest);
+  std::string hex;
+  hex.reserve(CC_SHA256_DIGEST_LENGTH * 2);
+  char pair[3];
+  for (unsigned char byte : digest) {
+    std::snprintf(pair, sizeof(pair), "%02x", byte);
+    hex.append(pair, 2);
+  }
+  return SteeringVector{
+      .direction = std::move(buffer),
+      .hidden = expectedHidden,
+      .layer = layer,
+      .scale = scale,
+      .sha256 = std::move(hex),
+  };
+}
+
+bool Steering::shouldSteerLayer(const SteeringVector &vector, uint32_t layer, uint32_t totalLayers) noexcept {
+  if (!vector.direction || vector.scale == 0.0f || !totalLayers) return false;
+  if (vector.layer >= 0) return layer == static_cast<uint32_t>(vector.layer);
+  const uint32_t begin = totalLayers / 3u;
+  const uint32_t end = (2u * totalLayers) / 3u;
+  return layer >= begin && layer < (end > begin ? end : begin + 1u);
+}
+
+void Steering::apply(metal::CommandGraph &graph, metal::MetalBuffer activations,
+                     const SteeringVector &vector, uint32_t rows, bool fp32) {
+  if (!vector.direction || vector.scale == 0.0f || !rows) return;
+  add(graph, std::move(activations), vector.direction, rows, vector.hidden, -vector.scale, 0.0f, fp32);
+}
 
 void Steering::addMixerResidual(metal::CommandGraph &graph, metal::MetalBuffer input, metal::MetalBuffer output,
                                 metal::MetalBuffer layout, LayoutRows rows, uint32_t hidden, uint64_t active,

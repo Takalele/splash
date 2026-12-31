@@ -13,6 +13,7 @@
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/PagedAttention.hpp"
+#include "ops/Steering.hpp"
 
 #include <algorithm>
 #include <array>
@@ -479,6 +480,11 @@ public:
                                const ops::LaneTable &pageTables, std::span<const uint32_t> committed,
                                uint32_t laneRows, const metal::MetalBuffer &paths) const;
   // Opt-in MoE expert route pruning; default keeps every routed expert.
+  void setSteering(ops::SteeringVector vector) noexcept { steering_ = std::move(vector); }
+  [[nodiscard]] const ops::SteeringVector *steering() const noexcept {
+    return steering_.direction ? &steering_ : nullptr;
+  }
+
   void setExpertPruning(ops::MoeRoutePruning pruning) noexcept { expertPruning_ = pruning; }
   // For tests: the table rows that a lane's rows of the last step read, in row order.
   [[nodiscard]] virtual std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const;
@@ -801,6 +807,7 @@ protected:
   metal::MetalBackend &backend_;
   const ops::ExecutionPlans &operators_;
   ops::MoeRoutePruning expertPruning_{};
+  ops::SteeringVector steering_{};
 
 private:
   void requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,
