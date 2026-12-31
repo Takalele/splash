@@ -34,7 +34,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -76,6 +76,10 @@ class Installed:
     language_only: bool = False
     local_source: bool = False
     edge0_draft: str | None = None
+    abliterated: bool = False
+
+
+ABLITERATED_SUFFIX = "-abliterated"
 
 
 def _present(link):
@@ -398,12 +402,24 @@ class ModelOverrides:
     models_dirs: tuple[Path, ...] = ()
     per_model_models_dir: dict[str, Path] = None  # type: ignore[assignment]
     per_model_local_dir: dict[str, Path] = None  # type: ignore[assignment]
+    abliterated_enabled: set[str] = None  # type: ignore[assignment]
+    abliterated_lora: dict[str, Path] = None  # type: ignore[assignment]
+    abliterated_steering: dict[str, Path] = None  # type: ignore[assignment]
+    abliterated_scale: dict[str, float] = None  # type: ignore[assignment]
 
     def __post_init__(self):
         if self.per_model_models_dir is None:
             object.__setattr__(self, "per_model_models_dir", {})
         if self.per_model_local_dir is None:
             object.__setattr__(self, "per_model_local_dir", {})
+        if self.abliterated_enabled is None:
+            object.__setattr__(self, "abliterated_enabled", set())
+        if self.abliterated_lora is None:
+            object.__setattr__(self, "abliterated_lora", {})
+        if self.abliterated_steering is None:
+            object.__setattr__(self, "abliterated_steering", {})
+        if self.abliterated_scale is None:
+            object.__setattr__(self, "abliterated_scale", {})
 
     @classmethod
     def empty(cls):
@@ -425,6 +441,10 @@ class ModelOverrides:
         raw_config: dict[str, dict[str, object]] = {}
         raw_models_dir: dict[str, Path] = {}
         raw_local_dir: dict[str, Path] = {}
+        raw_abliterated: dict[str, bool] = {}
+        raw_abliterated_lora: dict[str, Path] = {}
+        raw_abliterated_steering: dict[str, Path] = {}
+        raw_abliterated_scale: dict[str, float] = {}
         if config_path is not None:
             path = Path(config_path).expanduser()
             try:
@@ -474,6 +494,24 @@ class ModelOverrides:
                     if norm == "model-dir":
                         if raw_value is not None:
                             raw_local_dir[model_key] = _parse_path_value(raw_value, "model-dir")
+                        continue
+                    if norm == "abliterated":
+                        raw_abliterated[model_key] = _parse_bool(raw_value, "abliterated")
+                        continue
+                    if norm == "abliterated-lora":
+                        if raw_value is not None:
+                            raw_abliterated_lora[model_key] = _parse_path_value(raw_value, "abliterated-lora")
+                        continue
+                    if norm == "abliterated-steering":
+                        if raw_value is not None:
+                            raw_abliterated_steering[model_key] = _parse_path_value(raw_value, "abliterated-steering")
+                        continue
+                    if norm == "abliterated-scale":
+                        if raw_value is not None:
+                            try:
+                                raw_abliterated_scale[model_key] = float(raw_value)
+                            except (ValueError, TypeError):
+                                raise ValueError(f"abliterated-scale must be a number, got {raw_value!r}") from None
                         continue
                     option = _resolve_model_option(raw_key)
                     parsed = _parse_option_value(option, raw_value, from_cli=False)
@@ -552,13 +590,50 @@ class ModelOverrides:
         all_dirs = tuple(
             dict.fromkeys((*top_models_dirs, *per_model_models_dir.values()))
         )
+        abliterated_enabled: set[str] = set()
+        abliterated_lora: dict[str, Path] = {}
+        abliterated_steering: dict[str, Path] = {}
+        abliterated_scale: dict[str, float] = {}
+        for model_key, path in raw_abliterated_lora.items():
+            canonical = aliases.resolve(model_key) or model_key
+            abliterated_lora[canonical] = path
+            abliterated_enabled.add(canonical)
+        for model_key, path in raw_abliterated_steering.items():
+            canonical = aliases.resolve(model_key) or model_key
+            abliterated_steering[canonical] = path
+            abliterated_enabled.add(canonical)
+        for model_key, enabled in raw_abliterated.items():
+            canonical = aliases.resolve(model_key) or model_key
+            if enabled:
+                abliterated_enabled.add(canonical)
+            else:
+                abliterated_enabled.discard(canonical)
+        for model_key, scale in raw_abliterated_scale.items():
+            canonical = aliases.resolve(model_key) or model_key
+            abliterated_scale[canonical] = scale
         return cls(
             aliases=aliases,
             options=merged,
             models_dirs=all_dirs,
             per_model_models_dir=per_model_models_dir,
             per_model_local_dir=per_model_local_dir,
+            abliterated_enabled=abliterated_enabled,
+            abliterated_lora=abliterated_lora,
+            abliterated_steering=abliterated_steering,
+            abliterated_scale=abliterated_scale,
         )
+
+    def has_abliterated(self, model_id):
+        return model_id in self.abliterated_enabled
+
+    def abliterated_lora_for(self, model_id):
+        return self.abliterated_lora.get(model_id)
+
+    def abliterated_steering_for(self, model_id):
+        return self.abliterated_steering.get(model_id)
+
+    def abliterated_scale_for(self, model_id):
+        return self.abliterated_scale.get(model_id, 1.0)
 
     def for_model(self, model_id):
         return self.options.get(model_id, {})
@@ -785,6 +860,10 @@ class Models:
             tuple((key, repr(per[key])) for key in sorted(per)),
             str(self.overrides.models_dir_for(installed.model) or ""),
             str(self.overrides.local_dir_for(installed.model) or ""),
+            bool(installed.abliterated),
+            str(self.overrides.abliterated_lora_for(installed.model) or ""),
+            str(self.overrides.abliterated_steering_for(installed.model) or ""),
+            float(self.overrides.abliterated_scale_for(installed.model)),
         )
 
     def maybe_reload(self):
@@ -811,11 +890,23 @@ class Models:
         return self._catalog()
 
     def find(self, name):
-        """The installed model `name` (or a configured alias for it) names, or None."""
+        """The installed model `name` (or a configured alias or `-abliterated`
+        variant for it) names, or None."""
         if not isinstance(name, str) or name == "":
             return None
-        target = self.aliases.resolve(name) or name
-        return next((item for item in self.installed() if item.model == target), None)
+        want_abliterated = False
+        lookup = name
+        if name.endswith(ABLITERATED_SUFFIX):
+            base_name = name.removesuffix(ABLITERATED_SUFFIX)
+            base_target = self.aliases.resolve(base_name) or base_name
+            if self.overrides.has_abliterated(base_target):
+                want_abliterated = True
+                lookup = base_name
+        target = self.aliases.resolve(lookup) or lookup
+        found = next((item for item in self.installed() if item.model == target), None)
+        if found is None:
+            return None
+        return replace(found, abliterated=True) if want_abliterated else found
 
     def start(self, installed):
         """Start `installed` as the first model: SwitchFailed where it cannot
@@ -849,6 +940,7 @@ class Models:
                         and self.loaded is not None
                         and goal is not None
                         and goal.model == self.loaded.model
+                        and goal.abliterated == self.loaded.abliterated
                         and self._model_signature(goal) == self._loaded_signature
                     ):
                         self._active += 1
@@ -1225,6 +1317,34 @@ class RouterHandler(BaseHTTPRequestHandler):
                 if model_name != response_model:
                     entry["root"] = response_model
                 others.append(entry)
+            if self.models.overrides.has_abliterated(installed.model):
+                abl_is_loaded = (
+                    self.models.loaded is not None
+                    and self.models.loaded.model == installed.model
+                    and self.models.loaded.abliterated
+                )
+                for model_name in (f"{response_model}{ABLITERATED_SUFFIX}",):
+                    if model_name in names:
+                        continue
+                    names.add(model_name)
+                    entry = {
+                        "id": model_name,
+                        "object": "model",
+                        "created": 0,
+                        "owned_by": "splash",
+                        "loaded": abl_is_loaded,
+                        "abliterated": True,
+                        "root": response_model,
+                        **(
+                            {"input_modalities": ["text"]}
+                            if installed.language_only
+                            else {}
+                        ),
+                    }
+                    if context is not None:
+                        entry["max_model_len"] = context
+                        entry["context_length"] = context
+                    others.append(entry)
         data = loaded + others
         if name is not None:
             item = next((item for item in data if item.get("id") == name), None)
@@ -1423,6 +1543,20 @@ def _spawner(
         served.host = f"unix:{socket_path}"
         link = installed.link
         per_model = active_overrides.for_model(installed.model)
+        if installed.abliterated:
+            abl_lora = active_overrides.abliterated_lora_for(installed.model)
+            abl_steering = active_overrides.abliterated_steering_for(installed.model)
+            if abl_lora is None and abl_steering is None:
+                raise launcher.LauncherError(
+                    f"{installed.model} has abliterated=true but neither "
+                    "'abliterated-lora' nor 'abliterated-steering' is configured",
+                    serve_record.MODEL,
+                )
+            if abl_lora is not None:
+                served.lora = str(abl_lora)
+            if abl_steering is not None:
+                served.steering_vector = str(abl_steering)
+                served.steering_scale = active_overrides.abliterated_scale_for(installed.model)
         served.edge0_draft = per_model.get("edge0_draft", args.global_edge0_draft)
         first = installed.model == args.model
         if not first:

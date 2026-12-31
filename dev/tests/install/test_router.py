@@ -1150,6 +1150,86 @@ class LauncherTest(unittest.TestCase):
                 self.assertEqual(models.loaded, good)
             models.close()
 
+    def test_abliterated_variant_overrides_and_routing(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cfg = root / "models.json"
+            lora_dir = root / "abl-lora"
+            lora_dir.mkdir()
+            steer_file = root / "refusal.bin"
+            steer_file.write_bytes(b"\x00" * 16)
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "models": {
+                            "owner/gguf": {
+                                "served-model-name": "MyGGUF",
+                                "abliterated": True,
+                                "abliterated-lora": str(lora_dir),
+                            },
+                            "owner/oqh": {
+                                "served-model-name": "MyOQH",
+                                "abliterated": True,
+                                "abliterated-steering": str(steer_file),
+                                "abliterated-scale": 0.75,
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            overrides = router.ModelOverrides.load("owner/gguf", (), config_path=cfg)
+            self.assertTrue(overrides.has_abliterated("owner/gguf"))
+            self.assertTrue(overrides.has_abliterated("owner/oqh"))
+            self.assertEqual(overrides.abliterated_lora_for("owner/gguf"), lora_dir)
+            self.assertEqual(overrides.abliterated_steering_for("owner/oqh"), steer_file)
+            self.assertAlmostEqual(overrides.abliterated_scale_for("owner/oqh"), 0.75)
+
+            gguf = router.Installed("owner/gguf", root / "gguf")
+            oqh = router.Installed("owner/oqh", root / "oqh")
+            launches = []
+
+            def spawn(installed, socket_path, record_path):
+                launches.append((installed.model, installed.abliterated))
+                proc = mock.Mock()
+                proc.pid = 400 + len(launches)
+                proc.poll.return_value = None
+                Path(record_path).write_text(
+                    json.dumps({"pid": proc.pid, "phase": "ready"}),
+                    encoding="utf-8",
+                )
+                return proc
+
+            models = router.Models(
+                spawn,
+                lambda: [gguf, oqh],
+                root / "m.sock",
+                root / "m.json",
+                root / "own.json",
+                overrides=overrides,
+            )
+            self.assertEqual(models.find("MyGGUF").abliterated, False)
+            self.assertEqual(models.find("MyGGUF-abliterated").abliterated, True)
+            self.assertEqual(models.find("MyOQH-abliterated").abliterated, True)
+            # Switching between normal and -abliterated must restart with isolated state.
+            models.acquire("MyGGUF")
+            models.release()
+            models.acquire("MyGGUF-abliterated")
+            models.release()
+            models.acquire("MyOQH-abliterated")
+            models.release()
+            self.assertEqual(
+                launches,
+                [
+                    ("owner/gguf", False),
+                    ("owner/gguf", True),
+                    ("owner/oqh", True),
+                ],
+            )
+            models.close()
+
 
 if __name__ == "__main__":
     unittest.main()
