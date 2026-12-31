@@ -664,8 +664,15 @@ def _adapt_served_args(served, installed, family_info, overrides, family_name=No
     if per_model.get("disable_ane"):
         served.recalibrate_ane = False
         served.ane_weights = "int8"
-    model_aliases = overrides.aliases.for_model(installed.model)
-    served.served_model_name = list(model_aliases)
+    model_aliases = list(overrides.aliases.for_model(installed.model))
+    if installed.abliterated:
+        abliterated_aliases = [f"{installed.model}{ABLITERATED_SUFFIX}"] + [
+            f"{alias}{ABLITERATED_SUFFIX}" for alias in model_aliases
+        ]
+        for entry in abliterated_aliases:
+            if entry not in model_aliases:
+                model_aliases.append(entry)
+    served.served_model_name = model_aliases
     if not model_aliases:
         served.announce_served_name = False
     # Fixed layouts apply even if the native family report was unavailable.
@@ -1563,7 +1570,9 @@ def _spawner(
             # Neither a local component nor a pack-specific option applies to
             # an unrelated model just because it was given for the first one.
             served.draft_model = served.draft_revision = None
-            served.mmproj = served.lora = None
+            served.mmproj = None
+            if not (installed.abliterated and active_overrides.abliterated_lora_for(installed.model) is not None):
+                served.lora = None
             if (
                 served.edge0_draft == "mtp"
                 and "edge0_draft" not in per_model
