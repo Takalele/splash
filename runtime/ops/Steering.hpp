@@ -81,7 +81,7 @@ public:
   static HiddenDump &instance();
   void setBackend(metal::MetalBackend &backend) noexcept;
   void record(metal::CommandGraph &graph, metal::MetalBuffer activations,
-              uint32_t row, uint32_t hidden, bool fp32);
+              uint32_t row, uint32_t hidden, bool fp32, uint32_t count = 1);
   void flush();
 
 private:
@@ -91,6 +91,7 @@ private:
   metal::MetalBackend *backend_ = nullptr;
   metal::MetalBuffer buffer_{};
   uint32_t hidden_ = 0;
+  uint32_t count_ = 0;
   bool pending_ = false;
 };
 

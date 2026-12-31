@@ -3692,7 +3692,8 @@ struct NemoChonk::Impl final {
           if (doSteer)
             ops::Steering::apply(graph, text.streams, steering, totalRows * 3u, /*fp32=*/true);
           if (doDump && totalRows > 0)
-            ops::HiddenDump::instance().record(graph, text.streams, (totalRows - 1u) * 3u, WIDE_WIDTH, /*fp32=*/true);
+            ops::HiddenDump::instance().record(graph, text.streams, (totalRows - 1u) * 3u, WIDE_WIDTH, /*fp32=*/true,
+                                               /*count=*/3u);
         }
         continue;
       }
@@ -3735,7 +3736,8 @@ struct NemoChonk::Impl final {
           if (doSteer)
             ops::Steering::apply(graph, text.streams, steering, totalRows * 3u, /*fp32=*/true);
           if (doDump && totalRows > 0)
-            ops::HiddenDump::instance().record(graph, text.streams, (totalRows - 1u) * 3u, WIDE_WIDTH, /*fp32=*/true);
+            ops::HiddenDump::instance().record(graph, text.streams, (totalRows - 1u) * 3u, WIDE_WIDTH, /*fp32=*/true,
+                                               /*count=*/3u);
         }
       }
     }

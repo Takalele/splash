@@ -271,29 +271,43 @@ void HiddenDump::setBackend(metal::MetalBackend &backend) noexcept {
 }
 
 void HiddenDump::record(metal::CommandGraph &graph, metal::MetalBuffer activations,
-                        uint32_t row, uint32_t hidden, bool fp32) {
-  if (path_.empty() || !hidden) return;
+                        uint32_t row, uint32_t hidden, bool fp32, uint32_t count) {
+  if (path_.empty() || !hidden || !count) return;
   std::lock_guard<std::mutex> lock(gHiddenDumpMutex);
   if (!backend_) return;
-  const uint64_t bytes = uint64_t{hidden} * sizeof(float);
-  if (!buffer_ || hidden_ != hidden) {
+  const uint64_t bytes = uint64_t{hidden} * uint64_t{count} * sizeof(float);
+  if (!buffer_ || hidden_ != hidden || count_ != count) {
     buffer_ = backend_->allocateBuffer(bytes, metal::BufferStorage::Shared, "hidden dump row");
     hidden_ = hidden;
+    count_ = count;
   }
   const RowRegion from{row, hidden, 0, fp32 ? FloatOutput::Float32 : FloatOutput::BFloat16};
   const RowRegion to{0, hidden, 0, FloatOutput::Float32};
-  RowCopy::add(graph, std::move(activations), from, buffer_, to, 1, hidden);
+  RowCopy::add(graph, std::move(activations), from, buffer_, to, count, hidden);
   pending_ = true;
 }
 
 void HiddenDump::flush() {
   if (!enabled()) return;
   std::lock_guard<std::mutex> lock(gHiddenDumpMutex);
-  if (!pending_ || !buffer_ || !hidden_ || path_.empty()) return;
+  if (!pending_ || !buffer_ || !hidden_ || !count_ || path_.empty()) return;
   pending_ = false;
   std::ofstream out(path_, std::ios::binary | std::ios::app);
   if (!out) return;
-  out.write(static_cast<const char *>(buffer_.contents()),
+  if (count_ == 1) {
+    out.write(static_cast<const char *>(buffer_.contents()),
+              static_cast<std::streamsize>(uint64_t{hidden_} * sizeof(float)));
+    return;
+  }
+  const auto *src = static_cast<const float *>(buffer_.contents());
+  std::vector<float> avg(hidden_, 0.0f);
+  const float inv = 1.0f / static_cast<float>(count_);
+  for (uint32_t s = 0; s < count_; ++s) {
+    const float *row = src + size_t{s} * hidden_;
+    for (uint32_t c = 0; c < hidden_; ++c) avg[c] += row[c];
+  }
+  for (uint32_t c = 0; c < hidden_; ++c) avg[c] *= inv;
+  out.write(reinterpret_cast<const char *>(avg.data()),
             static_cast<std::streamsize>(uint64_t{hidden_} * sizeof(float)));
 }
 

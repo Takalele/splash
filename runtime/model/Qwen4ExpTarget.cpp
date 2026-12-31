@@ -509,7 +509,8 @@ void Qwen4ExpTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t index) const
     ops::HiddenDump::instance().record(step.graph, h.streams,
                                        (step.outputRows() - 1u) * hyperShape(geometry_).streams,
                                        geometry_.hiddenSize,
-                                       geometry_.hyperStreamElement == ops::FloatOutput::Float32);
+                                       geometry_.hyperStreamElement == ops::FloatOutput::Float32,
+                                       hyperShape(geometry_).streams);
   if (geometry_.edge0Mtp) {
     if (index + 1 != applications_.size()) return;
     const uint32_t width = geometry_.streamWidth();

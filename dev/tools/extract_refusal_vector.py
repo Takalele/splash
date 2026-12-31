@@ -145,6 +145,15 @@ def load_f32_rows(path: Path, hidden: int) -> np.ndarray:
     return raw.reshape(-1, hidden).astype(np.float64)
 
 
+def report_separation(mu_h: np.ndarray, mu_r: np.ndarray) -> None:
+    nh = float(np.linalg.norm(mu_h))
+    nr = float(np.linalg.norm(mu_r))
+    diff = mu_r - mu_h
+    nd = float(np.linalg.norm(diff))
+    cos = float(np.dot(mu_h, mu_r) / (nh * nr)) if (nh > 0.0 and nr > 0.0) else float("nan")
+    print(f"Diagnostics: ||mu_h||={nh:.4f}, ||mu_r||={nr:.4f}, ||mu_r - mu_h||={nd:.4f}, cos(mu_h, mu_r)={cos:.6f}")
+
+
 def extract_with_splash(base_url: str, model: str, dump_file: Path, hidden: int,
                         harmless: list[str], refusal: list[str]) -> np.ndarray:
     url = base_url.rstrip("/") + "/v1/chat/completions"
@@ -179,6 +188,7 @@ def extract_with_splash(base_url: str, model: str, dump_file: Path, hidden: int,
 
     mu_h = run_prompts(harmless)
     mu_r = run_prompts(refusal)
+    report_separation(mu_h, mu_r)
     return mu_r - mu_h
 
 
@@ -207,12 +217,14 @@ def main() -> int:
             h = h.mean(axis=0)
         if r.ndim == 2:
             r = r.mean(axis=0)
+        report_separation(h, r)
         vec = r - h
     elif args.from_f32:
         if args.hidden <= 0:
             raise SystemExit("--from-f32 requires --hidden")
         h = load_f32_rows(Path(args.from_f32[0]), args.hidden).mean(axis=0)
         r = load_f32_rows(Path(args.from_f32[1]), args.hidden).mean(axis=0)
+        report_separation(h, r)
         vec = r - h
     elif args.from_npy:
         vec = np.load(args.from_npy).astype(np.float64)
