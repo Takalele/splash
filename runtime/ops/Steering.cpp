@@ -119,7 +119,7 @@ bool Steering::shouldSteerLayer(const SteeringVector &vector, uint32_t layer, ui
 void Steering::apply(metal::CommandGraph &graph, metal::MetalBuffer activations,
                      const SteeringVector &vector, uint32_t rows, bool fp32) {
   if (!vector.direction || vector.scale == 0.0f || !rows) return;
-  add(graph, std::move(activations), vector.direction, rows, vector.hidden, -vector.scale, 0.0f, fp32);
+  add(graph, std::move(activations), vector.direction, rows, vector.hidden, vector.scale, 0.0f, fp32);
 }
 
 void Steering::addMixerResidual(metal::CommandGraph &graph, metal::MetalBuffer input, metal::MetalBuffer output,
