@@ -70,4 +70,28 @@ public:
                       bool fp32 = false);
 };
 
+// Optional env-gated hidden-state capture for Splash-native refusal vector
+// extraction (zero dependency on mlx-lm or BF16 checkpoints).
+// Enabled only when SPLASH_DUMP_HIDDEN_FILE is set; optional
+// SPLASH_DUMP_HIDDEN_LAYER selects the layer (default -1 = totalLayers / 2).
+class HiddenDump final {
+public:
+  [[nodiscard]] static bool enabled() noexcept;
+  [[nodiscard]] static bool shouldCaptureLayer(uint32_t layer, uint32_t totalLayers) noexcept;
+  static HiddenDump &instance();
+  void setBackend(metal::MetalBackend &backend) noexcept;
+  void record(metal::CommandGraph &graph, metal::MetalBuffer activations,
+              uint32_t row, uint32_t hidden, bool fp32);
+  void flush();
+
+private:
+  HiddenDump();
+  std::string path_;
+  int32_t layer_ = -1;
+  metal::MetalBackend *backend_ = nullptr;
+  metal::MetalBuffer buffer_{};
+  uint32_t hidden_ = 0;
+  bool pending_ = false;
+};
+
 } // namespace splash::ops

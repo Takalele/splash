@@ -541,6 +541,12 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
              std::move(draftDirectory), kvFormat, aneOptions),
       laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
+  if (ops::HiddenDump::enabled()) ops::HiddenDump::instance().setBackend(backend);
+}
+
+void ResidentDecoder::configureSteering(metal::MetalBackend &backend, const std::filesystem::path &path, float scale) {
+  auto steering = ops::Steering::loadVector(backend, path, NemoChonk::hiddenWidth, scale);
+  model_.setSteering(std::move(steering));
 }
 
 ResidentDecoder::~ResidentDecoder() = default;

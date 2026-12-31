@@ -437,6 +437,11 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
     }
   }
   governor.ledger().close(claim);
+  if (!resources.steeringVector.empty()) {
+    target->configureSteering(backend, resources.steeringVector, resources.steeringScale);
+    logLine("Activation steering vector loaded: ", resources.steeringVector.string(),
+            " (scale ", resources.steeringScale, ").");
+  }
   logLine("Resident KV cache: ", kv::formatName(resources.kvFormat), " (--kv-format)");
   if (const auto stats = target->expertStoreStats()) {
     logLine("Routed experts stream from SSD: ", stats->slots, " slots (", stats->liveBytes >> 20, " MiB live, ",

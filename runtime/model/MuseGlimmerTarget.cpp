@@ -86,6 +86,9 @@ void MuseGlimmerTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t index) co
       v && ops::Steering::shouldSteerLayer(*v, index, geometry_.layers))
     ops::Steering::apply(step.graph, b.hidden[0], *v, step.outputRows(),
                          geometry_.residualElement() == ops::FloatOutput::Float32);
+  if (!step.decode && ops::HiddenDump::shouldCaptureLayer(index, geometry_.layers) && step.outputRows() > 0)
+    ops::HiddenDump::instance().record(step.graph, b.hidden[0], step.outputRows() - 1u, geometry_.hiddenSize,
+                                       geometry_.residualElement() == ops::FloatOutput::Float32);
   addDraftCapture(step, index, b.hidden[0]);
 }
 

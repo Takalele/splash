@@ -8,6 +8,7 @@
 #include "model/WeightSource.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/PagedKv.hpp"
+#include "ops/Steering.hpp"
 
 #include <array>
 #include <cstdint>
@@ -130,6 +131,7 @@ public:
   ~NemoChonk();
   WeightMemory &weightMemory() noexcept;
   [[nodiscard]] NemoAneStatus aneStatus() const;
+  void setSteering(ops::SteeringVector vector) noexcept;
   [[nodiscard]] kv::Format kvFormat() const noexcept;
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept;
   [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const;

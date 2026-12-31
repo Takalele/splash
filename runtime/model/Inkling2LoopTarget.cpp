@@ -415,6 +415,11 @@ void Inkling2LoopTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t applicat
       v && ops::Steering::shouldSteerLayer(*v, application, schedule_.applications()))
     ops::Steering::apply(step.graph, rows(step, schedule_.output(application)), *v, step.outputRows(),
                          geometry_.residualElement() == ops::FloatOutput::Float32);
+  if (!step.decode && ops::HiddenDump::shouldCaptureLayer(application, schedule_.applications()) &&
+      step.outputRows() > 0)
+    ops::HiddenDump::instance().record(step.graph, rows(step, schedule_.output(application)), step.outputRows() - 1u,
+                                       geometry_.hiddenSize,
+                                       geometry_.residualElement() == ops::FloatOutput::Float32);
 }
 
 // Every row of a decode step, a prompt chunk's captured rows (forEachPrefillCapture).

@@ -722,6 +722,9 @@ private:
         v && ops::Steering::shouldSteerLayer(*v, index, geometry_.layers))
       ops::Steering::apply(step.graph, out, *v, step.outputRows(),
                            geometry_.residualElement() == ops::FloatOutput::Float32);
+    if (!step.decode && ops::HiddenDump::shouldCaptureLayer(index, geometry_.layers) && step.outputRows() > 0)
+      ops::HiddenDump::instance().record(step.graph, out, step.outputRows() - 1u, geometry_.hiddenSize,
+                                         geometry_.residualElement() == ops::FloatOutput::Float32);
     addDraftCapture(step, index, out);
   }
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const {

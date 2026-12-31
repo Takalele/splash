@@ -115,6 +115,7 @@ public:
       throw std::logic_error("Metal ticket was already consumed");
     }
     CommandTiming timing = ticket_.wait();
+    ops::HiddenDump::instance().flush();
     const double commandSeconds = timing.wallSeconds;
     Completion completion = std::move(completion_);
     std::vector<ModelStepResult> results = completion(timing);
@@ -622,6 +623,7 @@ struct Runtime::Impl {
         limits(limitsWith(aneFfn)) {
     targetModel->setExpertPruning(value.expertPruning);
     if (value.steering.direction) targetModel->setSteering(value.steering);
+    if (ops::HiddenDump::enabled()) ops::HiddenDump::instance().setBackend(backend);
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
       throw std::invalid_argument(

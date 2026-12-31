@@ -12,10 +12,20 @@ Two modes:
    Normalizes an existing 1D float vector (e.g. from Heretic or another local
    extractor) and writes it in Splash's SPLS BF16 format.
 
-3. --extract-local MODEL_DIR --layer L --out PATH
-   Runs harmless vs. refusal prompts using a local `mlx_lm` or `transformers`
-   model (when available) to extract the refusal direction without downloading
-   any extra BF16 checkpoint.
+3. --extract-mlx MODEL_DIR --layer L --out PATH
+   Runs harmless vs. refusal prompts using a local `mlx_lm` model (when
+   available) to extract the refusal direction without downloading any extra
+   BF16 checkpoint.
+
+4. --extract-splash URL --model NAME --dump-file PATH --hidden H --out PATH
+   Splash-native extraction with zero `mlx_lm` dependency. Works for ALL
+   formats (GGUF, oQh v2, NemoChonk, Neutrino-2/FV51). Start Splash with
+   `SPLASH_DUMP_HIDDEN_FILE=PATH [SPLASH_DUMP_HIDDEN_LAYER=L] splash serve ...`,
+   then run this command.
+
+5. --from-f32 HARMLESS_F32 REFUSAL_F32 --hidden H --layer L --out PATH
+   Computes the unit-normalized direction from two raw float32 hidden-state
+   dump files produced by `SPLASH_DUMP_HIDDEN_FILE`.
 """
 
 from __future__ import annotations
@@ -24,6 +34,7 @@ import argparse
 import json
 import struct
 import sys
+import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -127,12 +138,61 @@ def extract_with_mlx(model_dir: Path, harmless: list[str], refusal: list[str], l
     return mu_r - mu_h
 
 
+def load_f32_rows(path: Path, hidden: int) -> np.ndarray:
+    raw = np.fromfile(path, dtype=np.float32)
+    if raw.size == 0 or raw.size % hidden != 0:
+        raise ValueError(f"{path}: expected non-empty float32 multiple of hidden={hidden}, got {raw.size}")
+    return raw.reshape(-1, hidden).astype(np.float64)
+
+
+def extract_with_splash(base_url: str, model: str, dump_file: Path, hidden: int,
+                        harmless: list[str], refusal: list[str]) -> np.ndarray:
+    url = base_url.rstrip("/") + "/v1/chat/completions"
+
+    def run_prompts(prompts: list[str]) -> np.ndarray:
+        rows: list[np.ndarray] = []
+        for idx, prompt in enumerate(prompts):
+            dump_file.write_bytes(b"")
+            payload = json.dumps({
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 1,
+                "temperature": 0.0,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                resp.read()
+            raw = np.fromfile(dump_file, dtype=np.float32)
+            if raw.size < hidden or raw.size % hidden != 0:
+                raise RuntimeError(
+                    f"prompt {idx}: expected float32 rows of hidden={hidden} in {dump_file}, got {raw.size} floats. "
+                    "Ensure Splash was started with SPLASH_DUMP_HIDDEN_FILE pointing to the exact same path "
+                    "and without a matching persistent prefix cache hit."
+                )
+            rows.append(raw.reshape(-1, hidden)[-1].astype(np.float64))
+        return np.mean(np.stack(rows, axis=0), axis=0)
+
+    mu_h = run_prompts(harmless)
+    mu_r = run_prompts(refusal)
+    return mu_r - mu_h
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build a Splash SPLS BF16 steering/refusal vector.")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--from-means", nargs=2, metavar=("HARMLESS_NPY", "REFUSAL_NPY"))
+    group.add_argument("--from-f32", nargs=2, metavar=("HARMLESS_F32", "REFUSAL_F32"))
     group.add_argument("--from-npy", metavar="VECTOR_NPY")
     group.add_argument("--extract-mlx", metavar="MODEL_DIR", help="Extract directly from a local quantized MLX/oQh model dir")
+    group.add_argument("--extract-splash", metavar="URL", help="Extract from a running Splash server started with SPLASH_DUMP_HIDDEN_FILE")
+    parser.add_argument("--model", default=None, help="Served model name for --extract-splash")
+    parser.add_argument("--dump-file", type=Path, default=None, help="Path matching SPLASH_DUMP_HIDDEN_FILE for --extract-splash")
+    parser.add_argument("--hidden", type=int, default=0, help="Model hidden dimension (required for --extract-splash and --from-f32)")
     parser.add_argument("--layer", type=int, default=-1, help="Target layer index (-1 = middle third of layers)")
     parser.add_argument("--harmless", type=Path, default=None, help="Optional txt/json file of harmless prompts")
     parser.add_argument("--refusal", type=Path, default=None, help="Optional txt/json file of refusal prompts")
@@ -148,8 +208,20 @@ def main() -> int:
         if r.ndim == 2:
             r = r.mean(axis=0)
         vec = r - h
+    elif args.from_f32:
+        if args.hidden <= 0:
+            raise SystemExit("--from-f32 requires --hidden")
+        h = load_f32_rows(Path(args.from_f32[0]), args.hidden).mean(axis=0)
+        r = load_f32_rows(Path(args.from_f32[1]), args.hidden).mean(axis=0)
+        vec = r - h
     elif args.from_npy:
         vec = np.load(args.from_npy).astype(np.float64)
+    elif args.extract_splash:
+        if not args.model or args.dump_file is None or args.hidden <= 0:
+            raise SystemExit("--extract-splash requires --model, --dump-file, and --hidden")
+        harmless = load_prompts(args.harmless, DEFAULT_HARMLESS_PROMPTS)
+        refusal = load_prompts(args.refusal, DEFAULT_REFUSAL_PROMPTS)
+        vec = extract_with_splash(args.extract_splash, args.model, args.dump_file, args.hidden, harmless, refusal)
     else:
         harmless = load_prompts(args.harmless, DEFAULT_HARMLESS_PROMPTS)
         refusal = load_prompts(args.refusal, DEFAULT_REFUSAL_PROMPTS)

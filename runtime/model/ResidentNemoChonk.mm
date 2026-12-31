@@ -2564,6 +2564,7 @@ struct NemoChonk::Impl final {
   static constexpr uint32_t tapRowBytes = tapCols * 2;
   Weights weights;
   ops::HybridText text;
+  ops::SteeringVector steering{};
   static constexpr uint32_t verifyRows = 1 + maxExternalProposals;
 
   struct ImageRow {
@@ -3679,6 +3680,20 @@ struct NemoChonk::Impl final {
         text.routedExecute(graph, rw, totalRows, useAneShared);
         if (useAneShared) ane->joinShared(graph, text.update);
         pendingWriter = &ffn.writer;
+        const bool doSteer = steering.direction &&
+                             ops::Steering::shouldSteerLayer(steering, static_cast<uint32_t>(layerIdx),
+                                                             static_cast<uint32_t>(weights.layers.size()));
+        const bool doDump = isPrefillStep && ops::HiddenDump::shouldCaptureLayer(
+                                                 static_cast<uint32_t>(layerIdx),
+                                                 static_cast<uint32_t>(weights.layers.size()));
+        if (doSteer || doDump) {
+          text.write(graph, *pendingWriter, totalRows);
+          pendingWriter = nullptr;
+          if (doSteer)
+            ops::Steering::apply(graph, text.streams, steering, totalRows * 3u, /*fp32=*/true);
+          if (doDump && totalRows > 0)
+            ops::HiddenDump::instance().record(graph, text.streams, (totalRows - 1u) * 3u, WIDE_WIDTH, /*fp32=*/true);
+        }
         continue;
       }
       if (layer.mixer) {
@@ -3706,6 +3721,22 @@ struct NemoChonk::Impl final {
           text.dense(graph, ffn.up, ffn.down, totalRows);
         }
         pendingWriter = &ffn.writer;
+      }
+      if (pendingWriter) {
+        const bool doSteer = steering.direction &&
+                             ops::Steering::shouldSteerLayer(steering, static_cast<uint32_t>(layerIdx),
+                                                             static_cast<uint32_t>(weights.layers.size()));
+        const bool doDump = isPrefillStep && ops::HiddenDump::shouldCaptureLayer(
+                                                 static_cast<uint32_t>(layerIdx),
+                                                 static_cast<uint32_t>(weights.layers.size()));
+        if (doSteer || doDump) {
+          text.write(graph, *pendingWriter, totalRows);
+          pendingWriter = nullptr;
+          if (doSteer)
+            ops::Steering::apply(graph, text.streams, steering, totalRows * 3u, /*fp32=*/true);
+          if (doDump && totalRows > 0)
+            ops::HiddenDump::instance().record(graph, text.streams, (totalRows - 1u) * 3u, WIDE_WIDTH, /*fp32=*/true);
+        }
       }
     }
 
@@ -3882,6 +3913,10 @@ NemoChonk::NemoChonk(MetalBackend &backend, const std::filesystem::path &directo
 
 NemoChonk::~NemoChonk() = default;
 WeightMemory &NemoChonk::weightMemory() noexcept { return *impl_->weightMem; }
+void NemoChonk::setSteering(ops::SteeringVector vector) noexcept {
+  impl_->steering = std::move(vector);
+}
+
 NemoAneStatus NemoChonk::aneStatus() const {
   if (!impl_->ane) return {.reason = impl_->aneReason};
   const bool stopped = impl_->ane->retired();
@@ -4078,6 +4113,7 @@ void NemoChonk::commit(uint32_t acceptedProposals, uint32_t laneIndex, bool copy
 }
 
 void NemoChonk::finishStep(uint32_t laneIndex, bool copyLogits) {
+  ops::HiddenDump::instance().flush();
   if (std::exchange(impl_->pendingAneCommand, false) && impl_->ane && !impl_->ane->finish()) {
     throw std::runtime_error("ANE NemoChonk prefill split failed: " + impl_->ane->reason());
   }

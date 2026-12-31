@@ -5,13 +5,16 @@
 #include "metal/abi/Steering.h"
 #include "metal/abi/VerifyTree.h"
 #include "ops/BufferExtent.hpp"
+#include "ops/RowCopy.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -225,6 +228,73 @@ void Steering::addSequence(metal::CommandGraph &graph, metal::MetalBuffer activa
   graph.add(fp32 ? "steer_f32_sequence" : "steer_bf16_sequence", std::move(buffers), p, grid, block);
   graph.rowWidths(widths);
   graph.specialize({{STEERING_CONSTANT_WIDTH, hidden}});
+}
+
+namespace {
+std::mutex gHiddenDumpMutex;
+} // namespace
+
+HiddenDump::HiddenDump() {
+  if (const char *env = std::getenv("SPLASH_DUMP_HIDDEN_FILE"); env && *env)
+    path_ = env;
+  if (const char *env = std::getenv("SPLASH_DUMP_HIDDEN_LAYER"); env && *env) {
+    char *end = nullptr;
+    const long parsed = std::strtol(env, &end, 10);
+    if (end && *end == '\0' && parsed >= -1 && parsed <= INT32_MAX)
+      layer_ = static_cast<int32_t>(parsed);
+  }
+}
+
+bool HiddenDump::enabled() noexcept {
+  static const bool active = [] {
+    const char *env = std::getenv("SPLASH_DUMP_HIDDEN_FILE");
+    return env && *env;
+  }();
+  return active;
+}
+
+bool HiddenDump::shouldCaptureLayer(uint32_t layer, uint32_t totalLayers) noexcept {
+  if (!enabled() || !totalLayers) return false;
+  const int32_t target = instance().layer_;
+  const uint32_t idx = target >= 0 ? static_cast<uint32_t>(target) : (totalLayers / 2u);
+  return layer == idx;
+}
+
+HiddenDump &HiddenDump::instance() {
+  static HiddenDump singleton;
+  return singleton;
+}
+
+void HiddenDump::setBackend(metal::MetalBackend &backend) noexcept {
+  std::lock_guard<std::mutex> lock(gHiddenDumpMutex);
+  backend_ = &backend;
+}
+
+void HiddenDump::record(metal::CommandGraph &graph, metal::MetalBuffer activations,
+                        uint32_t row, uint32_t hidden, bool fp32) {
+  if (path_.empty() || !hidden) return;
+  std::lock_guard<std::mutex> lock(gHiddenDumpMutex);
+  if (!backend_) return;
+  const uint64_t bytes = uint64_t{hidden} * sizeof(float);
+  if (!buffer_ || hidden_ != hidden) {
+    buffer_ = backend_->allocateBuffer(bytes, metal::BufferStorage::Shared, "hidden dump row");
+    hidden_ = hidden;
+  }
+  const RowRegion from{row, hidden, 0, fp32 ? FloatOutput::Float32 : FloatOutput::BFloat16};
+  const RowRegion to{0, hidden, 0, FloatOutput::Float32};
+  RowCopy::add(graph, std::move(activations), from, buffer_, to, 1, hidden);
+  pending_ = true;
+}
+
+void HiddenDump::flush() {
+  if (!enabled()) return;
+  std::lock_guard<std::mutex> lock(gHiddenDumpMutex);
+  if (!pending_ || !buffer_ || !hidden_ || path_.empty()) return;
+  pending_ = false;
+  std::ofstream out(path_, std::ios::binary | std::ios::app);
+  if (!out) return;
+  out.write(static_cast<const char *>(buffer_.contents()),
+            static_cast<std::streamsize>(uint64_t{hidden_} * sizeof(float)));
 }
 
 } // namespace splash::ops

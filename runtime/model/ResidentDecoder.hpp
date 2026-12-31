@@ -49,6 +49,8 @@ public:
                   kv::Format kvFormat = kv::Format::Int8, NemoAneOptions aneOptions = {});
   ~ResidentDecoder() override;
   [[nodiscard]] NemoAneStatus aneStatus() const { return model_.aneStatus(); }
+  void setSteering(ops::SteeringVector vector) noexcept { model_.setSteering(std::move(vector)); }
+  void configureSteering(metal::MetalBackend &backend, const std::filesystem::path &path, float scale);
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;
   void suspend(uint64_t id) override;

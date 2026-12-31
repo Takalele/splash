@@ -503,6 +503,13 @@ void Qwen4ExpTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t index) const
       v && ops::Steering::shouldSteerLayer(*v, index, static_cast<uint32_t>(applications_.size())))
     ops::Steering::apply(step.graph, h.streams, *v, step.outputRows() * hyperShape(geometry_).streams,
                          geometry_.hyperStreamElement == ops::FloatOutput::Float32);
+  if (!step.decode &&
+      ops::HiddenDump::shouldCaptureLayer(index, static_cast<uint32_t>(applications_.size())) &&
+      step.outputRows() > 0)
+    ops::HiddenDump::instance().record(step.graph, h.streams,
+                                       (step.outputRows() - 1u) * hyperShape(geometry_).streams,
+                                       geometry_.hiddenSize,
+                                       geometry_.hyperStreamElement == ops::FloatOutput::Float32);
   if (geometry_.edge0Mtp) {
     if (index + 1 != applications_.size()) return;
     const uint32_t width = geometry_.streamWidth();
